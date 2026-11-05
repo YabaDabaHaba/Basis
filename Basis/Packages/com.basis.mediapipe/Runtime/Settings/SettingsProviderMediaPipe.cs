@@ -52,6 +52,7 @@ namespace Basis.MediaPipe
             cameraDropdown.Descriptor.SetTitle(BasisLocalization.Get("settings.mediapipe.camera"));
             cameraDropdown.Descriptor.SetDescription(BasisLocalization.Get("settings.mediapipe.camera.description"));
             List<string> deviceNames = BasisMediaPipeCamera.EnumerateDevices().Select(d => d.name).ToList();
+            deviceNames.AddRange(BasisMediaPipeVideoFolder.SourceNames());
             if (deviceNames.Count == 0) deviceNames.Add("(no cameras found)");
             cameraDropdown.AssignEntries(deviceNames);
             string currentCamera = BasisMediaPipeSettings.Camera.RawValue;
