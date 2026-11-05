@@ -173,11 +173,9 @@ namespace Basis.MediaPipe.Homuler
         }
 
         // Main thread: copy pixels (Unity API) and hand the frame to the worker.
-        public void SubmitFrame(Texture frame, double timestampMs)
+        public void SubmitFrame(WebCamTexture frame, double timestampMs)
         {
             if (!IsAvailable || _busy || _readbackPending || frame == null || frame.width <= 16) return;
-            // Without async readback only a webcam's pixels can be read on the processor; a video's can't.
-            if (!_useAsyncReadback && frame is not WebCamTexture) return;
 
             int w = frame.width;
             int h = frame.height;
@@ -191,7 +189,7 @@ namespace Basis.MediaPipe.Homuler
 
             if (_useAsyncReadback)
             {
-                // A WebCamTexture's (or video's) GPU format usually can't be read back directly, so blit it into a
+                // WebCamTexture's GPU format usually can't be read back directly, so blit it into a
                 // plain RGBA RenderTexture and async-read that instead (no main-thread GPU stall).
                 Graphics.Blit(frame, _readbackRT);
                 _pendingW = w;
@@ -202,7 +200,7 @@ namespace Basis.MediaPipe.Homuler
             }
             else
             {
-                ((WebCamTexture)frame).GetPixels32(_pixels);
+                frame.GetPixels32(_pixels);
                 _w = w;
                 _h = h;
                 _ts = ts;

@@ -8,7 +8,7 @@ namespace Basis.MediaPipe
         public bool IsAvailable => false;
         public string BackendName => "None (MediaPipe plugin not installed)";
         public void Initialize(BasisMediaPipeConfig config) { }
-        public void SubmitFrame(Texture frame, double timestampMs) { }
+        public void SubmitFrame(WebCamTexture frame, double timestampMs) { }
         public bool TryGetLatestResult(out BasisMediaPipeResult result) { result = default; return false; }
         public void Shutdown() { }
         public string TimingBreakdown() => string.Empty;

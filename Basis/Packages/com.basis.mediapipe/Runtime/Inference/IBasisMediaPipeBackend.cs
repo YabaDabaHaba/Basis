@@ -9,7 +9,7 @@ namespace Basis.MediaPipe
         string BackendName { get; }
 
         void Initialize(BasisMediaPipeConfig config);
-        void SubmitFrame(Texture frame, double timestampMs);
+        void SubmitFrame(WebCamTexture frame, double timestampMs);
         bool TryGetLatestResult(out BasisMediaPipeResult result);
         void Shutdown();
 

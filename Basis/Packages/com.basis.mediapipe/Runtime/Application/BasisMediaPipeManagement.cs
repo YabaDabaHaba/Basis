@@ -23,8 +23,7 @@ namespace Basis.MediaPipe
         public string CameraDeviceName = string.Empty;
         public BasisMediaPipeConfig Config = BasisMediaPipeConfig.Default;
 
-        private IBasisMediaPipeFrameSource _source;
-        private float _nextRequestCheck;
+        private readonly BasisMediaPipeCamera _camera = new BasisMediaPipeCamera();
         private readonly Dictionary<BasisBoneTrackedRole, BasisInputXRSimulate> _trackers = new();
         private readonly HashSet<BasisBoneTrackedRole> _activeTrackers = new();
         private readonly MediaPipeFaceConverter _faceConverter = new MediaPipeFaceConverter();
@@ -131,7 +130,7 @@ namespace Basis.MediaPipe
             CameraDeviceName = deviceName;
             if (_backend != null)
             {
-                StartSource();
+                _camera.Start(deviceName, Config.CameraWidth, Config.CameraHeight, Config.TargetFps);
             }
         }
 
@@ -143,53 +142,9 @@ namespace Basis.MediaPipe
             Config.TargetFps = BasisMediaPipeSettings.CameraFps.RawValue;
             if (_backend != null)
             {
-                StartSource();
+                _camera.Start(CameraDeviceName, Config.CameraWidth, Config.CameraHeight, Config.TargetFps);
             }
         }
-
-        /// <summary>Starts the chosen source: a video from the tracking folder, or a webcam by its name.</summary>
-        private bool StartSource()
-        {
-            StopSource();
-            if (BasisMediaPipeVideoFolder.IsVideo(CameraDeviceName))
-            {
-                _source = BasisMediaPipeVideoFile.TryOpen(CameraDeviceName);
-                return _source != null;
-            }
-            BasisMediaPipeCamera camera = new BasisMediaPipeCamera();
-            _source = camera;
-            return camera.Start(CameraDeviceName, Config.CameraWidth, Config.CameraHeight, Config.TargetFps);
-        }
-
-        private void StopSource()
-        {
-            _source?.Stop();
-            _source = null;
-        }
-
-        /// <summary>
-        /// Once a second, takes a request dropped into the video folder (VXRC's Tools~/try-video) and switches to that
-        /// source, turning tracking on if it was off.
-        /// </summary>
-        private void CheckSourceRequest()
-        {
-            if (Time.unscaledTime < _nextRequestCheck) return;
-            _nextRequestCheck = Time.unscaledTime + 1f;
-            if (!BasisMediaPipeVideoFolder.TryTakeRequest(out string sourceName)) return;
-
-            BasisDebug.Log($"BasisMediaPipe: asked to track '{sourceName}'.");
-            BasisMediaPipeSettings.Camera.SetValue(sourceName);
-            BasisMediaPipeSettings.Enable.SetValue(true);
-            if (_backend == null)
-            {
-                StartSDK();
-            }
-            else
-            {
-                SetCamera(sourceName);
-            }
-        }
-
         public static BasisMediaPipeManagement Instance;
         public override void StartSDK()
         {
@@ -222,9 +177,9 @@ namespace Basis.MediaPipe
                 return;
             }
 
-            if (!StartSource())
+            if (!_camera.Start(CameraDeviceName, Config.CameraWidth, Config.CameraHeight, Config.TargetFps))
             {
-                BasisDebug.LogError($"BasisMediaPipe: failed to start '{CameraDeviceName}'.");
+                BasisDebug.LogError("BasisMediaPipe: failed to start webcam.");
             }
 
             BasisLocalPlayer.OnLocalAvatarChanged -= HandleAvatarChanged;
@@ -403,7 +358,7 @@ namespace Basis.MediaPipe
 
         private float CameraAspect()
         {
-            Texture texture = _source?.Texture;
+            WebCamTexture texture = _camera.Texture;
             if (texture != null && texture.width > 16 && texture.height > 16)
             {
                 return (float)texture.width / texture.height;
@@ -500,7 +455,7 @@ namespace Basis.MediaPipe
         public override void StopSDK()
         {
             BasisLocalPlayer.OnLocalAvatarChanged -= HandleAvatarChanged;
-            StopSource();
+            _camera.Stop();
             DestroyAllTrackers();
             _backend?.Shutdown();
             _backend = null;
@@ -510,7 +465,6 @@ namespace Basis.MediaPipe
 
         public override void Simulate()
         {
-            CheckSourceRequest();
             if(IsDeviceBooted == false)
             {
                 return;
@@ -519,9 +473,9 @@ namespace Basis.MediaPipe
             {
                 return;
             }
-            if (_source != null && _source.TryTakeFrame(out Texture frame))
+            if (_camera.IsReady)
             {
-                _backend.SubmitFrame(frame, Time.realtimeSinceStartupAsDouble * 1000.0);
+                _backend.SubmitFrame(_camera.Texture, Time.realtimeSinceStartupAsDouble * 1000.0);
             }
 
             bool isNewSample = false;
@@ -889,7 +843,7 @@ namespace Basis.MediaPipe
                 return "Not running.";
             }
 
-            string status = $"Backend: {_backend.BackendName}\nAvailable: {_backend.IsAvailable}\nCamera: {(_source?.Texture != null ? "ready" : "not ready")}";
+            string status = $"Backend: {_backend.BackendName}\nAvailable: {_backend.IsAvailable}\nCamera: {(_camera.IsReady ? "ready" : "not ready")}";
             if (_hasLatest)
             {
                 status += $"\nFace: {_latest.HasFace}   L-Hand: {_latest.HasLeftHand}   R-Hand: {_latest.HasRightHand}   Pose: {_latest.HasPose}";

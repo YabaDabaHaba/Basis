@@ -3,21 +3,13 @@ using UnityEngine;
 namespace Basis.MediaPipe
 {
     /// <summary>Owns a WebCamTexture: device selection, start/stop and readiness. No inference.</summary>
-    public sealed class BasisMediaPipeCamera : IBasisMediaPipeFrameSource
+    public sealed class BasisMediaPipeCamera
     {
         public WebCamTexture Texture { get; private set; }
         public string DeviceName { get; private set; }
 
         public bool IsRunning => Texture != null && Texture.isPlaying;
         public bool IsReady => IsRunning && Texture.didUpdateThisFrame && Texture.width > 16;
-
-        Texture IBasisMediaPipeFrameSource.Texture => Texture;
-
-        public bool TryTakeFrame(out Texture frame)
-        {
-            frame = Texture;
-            return IsReady;
-        }
 
         public static WebCamDevice[] EnumerateDevices() => WebCamTexture.devices;
 
