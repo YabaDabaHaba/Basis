@@ -88,6 +88,10 @@ public class BasisSDKMirror : MonoBehaviour
             ReflectingLayers = value;
             if (LeftCamera) LeftCamera.cullingMask = ReflectingLayers;
             if (RightCamera) RightCamera.cullingMask = ReflectingLayers;
+            foreach (KeyValuePair<Camera, SecondaryViewerState> pair in secondaryViewers)
+            {
+                if (pair.Value.Camera) pair.Value.Camera.cullingMask = ReflectingLayers;
+            }
         }
     }
 
@@ -132,6 +136,7 @@ public class BasisSDKMirror : MonoBehaviour
     {
         public RenderTexture Texture;
         public int LastCapturedFrame;
+        public Camera Camera;
     }
 
     private readonly Dictionary<Camera, SecondaryViewerState> secondaryViewers = new Dictionary<Camera, SecondaryViewerState>();
@@ -280,9 +285,17 @@ public class BasisSDKMirror : MonoBehaviour
 
         foreach (KeyValuePair<Camera, SecondaryViewerState> pair in secondaryViewers)
         {
-            ReleaseViewerTexture(pair.Value);
+            ReleaseViewer(pair.Value);
         }
         secondaryViewers.Clear();
+    }
+
+    private static void ReleaseViewer(SecondaryViewerState state)
+    {
+        ReleaseViewerTexture(state);
+        BasisCullingCameraRegistry.Unregister(state.Camera);
+        if (state.Camera) Destroy(state.Camera.gameObject);
+        state.Camera = null;
     }
 
     private static void ReleaseViewerTexture(SecondaryViewerState state)
@@ -473,8 +486,13 @@ public class BasisSDKMirror : MonoBehaviour
             if (!CanSeeMirror(viewer)) continue;
 
             SecondaryViewerState state = GetOrCreateViewerState(viewer);
+            if (!state.Camera)
+            {
+                CreateNewCamera(viewer, out state.Camera);
+                BasisCullingCameraRegistry.Register(state.Camera);
+            }
             viewer.transform.GetPositionAndRotation(out Vector3 viewerPos, out Quaternion viewerRot);
-            RenderEye(viewer, MonoOrStereoscopicEye.Mono, viewerPos, viewerRot, state.Texture);
+            RenderEye(state.Camera, viewer, MonoOrStereoscopicEye.Mono, viewerPos, viewerRot, state.Texture);
             state.LastCapturedFrame = Time.frameCount;
         }
 
@@ -538,7 +556,7 @@ public class BasisSDKMirror : MonoBehaviour
         {
             if (secondaryViewers.TryGetValue(PruneScratch[Index], out SecondaryViewerState state))
             {
-                ReleaseViewerTexture(state);
+                ReleaseViewer(state);
                 secondaryViewers.Remove(PruneScratch[Index]);
             }
         }
@@ -566,10 +584,13 @@ public class BasisSDKMirror : MonoBehaviour
 
     private void RenderEye(Camera sourceCamera, MonoOrStereoscopicEye eye, Vector3 srcPos, Quaternion srcRot, RenderTexture destination)
     {
-        Camera portalCamera = (eye == MonoOrStereoscopicEye.Right) ? RightCamera : LeftCamera;
+        RenderEye((eye == MonoOrStereoscopicEye.Right) ? RightCamera : LeftCamera, sourceCamera, eye, srcPos, srcRot, destination);
+    }
+
+    private void RenderEye(Camera portalCamera, Camera sourceCamera, MonoOrStereoscopicEye eye, Vector3 srcPos, Quaternion srcRot, RenderTexture destination)
+    {
         if (!portalCamera) return;
 
-        // Portal cameras are shared by every viewer now, so per-render state must be refreshed.
         updateCameraClearFlags(portalCamera, sourceCamera);
 
         // --- Eye pose/projection from source camera ---
