@@ -592,6 +592,7 @@ public class BasisSDKMirror : MonoBehaviour
         if (!portalCamera) return;
 
         updateCameraClearFlags(portalCamera, sourceCamera);
+        UpdateDepthRequirement(portalCamera, destination);
 
         // --- Eye pose/projection from source camera ---
         Vector3 eyeOriginWS;
@@ -831,6 +832,18 @@ public class BasisSDKMirror : MonoBehaviour
             cameraData.requiresColorOption = CameraOverrideOption.Off;
             cameraData.requiresDepthOption = CameraOverrideOption.Off;
         }
+    }
+
+    // A single-sample target rendered without the depth option comes out depth-only ("render to a depth only
+    // surface with no dummy color attachment"), so the mirror shows black. Backported from upstream d1fa73508.
+    private static void UpdateDepthRequirement(Camera portalCamera, RenderTexture destination)
+    {
+        UniversalAdditionalCameraData cameraData = portalCamera.GetUniversalAdditionalCameraData();
+        if (cameraData == null || destination == null) return;
+
+        cameraData.requiresDepthOption = BasisCameraTargetMsaa.Clamp(destination.antiAliasing) <= 1
+            ? CameraOverrideOption.On
+            : CameraOverrideOption.Off;
     }
 
     private void VisibilityFlag(bool isVisible)
