@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
 using Basis.BasisUI;
@@ -7,14 +8,9 @@ using UnityEngine.Rendering;
 
 namespace Basis.Scripts.UI
 {
-    public enum BasisMenuBackgroundTier
-    {
-        Full,
-        Low,
-        VeryLow,
-    }
 
-    public static class BasisUIBackgroundCustomization
+    [AutoStaticsCleanup]
+    public static partial class BasisUIBackgroundCustomization
     {
         private const string BackgroundShaderName = "Basis/UI/Background";
         private const string LowTierKeyword = "_BASISBG_LOW";
@@ -44,9 +40,12 @@ namespace Basis.Scripts.UI
 
         public static BasisMenuBackgroundTier ActiveTier { get; private set; } = BasisMenuBackgroundTier.Full;
 
+        public static Material SharedMaterial => _runtimeMaterial;
+
         [RuntimeInitializeOnLoadMethod]
         private static void Initialize()
         {
+            BasisSettingsSystem.OnSettingsFinishedChanges -= Apply;
             BasisSettingsSystem.OnSettingsFinishedChanges += Apply;
         }
 

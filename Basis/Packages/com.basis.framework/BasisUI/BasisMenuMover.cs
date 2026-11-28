@@ -68,12 +68,11 @@ namespace Basis.BasisUI
 
         private const float MIN_Z_SCALE = 0.01f;
         // Degenerate-value guard ONLY — deliberately far below any playable avatar scale. The old
-        // 0.055 floor (empirical TMP block-glyph limit before the atlas was mipmapped —
-        // BasisTMPAtlasMipmapBaker) rendered the menu 5.5x OVERSIZED and 5.5x TOO FAR at 0.01 avatar
-        // scale (anchor distance scales by the floored root too), while the hand/camera/raycast were
-        // true-scale: the ray hit the right targets but the pointer swept the panel at a 5.5x
-        // mismatched rate ("moving left and right but scaled by something"). The menu must stay
-        // proportional to the avatar; tiny-scale text legibility is the mipmapped atlas' job.
+        // 0.055 floor (empirical TMP block-glyph limit) rendered the menu 5.5x OVERSIZED and 5.5x
+        // TOO FAR at 0.01 avatar scale (anchor distance scales by the floored root too), while the
+        // hand/camera/raycast were true-scale: the ray hit the right targets but the pointer swept
+        // the panel at a 5.5x mismatched rate ("moving left and right but scaled by something").
+        // The menu must stay proportional to the avatar.
         public const float MIN_TMP_RENDER_SCALE = 0.005f;
 
         private bool _hasLastEyeWrite;
@@ -106,10 +105,12 @@ namespace Basis.BasisUI
             }
             BasisDeviceManagement.OnBootModeChanged += OnBootModeChanged;
             BasisLocalPlayer.OnPlayersHeightChangedNextFrame += OnAvatarHeightChange;
+            BasisHeightDriver.OnDeviceScaleChanged += OnDeviceScaleChanged;
         }
 
         private void OnDisable()
         {
+            BasisHeightDriver.OnDeviceScaleChanged -= OnDeviceScaleChanged;
             if (BasisLocalPlayer.PlayerReady)
             {
                 BasisLocalPlayer.Instance.OnAvatarSwitched -= OnAvatarHeightChange;
@@ -155,7 +156,38 @@ namespace Basis.BasisUI
         public void OnAvatarHeightChange()
         {
             BasisDebug.Log("OnAvatarHeightChange Menu Updating", BasisDebug.LogTag.Core);
+            if (InUse == PanelGroupRootMode.PlaySpaceStable && _stableHasAnchor)
+            {
+                _stableHasAnchor = false;
+                ApplyScaleOnly();
+                return;
+            }
             SetRootMode(GetFindCurrentMode());
+        }
+
+        /// <summary>
+        /// The play space just scaled about the player's head, so their hands now reach a different
+        /// distance. Scale the play-space-stable menu about the same pivot by the same ratio -- position
+        /// and size -- so it keeps the same relation to the head and hands and pointing stays on target.
+        /// The root also shifted to keep the head still; the anchor rides on the root, so undo that first.
+        /// </summary>
+        private void OnDeviceScaleChanged(BasisHeightDriver.BasisDeviceScaleChange change)
+        {
+            if (InUse != PanelGroupRootMode.PlaySpaceStable || !_stableHasAnchor || !BasisLocalPlayer.PlayerReady)
+            {
+                return;
+            }
+            BasisLocalPlayer.Instance.PlayerSelf.GetPositionAndRotation(out Vector3 playPosWS, out Quaternion playRotWS);
+            // Where the anchor was in the world before the root moved.
+            Vector3 anchorWS = (playPosWS - change.RootShift) + playRotWS * _stableLocalPos;
+            if (change.HasHead && change.OldScale > 1e-5f)
+            {
+                anchorWS = change.HeadWorld + (anchorWS - change.HeadWorld) * (change.NewScale / change.OldScale);
+            }
+            _stableLocalPos = Quaternion.Inverse(playRotWS) * (anchorWS - playPosWS);
+            ApplyScaleOnly();
+            UpdateUILocationPlaySpace();
+            BasisPhysicsSyncGate.MarkColliderMoved();
         }
 
         public void OnAvatarHeightChange(BasisHeightDriver.HeightModeChange change)
@@ -295,7 +327,7 @@ namespace Basis.BasisUI
         {
             _hasLastEyeWrite = false;
 
-            float playerHeight = BasisHeightDriver.AvatarToDefaultRatioScaledWithAvatarScale;
+            float playerHeight = BasisHeightDriver.UserToDefaultRatioScaled;
 
             GroupOffset.SetLocalPositionAndRotation(offset.Position, offset.Rotation);
 
@@ -313,7 +345,7 @@ namespace Basis.BasisUI
         /// </summary>
         private bool SetEyePose(Vector3 worldPosition, Quaternion worldRotation, float scaleFactor)
         {
-            float playerHeight = BasisHeightDriver.AvatarToDefaultRatioScaledWithAvatarScale;
+            float playerHeight = BasisHeightDriver.UserToDefaultRatioScaled;
 
             Vector3 scaledOffset = Vector3.Scale(HeadOffset.Position, new Vector3(scaleFactor, scaleFactor, 1f));
             Quaternion offsetRotation = HeadOffset.Rotation;
@@ -369,7 +401,7 @@ namespace Basis.BasisUI
             offsetScale.z = Mathf.Max(MIN_Z_SCALE, offsetScale.z);
             GroupOffset.localScale = offsetScale;
 
-            transform.localScale = Vector3.one * GetRenderSafeMenuScale(BasisHeightDriver.AvatarToDefaultRatioScaledWithAvatarScale);
+            transform.localScale = Vector3.one * GetRenderSafeMenuScale(BasisHeightDriver.UserToDefaultRatioScaled);
         }
 
         // Menu was designed at 80 FOV
@@ -471,7 +503,7 @@ namespace Basis.BasisUI
                         break;
                     }
                     BasisLocalCameraDriver.GetPositionAndRotation(out Vector3 CameraPosition, out Quaternion CameraRotation);
-                    Quaternion floatingRotation = Quaternion.LookRotation(CameraRotation * Vector3.forward, Vector3.up);
+                    Quaternion floatingRotation = Quaternion.LookRotation(CameraRotation * Vector3.forward, Vector3.up * BasisLocalPlayspaceMover.FlipUpSign);
                     transform.SetPositionAndRotation(CameraPosition + VRRootOffset, floatingRotation);
                     break;
 
@@ -496,7 +528,7 @@ namespace Basis.BasisUI
 
             // Apply playspace transform to captured playspace-local anchor
             Vector3 targetPos = playPosWS + (playRotWS * _stableLocalPos);
-            Quaternion targetRot = playRotWS * _stableLocalRot;
+            Quaternion targetRot = BasisLocalPlayspaceMover.ApplyFlipToWorldRotation(playRotWS) * _stableLocalRot;
 
             if (_hasLastStableWrite && _lastStablePos == targetPos && _lastStableRot == targetRot)
             {
@@ -507,6 +539,9 @@ namespace Basis.BasisUI
             _lastStablePos = targetPos;
             _lastStableRot = targetRot;
             _hasLastStableWrite = true;
+            // Physics.autoSyncTransforms is off project-wide, so without this the pointer ray keeps
+            // hitting the menu's colliders where they were until the next physics step.
+            BasisPhysicsSyncGate.MarkColliderMoved();
         }
 
         private static float ExtractPitchDegreesNoRoll(Quaternion localRot)
@@ -518,38 +553,14 @@ namespace Basis.BasisUI
         }
 
         // Add near the other constants / fields:
-        private const float STABLE_RECENTER_TOLERANCE_MULT = 2.25f;   // how far beyond intended distance before we recenter
-        private const float STABLE_RECENTER_MIN_WORLD_DIST = 0.75f;   // absolute minimum threshold (meters), avoids tiny-scale jitter
         private const float STABLE_MAX_DOWNWARD_PITCH_DEG = 30f;      // cap captured downward pitch so spawning while looking down keeps the menu off the torso
-
-        /// <summary>
-        /// Expected menu distance from the head in world meters, accounting for avatar-to-default scaling.
-        /// In PlaySpaceStable, distance is controlled by GroupOffset local Z (default 0.5).
-        /// Root (transform) is scaled by BasisHeightDriver.AvatarToDefaultRatioScaledWithAvatarScale.
-        /// </summary>
-        private float GetExpectedStableMenuDistanceWorld()
-        {
-            // GroupOffset.localPosition.z is in root-local units
-            float localZ = Mathf.Abs(GroupOffset.localPosition.z);
-
-            // Root scale converts local units -> world units.
-            // In your setup, root scale is avatar-compensation (AvatarToDefaultRatioScaledWithAvatarScale).
-            // Use lossyScale.z to capture actual world scaling even if hierarchy changes.
-            float rootWorldScaleZ = Mathf.Abs(transform.lossyScale.z);
-
-            // Expected world distance along forward axis
-            float expected = localZ * rootWorldScaleZ;
-
-            // Safety clamp in case scale is weird / tiny.
-            return Mathf.Max(expected, 0.01f);
-        }
 
         private void CaptureStableAnchorIfNeeded()
         {
             // If already anchored, verify we didn't drift too far away.
             if (_stableHasAnchor)
             {
-                if (!BasisLocalCameraDriver.HasInstance || GroupOffset == null)
+                if (!BasisSettingsDefaults.MenuTeleport.RawValue || !BasisLocalCameraDriver.HasInstance || GroupOffset == null)
                 {
                     // Can't validate; keep anchor.
                     return;
@@ -560,11 +571,7 @@ namespace Basis.BasisUI
                 // Measure distance from head to the actual UI group (not the root).
                 float currentDist = Vector3.Distance(camPosWS, GroupOffset.position);
 
-                // Height-aware "intended" distance.
-                float expectedDist = GetExpectedStableMenuDistanceWorld();
-
-                // Allow some tolerance; also enforce a minimum meter threshold so small avatars don't cause constant recaptures.
-                float maxAllowed = Mathf.Max(expectedDist * STABLE_RECENTER_TOLERANCE_MULT, STABLE_RECENTER_MIN_WORLD_DIST);
+                float maxAllowed = Mathf.Max(BasisSettingsDefaults.MenuTeleportDistance.RawValue * Mathf.Abs(transform.lossyScale.z), 0.01f);
 
                 if (currentDist > maxAllowed)
                 {
@@ -587,8 +594,9 @@ namespace Basis.BasisUI
             // Camera pose (head/eye)
             BasisLocalCameraDriver.GetPositionAndRotation(out Vector3 camPosWS2, out Quaternion camRotWS);
 
-            // Head rotation in playspace-local space
-            Quaternion headLocal = Quaternion.Inverse(playRotWS) * camRotWS;
+            // Head rotation in rig-local space
+            Quaternion rigRotWS = BasisLocalPlayspaceMover.ApplyFlipToWorldRotation(playRotWS);
+            Quaternion headLocal = Quaternion.Inverse(rigRotWS) * camRotWS;
 
             float pitch = -ExtractPitchDegreesNoRoll(headLocal);
             pitch = Mathf.Min(pitch, STABLE_MAX_DOWNWARD_PITCH_DEG);
@@ -598,7 +606,7 @@ namespace Basis.BasisUI
                 Quaternion.Euler(0f, headLocal.eulerAngles.y, 0f) *
                 Quaternion.Euler(pitch, 0f, 0f);
 
-            Quaternion spawnRotWS = playRotWS * spawnLocalRotNoRoll;
+            Quaternion spawnRotWS = rigRotWS * spawnLocalRotNoRoll;
 
             // Place the root at the spawn pose once (then we follow playspace)
             transform.SetPositionAndRotation(camPosWS2, spawnRotWS);

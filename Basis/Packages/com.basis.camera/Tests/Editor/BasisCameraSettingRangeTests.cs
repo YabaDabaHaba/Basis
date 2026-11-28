@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using Basis.BasisUI;
 using Basis.BasisUI.HandHeldCamera;
 using NUnit.Framework;
 using UnityEngine;
@@ -205,6 +206,15 @@ namespace Basis.Tests.Camera
             Assert.That(defaults.resolutionIndex, Is.InRange(0, new BasisHandHeldCameraMetaData().resolutions.Length - 1));
             Assert.That(defaults.formatIndex, Is.InRange(0, new BasisHandHeldCameraMetaData().formats.Length - 1));
             Assert.That(defaults.backgroundMode, Is.InRange(0, Enum.GetValues(typeof(BasisCameraBackgroundMode)).Length - 1));
+
+            // The film grading. Each of these has a neutral its control has to be able to return
+            // to, and a default outside the slider would be a look nobody could undo.
+            Assert.That(defaults.filmLift, Is.InRange(BasisHandHeldCameraUI.MinFilmLift, BasisHandHeldCameraUI.MaxFilmLift));
+            Assert.That(defaults.splitToningBalance,
+                Is.InRange(BasisHandHeldCameraUI.MinSplitToningBalance, BasisHandHeldCameraUI.MaxSplitToningBalance));
+            Assert.That(defaults.filmGrainResponse, Is.InRange(0f, 1f));
+            Assert.That(defaults.filmGrainType,
+                Is.InRange(0, (int)UnityEngine.Rendering.Universal.FilmGrainLookup.Large02));
         }
 
         [Test]
@@ -357,10 +367,45 @@ namespace Basis.Tests.Camera
         [Test]
         public void TheDetachedMarkerDropdownHasOneLabelPerMode()
         {
-            Assert.That(BasisHandHeldCameraPanelProvider.DetachedMarkerLabelsForTest.Length,
+            Assert.That(BasisHandHeldCameraPanelProvider.DetachedMarkerKeysForTest.Length,
                 Is.EqualTo(Enum.GetValues(typeof(BasisCameraDetachedMarker)).Length),
                 "The dropdown casts its index straight to the enum, so a missing label makes a mode unreachable " +
                 "and a spare one selects a mode that does not exist.");
+        }
+
+        [Test]
+        public void TheEaseDropdownsHaveOneLabelPerCurve()
+        {
+            // Both ease dropdowns cast their index straight to the enum, so a missing label makes a
+            // curve unreachable and a spare one selects a curve that does not exist.
+            Assert.That(BasisHandHeldCameraPanelProvider.DollyEaseKeysForTest.Length,
+                Is.EqualTo(Enum.GetValues(typeof(Basis.Cinematics.BasisCameraEase)).Length));
+        }
+
+        [Test]
+        public void TheAimPointDropdownHasOneLabelPerPoint()
+        {
+            Assert.That(BasisHandHeldCameraPanelProvider.AimPointKeysForTest.Length,
+                Is.EqualTo(Enum.GetValues(typeof(Basis.Cinematics.BasisCameraAimPoint)).Length),
+                "The dropdown indexes the aim-point catalogue, so a missing label makes a point unreachable.");
+        }
+
+        [Test]
+        public void EveryDropdownOptionKeyHasATranslationAndATooltip()
+        {
+            // The options are keys rather than text, so a key with nothing behind it shows as the
+            // key itself in the list. The tooltip is what tells you which option to pick at all.
+            foreach (string key in BasisHandHeldCameraPanelProvider.OptionKeysForTest)
+            {
+                Assert.That(BasisLocalization.TryGet(key, out string label), Is.True,
+                    $"{key} has no translation, so the dropdown would show the key.");
+                Assert.That(label, Is.Not.Empty);
+
+                Assert.That(BasisLocalization.TryGet(key + ".tooltip", out string tooltip) ||
+                            BasisLocalization.TryGet(key + ".description", out tooltip), Is.True,
+                    $"{key} has no tooltip or description, so hovering it explains nothing.");
+                Assert.That(tooltip, Is.Not.Empty);
+            }
         }
 
         [Test]
@@ -399,22 +444,28 @@ namespace Basis.Tests.Camera
         }
 
         [Test]
-        public void EveryBackgroundModeNamesAColourAndOnlyWorldIsTransparentToTheScene()
+        public void EveryBackgroundModeResolvesAndOnlyTransparentClearsWithZeroAlpha()
         {
             // The dropdown casts its index to this enum, and every entry has to resolve to
             // something the camera can clear to.
             foreach (BasisCameraBackgroundMode mode in Enum.GetValues(typeof(BasisCameraBackgroundMode)))
             {
                 Color custom = new Color(0.2f, 0.4f, 0.6f, 1f);
-                Color resolved = BasisHandHeldCamera.ColorForBackgroundMode(mode, custom);
+                Color resolved = BasisCameraBackgrounds.ColorFor(mode, custom);
 
-                Assert.That(resolved.a, Is.GreaterThan(0f), $"{mode} resolves to a transparent clear colour.");
+                if (mode == BasisCameraBackgroundMode.Transparent)
+                    Assert.That(resolved.a, Is.Zero, "Transparent must produce a zero-alpha clear for Spout compositing.");
+                else
+                    Assert.That(resolved.a, Is.GreaterThan(0f), $"{mode} unexpectedly resolves to a transparent clear colour.");
             }
 
-            Assert.That(BasisHandHeldCamera.ColorForBackgroundMode(BasisCameraBackgroundMode.Custom, Color.red),
+            Assert.That(BasisCameraBackgrounds.ColorFor(BasisCameraBackgroundMode.Custom, Color.red),
                 Is.EqualTo(Color.red), "Custom is the only mode that has to follow the colour picker.");
             Assert.That((int)BasisCameraBackgroundMode.World, Is.Zero,
                 "World has to be the zero value so an old settings file zero-fills to the world, not a green screen.");
+            Assert.That((int)BasisCameraBackgroundMode.Custom, Is.EqualTo(6),
+                "Existing persisted background values must not move when Transparent is added.");
+            Assert.That((int)BasisCameraBackgroundMode.Transparent, Is.EqualTo(7));
         }
 
         // ---------- Exposure ----------

@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Common;
@@ -17,7 +18,8 @@ namespace Basis.Scripts.UI
     /// Custom input module that manages text input focus, virtual keyboard spawning, and navigation
     /// for TMP and legacy InputFields. Handles Tab/Enter flows and locks player movement while typing.
     /// </summary>
-    public class BasisInputModuleHandler : BaseInputModule
+    [AutoStaticsCleanup]
+    public partial class BasisInputModuleHandler : BaseInputModule
     {
         /// <summary>
         /// Reference to the active <see cref="UnityEngine.EventSystems.EventSystem"/>.
@@ -49,6 +51,14 @@ namespace Basis.Scripts.UI
         private TMP_InputField lastCaretVisibilityField;
         private int lastCaretVisibilityPosition;
         private int lastCaretVisibilityTextLength;
+
+        private UnityEngine.Object caretArbiterTarget;
+        private bool hasCaretArbiterSnapshot;
+        private int caretArbiterPosition;
+        private int caretArbiterLength;
+        private bool fieldDrivesOwnCaret;
+
+        private bool compositionActive;
 
         /// <summary>
         /// Currently selected TMP input field (if any).
@@ -117,6 +127,8 @@ namespace Basis.Scripts.UI
 
             UnsubscribePhysicalKeyboard();
             ResetPhysicalKeyboardText();
+            ResetCaretArbiter();
+            compositionActive = false;
             BasisTextFieldCaret.RestoreOverflowMode();
 
             tabAction.Disable();
@@ -328,12 +340,17 @@ namespace Basis.Scripts.UI
             var localPlayer = BasisLocalPlayer.Instance; // currently unused but kept for context
             basisUIRaycastProcess.Simulate();
 
+            // Selection moving to a non-field selectable — a dropdown option after typing in its
+            // search box, any button — must release the typing locks exactly like a null selection,
+            // or crouch and movement stay locked until something clears UI selection entirely.
+            bool selectionIsInputField = false;
             if (EventSystem.currentSelectedGameObject != null)
             {
                 var data = GetBaseEventData();
 
                 if (EventSystem.currentSelectedGameObject.TryGetComponent(out CurrentSelectedTMP_InputField))
                 {
+                    selectionIsInputField = true;
                     CurrentSelectedInputField = null;
                     if (BasisMenuVirtualKeyboardPanel.HasInstance)
                     {
@@ -357,6 +374,7 @@ namespace Basis.Scripts.UI
                 {
                     if (EventSystem.currentSelectedGameObject.TryGetComponent(out CurrentSelectedInputField))
                     {
+                        selectionIsInputField = true;
                         CurrentSelectedTMP_InputField = null;
                         if (BasisMenuVirtualKeyboardPanel.HasInstance)
                         {
@@ -379,23 +397,20 @@ namespace Basis.Scripts.UI
                     }
                 }
             }
-            else
+
+            if (selectionIsInputField == false && HasHoverONInput)
             {
-                if (HasHoverONInput)
-                {
-                    HasHoverONInput = false;
-                    UnsubscribePhysicalKeyboard();
-                    CurrentSelectedTMP_InputField = null;
-                    CurrentSelectedInputField = null;
-                    MovementLock.Remove(nameof(BasisInputModuleHandler));
-                    CrouchingLock.Remove(nameof(BasisInputModuleHandler));
-                    var data = GetBaseEventData();
-                    ExecuteEvents.Execute(EventSystem.currentSelectedGameObject, data, ExecuteEvents.submitHandler);
-                }
+                HasHoverONInput = false;
+                UnsubscribePhysicalKeyboard();
+                CurrentSelectedTMP_InputField = null;
+                CurrentSelectedInputField = null;
+                MovementLock.Remove(nameof(BasisInputModuleHandler));
+                CrouchingLock.Remove(nameof(BasisInputModuleHandler));
             }
 
             if (HasHoverONInput)
             {
+                compositionActive = ReadCompositionActive();
                 EnsurePhysicalKeyboardSubscription();
                 HandleCaretNavigation();
                 HandlePhysicalKeyboardText();
@@ -403,11 +418,36 @@ namespace Basis.Scripts.UI
             }
             else
             {
+                compositionActive = false;
                 caretHeldDirection = 0;
                 lastCaretVisibilityField = null;
+                ResetCaretArbiter();
                 ResetPhysicalKeyboardText();
                 BasisTextFieldCaret.RestoreOverflowMode();
             }
+        }
+
+        private bool ReadCompositionActive()
+        {
+            BaseInput baseInput = input;
+            if (baseInput == null)
+            {
+                return false;
+            }
+            return string.IsNullOrEmpty(baseInput.compositionString) == false;
+        }
+
+        /// <summary>
+        /// True while an IME composition is being converted, in which case Enter/Tab belong to the
+        /// IME rather than to UI submit/navigation.
+        /// </summary>
+        public bool IsComposingText()
+        {
+            if (HasHoverONInput == false)
+            {
+                return false;
+            }
+            return compositionActive || ReadCompositionActive();
         }
 
         private void TrackCaretVisibility()
@@ -440,12 +480,32 @@ namespace Basis.Scripts.UI
             if (tmp == null && legacy == null)
             {
                 caretHeldDirection = 0;
+                ResetCaretArbiter();
                 return;
             }
+
+            UnityEngine.Object target = tmp != null ? tmp : (UnityEngine.Object)legacy;
+            if (target != caretArbiterTarget)
+            {
+                caretArbiterTarget = target;
+                hasCaretArbiterSnapshot = false;
+                fieldDrivesOwnCaret = false;
+            }
+
+            bool focused = tmp != null ? tmp.isFocused : legacy.isFocused;
+            if (focused == false)
+            {
+                fieldDrivesOwnCaret = false;
+            }
+
+            int caretPosition = ReadCaretPosition(tmp, legacy);
+            int textLength = ReadTextLength(tmp, legacy);
+            bool caretMovedElsewhere = hasCaretArbiterSnapshot && textLength == caretArbiterLength && caretPosition != caretArbiterPosition;
 
             int direction = 0;
             bool shift = false;
             bool ctrl = false;
+            bool fromKeyboard = false;
 
             Keyboard keyboard = Keyboard.current;
             if (keyboard != null)
@@ -455,6 +515,7 @@ namespace Basis.Scripts.UI
                 if (left != right)
                 {
                     direction = right ? 1 : -1;
+                    fromKeyboard = true;
                 }
                 shift = keyboard.shiftKey.isPressed;
                 ctrl = keyboard.ctrlKey.isPressed;
@@ -476,7 +537,22 @@ namespace Basis.Scripts.UI
             if (direction == 0)
             {
                 caretHeldDirection = 0;
+                SnapshotCaretArbiter(tmp, legacy);
                 return;
+            }
+
+            if (fromKeyboard && focused)
+            {
+                if (caretMovedElsewhere && (caretPosition > caretArbiterPosition ? 1 : -1) == direction)
+                {
+                    fieldDrivesOwnCaret = true;
+                }
+                if (fieldDrivesOwnCaret)
+                {
+                    caretHeldDirection = 0;
+                    SnapshotCaretArbiter(tmp, legacy);
+                    return;
+                }
             }
 
             float time = Time.unscaledTime;
@@ -487,6 +563,7 @@ namespace Basis.Scripts.UI
             }
             else if (time < caretNextRepeatTime)
             {
+                SnapshotCaretArbiter(tmp, legacy);
                 return;
             }
             else
@@ -495,6 +572,34 @@ namespace Basis.Scripts.UI
             }
 
             BasisTextFieldCaret.MoveCaret(tmp, legacy, direction, shift, ctrl);
+            SnapshotCaretArbiter(tmp, legacy);
+        }
+
+        private static int ReadCaretPosition(TMP_InputField tmp, InputField legacy)
+        {
+            if (tmp != null)
+            {
+                return tmp.stringPosition;
+            }
+            if (legacy != null)
+            {
+                return legacy.caretPosition;
+            }
+            return 0;
+        }
+
+        private void SnapshotCaretArbiter(TMP_InputField tmp, InputField legacy)
+        {
+            caretArbiterPosition = ReadCaretPosition(tmp, legacy);
+            caretArbiterLength = ReadTextLength(tmp, legacy);
+            hasCaretArbiterSnapshot = true;
+        }
+
+        private void ResetCaretArbiter()
+        {
+            caretArbiterTarget = null;
+            hasCaretArbiterSnapshot = false;
+            fieldDrivesOwnCaret = false;
         }
 
         private static float ReadLeftHandStickX()
@@ -529,6 +634,10 @@ namespace Basis.Scripts.UI
         {
             if (context.performed)
             {
+                if (IsComposingText())
+                {
+                    return;
+                }
                 GameObject CurrentGameObject = EventSystem.currentSelectedGameObject;
                 if (CurrentGameObject == null)
                 {
@@ -549,6 +658,10 @@ namespace Basis.Scripts.UI
         {
             if (context.performed)
             {
+                if (IsComposingText())
+                {
+                    return;
+                }
                 GameObject current = EventSystem.currentSelectedGameObject;
                 if (current != null)
                 {

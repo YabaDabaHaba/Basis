@@ -1,4 +1,5 @@
-﻿using System;
+﻿using Unity.Scripting.LifecycleManagement;
+using System;
 using Basis.Scripts.Networking;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -11,7 +12,8 @@ namespace Basis.ImagePickup
     /// Animation compositor resources are created lazily. Payload-backed animations also release
     /// decoded frame data after remaining outside or occluded from gameplay cameras for a grace period.
     /// </summary>
-    public sealed class BasisAnimatedImagePlayer : MonoBehaviour
+    [AutoStaticsCleanup]
+    public sealed partial class BasisAnimatedImagePlayer : MonoBehaviour
     {
         private const BasisDebug.LogTag LogTag = BasisDebug.LogTag.Rendering;
 
@@ -20,7 +22,7 @@ namespace Basis.ImagePickup
 
         private BasisAnimatedImageData _data;
         private BasisNativeAnimationPayload _reloadPayload;
-        private BasisBurstAnimationDecodeRequest _reloadRequest;
+        private IBasisAnimationDecodeRequest _reloadRequest;
         private BasisImagePickupObject _pickup;
         private BasisAnimatedImageGpuCanvas _gpuCanvas;
         private BasisAnimatedImageCpuCanvas _cpuCanvas;
@@ -45,20 +47,38 @@ namespace Basis.ImagePickup
         private bool _hasPartialAlpha;
         private bool _initialized;
         private bool _displayTextureBound;
+        private Texture2D _directPage;
+        private Vector4 _directScaleOffset;
         private bool _destroying;
 
         public bool IsInitialized => _initialized;
         public bool IsHidden => _pickup == null || _pickup.IsHidden;
         internal BasisImagePickupObject Pickup => _pickup;
-        internal ushort OwnerId => _pickup != null ? _pickup.OwnerId : (ushort)0;
+        /// <summary>
+        /// The owning player's net id, and false once the pickup has gone. Every net id is a real
+        /// player — the first to join an instance is id 0 — so a detached player has to report no
+        /// owner rather than fall back on an id that belongs to somebody.
+        /// </summary>
+        internal bool TryGetOwnerId(out ushort ownerId)
+        {
+            if (_pickup != null)
+            {
+                ownerId = _pickup.OwnerId;
+                return true;
+            }
+
+            ownerId = 0;
+            return false;
+        }
         internal bool IsFaceVisible => _faceVisible;
-        internal bool HasDecodedData => _data != null;
+        internal bool HasDecodedData => _data != null && _data.HasPixels;
         public long PlaybackEpochUtcTicks => _playbackEpochUtcTicks;
         public BasisAnimatedImageData Data => _data;
         internal long DecodedFramePixels => _decodedFramePixels;
         internal long CanvasPixels => _canvasPixels;
         internal bool CanReleaseDecodedData =>
 			_data != null && _reloadPayload != null && _reloadPayload.IsCreated;
+        internal BasisNativeAnimationPayload ReloadPayload => _reloadPayload;
         public Texture OutputTexture =>
 			_gpuCanvas != null ? _gpuCanvas.OutputTexture : _cpuCanvas?.OutputTexture;
         internal bool HasAllocatedCompositor =>
@@ -234,6 +254,7 @@ namespace Basis.ImagePickup
                     {
                         if (!_gpuCanvas.TryPrepareFrameAtlas(ref pixelsRemaining))
                             return;
+                        ReleaseAtlasSourcePixels();
                     }
                     catch (Exception exception)
                     {
@@ -248,6 +269,12 @@ namespace Basis.ImagePickup
                     }
                 }
 			}
+
+            if (_gpuCanvas != null && _gpuCanvas.TryGetDirectFrame(targetFrameIndex, out Texture2D directPage, out Vector4 directScaleOffset))
+            {
+                BindDirectFrame(directPage, directScaleOffset);
+                return;
+            }
 
             int transitions;
             if (_gpuCanvas != null)
@@ -335,7 +362,14 @@ namespace Basis.ImagePickup
         private bool EnsureAnimationData()
         {
             if (_data != null)
-                return true;
+            {
+                if (_data.HasPixels || HasAllocatedCompositor)
+                    return true;
+                if (!CanReleaseDecodedData)
+                    return false;
+                _data.Dispose();
+                _data = null;
+            }
             if (_reloadFailed || _reloadPayload == null || !_reloadPayload.IsCreated)
             {
                 return false;
@@ -350,10 +384,8 @@ namespace Basis.ImagePickup
             _reservedReloadNativeBytes = _reloadNativeByteEstimate;
             try
             {
-                _reloadRequest = new BasisBurstAnimationDecodeRequest(
-                    _reloadPayload.Bytes,
-                    _reloadPayload.Length,
-                    false,
+                _reloadRequest = BasisAnimatedImageJobs.ScheduleAnimationDecode(
+                    _reloadPayload,
                     ResolveReloadDecodeTrust(_pickup != null && _pickup.IsOwner)
                 );
                 return false;
@@ -447,6 +479,26 @@ namespace Basis.ImagePickup
             BasisImagePickupManager.ReleaseReloadDecodeSlot(this, reservedBytes);
         }
 
+        private void ReleaseAtlasSourcePixels()
+        {
+            if (_data != null && _data.HasPixels && _reloadPayload != null && _reloadPayload.IsCreated)
+                _data.ReleasePixels();
+        }
+
+        internal void SuspendForAdminLock()
+        {
+            if (!_initialized)
+                return;
+            if (_reloadRequest != null)
+            {
+                if (!_reloadRequest.IsCompleted)
+                    return;
+                CompleteReload(false);
+            }
+            if (HasAllocatedCompositor || CanReleaseDecodedData || _displayTextureBound)
+                SuspendToPoster(true);
+        }
+
         internal float GetDistanceSquared(Vector3 position)
         {
             return (transform.position - position).sqrMagnitude;
@@ -526,11 +578,17 @@ namespace Basis.ImagePickup
 			if (_cpuCanvas != null)
                 return;
 
+            if (_data == null || !_data.HasPixels)
+            {
+                SuspendToPoster(true);
+                return;
+            }
             _preferCpuFallback = true;
             _gpuCanvas?.Dispose();
             _gpuCanvas = null;
             _pickup?.SetPosterDisplayTexture();
             _displayTextureBound = false;
+            _directPage = null;
             try
                 {
                     _cpuCanvas = new BasisAnimatedImageCpuCanvas(_data);
@@ -625,8 +683,9 @@ namespace Basis.ImagePickup
         {
             _pickup?.SetPosterDisplayTexture();
             _displayTextureBound = false;
+            _directPage = null;
             DisposeCanvases();
-			if (releaseDecodedData && CanReleaseDecodedData)
+            if ((releaseDecodedData || (_data != null && !_data.HasPixels)) && CanReleaseDecodedData)
             {
                 _data.Dispose();
                 _data = null;
@@ -635,10 +694,21 @@ namespace Basis.ImagePickup
 
         private void BindDisplayTexture()
         {
-            if (_displayTextureBound || _pickup == null || OutputTexture == null)
+            if ((_displayTextureBound && _directPage == null) || _pickup == null || OutputTexture == null)
                 return;
-            _pickup.SetAnimatedDisplayTexture(OutputTexture, _hasAnyAlpha, _hasPartialAlpha);
+            _pickup.SetAnimatedDisplayTexture(OutputTexture, BasisImagePickupObject.IdentityScaleOffset, _hasAnyAlpha, _hasPartialAlpha, !_displayTextureBound);
             _displayTextureBound = true;
+            _directPage = null;
+        }
+
+        private void BindDirectFrame(Texture2D page, Vector4 scaleOffset)
+        {
+            if ((_displayTextureBound && ReferenceEquals(_directPage, page) && _directScaleOffset.Equals(scaleOffset)) || _pickup == null)
+                return;
+            _pickup.SetAnimatedDisplayTexture(page, scaleOffset, _hasAnyAlpha, _hasPartialAlpha, !_displayTextureBound);
+            _displayTextureBound = true;
+            _directPage = page;
+            _directScaleOffset = scaleOffset;
         }
 
         /// <summary>Synchronously releases every native resource owned by this player.</summary>
@@ -653,6 +723,7 @@ namespace Basis.ImagePickup
             BasisImagePickupManager.UnregisterAnimatedPlayer(this);
             _pickup?.SetPosterDisplayTexture();
             _displayTextureBound = false;
+            _directPage = null;
             DisposeCanvases();
             _data?.Dispose();
             _data = null;

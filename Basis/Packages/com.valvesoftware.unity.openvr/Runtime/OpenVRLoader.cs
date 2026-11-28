@@ -120,6 +120,7 @@ namespace Unity.XR.OpenVR
     }
 #endif
 
+    [Unity.Scripting.LifecycleManagement.NoAutoStaticsCleanup]
     public class OpenVRLoader : XRLoaderHelper
 #if UNITY_EDITOR
     , IXRLoaderPreInit
@@ -180,9 +181,15 @@ namespace Unity.XR.OpenVR
                 settings.InitializeActionManifestFileRelativeFilePath();
 
                 userDefinedSettings.actionManifestPath = settings.ActionManifestFileRelativeFilePath;
+                if (IsDefaultManifest(userDefinedSettings.actionManifestPath))
+                {
+                    userDefinedSettings.actionManifestPath = OpenVRActionManifest.ReplaceFileName(userDefinedSettings.actionManifestPath, OpenVRActionManifest.Choose());
+                }
 
                 SetUserDefinedSettings(userDefinedSettings); 
             }
+#else
+            ApplyPlayerManifestChoice();
 #endif
             
             CreateSubsystem<XRDisplaySubsystemDescriptor, XRDisplaySubsystem>(s_DisplaySubsystemDescriptors, "OpenVR Display");
@@ -198,12 +205,63 @@ namespace Unity.XR.OpenVR
             CreateSubsystem<XRInputSubsystemDescriptor, XRInputSubsystem>(s_InputSubsystemDescriptors, "OpenVR Input");
 
             OpenVREvents.Initialize();
-            TickCallbackDelegate callback = TickCallback;
-            RegisterTickCallback(callback);
-            callback(0);
+            RegisterTickCallback(s_TickCallback);
+            s_TickCallback(0);
 
             return displaySubsystem != null && inputSubsystem != null;
         }
+
+        private static bool IsDefaultManifest(string manifestPath)
+        {
+            return !string.IsNullOrEmpty(manifestPath) && Path.GetFileName(manifestPath.Replace('\\', '/')) == OpenVRActionManifest.DefaultFileName;
+        }
+
+#if !UNITY_EDITOR
+        private static void ApplyPlayerManifestChoice()
+        {
+            string settingsPath = Path.Combine(Application.streamingAssetsPath, OpenVRSettings.StreamingAssetsFolderName, "OpenVRSettings.asset");
+            if (!File.Exists(settingsPath))
+            {
+                return;
+            }
+            ushort stereo = 0, initialization = 0, mirror = 0;
+            bool hasStereo = false, hasInitialization = false, hasMirror = false;
+            string manifest = null;
+            foreach (string line in File.ReadAllLines(settingsPath))
+            {
+                int colon = line.IndexOf(':');
+                if (colon < 0)
+                {
+                    continue;
+                }
+                string key = line.Substring(0, colon).Trim(), value = line.Substring(colon + 1).Trim();
+                switch (key)
+                {
+                    case "StereoRenderingMode": hasStereo = ushort.TryParse(value, out stereo); break;
+                    case "InitializationType": hasInitialization = ushort.TryParse(value, out initialization); break;
+                    case "MirrorView": hasMirror = ushort.TryParse(value, out mirror); break;
+                    case "ActionManifestFileRelativeFilePath": manifest = value; break;
+                }
+            }
+            if (!hasStereo || !hasInitialization || !hasMirror || !IsDefaultManifest(manifest))
+            {
+                return;
+            }
+            string chosen = OpenVRActionManifest.Choose();
+            if (chosen == OpenVRActionManifest.DefaultFileName)
+            {
+                return;
+            }
+            UserDefinedSettings userDefinedSettings;
+            userDefinedSettings.stereoRenderingMode = stereo;
+            userDefinedSettings.initializationType = initialization;
+            userDefinedSettings.mirrorViewMode = mirror;
+            userDefinedSettings.editorAppKey = string.Empty;
+            userDefinedSettings.applicationName = string.Empty;
+            userDefinedSettings.actionManifestPath = Path.Combine(Application.streamingAssetsPath, OpenVRSettings.StreamingAssetsFolderName, chosen);
+            SetUserDefinedSettings(userDefinedSettings);
+        }
+#endif
 
         private string GetEscapedApplicationName()
         {
@@ -252,6 +310,7 @@ namespace Unity.XR.OpenVR
         private void SetupFileSystemWatcher()
         {
             watcherThread = new System.Threading.Thread(new System.Threading.ThreadStart(ManualFileWatcherLoop));
+            watcherThread.IsBackground = true;
             watcherThread.Start();
         }
 
@@ -274,7 +333,10 @@ namespace Unity.XR.OpenVR
                 {
                     lastLength = -1;
                 }
-                System.Threading.Thread.Sleep(1000);
+                for (int slice = 0; slice < 10 && running; slice++)
+                {
+                    System.Threading.Thread.Sleep(100);
+                }
             }
         }
 
@@ -282,7 +344,8 @@ namespace Unity.XR.OpenVR
         {
             if (watcherThread != null)
             {
-                watcherThread.Abort();
+                running = false;
+                watcherThread.Join(500);
                 watcherThread = null;
             }
         }
@@ -433,10 +496,19 @@ namespace Unity.XR.OpenVR
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void TickCallbackDelegate(int value);
 
+        private static readonly TickCallbackDelegate s_TickCallback = TickCallback;
+
         [AOT.MonoPInvokeCallback(typeof(TickCallbackDelegate))]
         public static void TickCallback(int value)
         {
-            OpenVREvents.Update();
+            try
+            {
+                OpenVREvents.Update();
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e);
+            }
         }
 
 #if UNITY_EDITOR

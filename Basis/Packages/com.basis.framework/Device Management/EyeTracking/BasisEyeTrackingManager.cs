@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System.Collections.Generic;
 using Basis.Scripts.Drivers;
 using Unity.Mathematics;
@@ -11,7 +12,8 @@ namespace Basis.Scripts.Device_Management.EyeTracking
     /// Developer source-order preference, and the legacy BasisLocalCameraDriver gaze
     /// statics are kept in sync for VRS. Pumped from BasisEventDriver's central tick.
     /// </summary>
-    public static class BasisEyeTrackingManager
+    [AutoStaticsCleanup]
+    public static partial class BasisEyeTrackingManager
     {
         private const float GazeConvergenceDistance = 10f;
 
@@ -29,6 +31,8 @@ namespace Basis.Scripts.Device_Management.EyeTracking
 
         private const float HmdPresenceTimeoutSeconds = 2f;
         private static float _lastHmdActiveTime = float.NegativeInfinity;
+
+        public static string HmdSourceName;
 
         /// <summary>
         /// True when an HMD eye source has delivered valid gaze recently (blink/dropout tolerant).
@@ -69,6 +73,7 @@ namespace Basis.Scripts.Device_Management.EyeTracking
         {
             BasisEyeTrackingData hmdData = default;
             BasisEyeTrackingData oscData = default;
+            string hmdName = null;
             bool hmdHas = false;
             bool oscHas = false;
             bool hmdActive = false;
@@ -90,6 +95,7 @@ namespace Basis.Scripts.Device_Management.EyeTracking
                         BasisEyeTrackingData d = default;
                         hmdHas = provider.TryGetEyeData(ref d);
                         hmdData = d;
+                        if (hmdHas) hmdName = provider.DisplayName;
                     }
                 }
                 else
@@ -105,7 +111,11 @@ namespace Basis.Scripts.Device_Management.EyeTracking
             }
 
             bool hmdGaze = hmdHas && (hmdData.HasWorldRay || hmdData.HasPerEyeAngles);
-            if (hmdGaze) _lastHmdActiveTime = Time.unscaledTime;
+            if (hmdGaze)
+            {
+                _lastHmdActiveTime = Time.unscaledTime;
+                HmdSourceName = hmdName;
+            }
             bool oscGaze = oscHas && (oscData.HasWorldRay || oscData.HasPerEyeAngles);
 
             BasisEyeTrackingData merged = default;
@@ -175,7 +185,7 @@ namespace Basis.Scripts.Device_Management.EyeTracking
             {
                 BasisEyeMath.WorldRayToPerEyeAngles(
                     data.GazeOrigin, data.GazeDirection, GazeConvergenceDistance,
-                    BasisLocalCameraDriver.LeftEyePosition(), BasisLocalCameraDriver.RightEyePosition(), headRot,
+                    BasisLocalCameraDriver.LeftEyeWorldPosition(), BasisLocalCameraDriver.RightEyeWorldPosition(), headRot,
                     out data.LeftAngles, out data.RightAngles);
                 data.HasPerEyeAngles = true;
             }

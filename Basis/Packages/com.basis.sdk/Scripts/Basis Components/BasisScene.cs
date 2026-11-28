@@ -1,19 +1,27 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
 namespace Basis.Scripts.BasisSdk
 {
+    public enum BasisSceneSpawnMode : byte
+    {
+        SpawnPoint = 0,
+        CilboxCallback = 1,
+    }
     /// <summary>
     /// Represents a scene within the Basis system, managing spawn points, respawn behavior,
     /// and lifecycle events for scene readiness and destruction.
     /// </summary>
-    public class BasisScene : BasisContentBase
+    [AutoStaticsCleanup]
+    public partial class BasisScene : BasisContentBase
     {
         /// <summary>
         /// Default spawn point for players or objects in the scene.
         /// </summary>
         public Transform SpawnPoint;
+        public BasisSceneSpawnMode SpawnMode = BasisSceneSpawnMode.SpawnPoint;
 
         /// <summary>
         /// Height threshold below which respawn is triggered.

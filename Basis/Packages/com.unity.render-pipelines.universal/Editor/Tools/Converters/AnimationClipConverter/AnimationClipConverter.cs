@@ -1,10 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
-using NUnit.Framework;
 using UnityEditor.Rendering.Converter;
 using UnityEngine;
 using UnityEngine.Categorization;
+using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
 using static UnityEditor.Rendering.AnimationClipUpgrader;
 using ClipPath = UnityEditor.Rendering.AnimationClipUpgrader.ClipPath;
@@ -38,7 +38,7 @@ namespace UnityEditor.Rendering.Universal
     /// ensuring animations continue to work after material conversion.
     /// </summary>
     [Serializable]
-    [URPHelpURL("features/rp-converter")]
+    [URPHelpURL("urp/features/rp-converter")]
     [PipelineConverter("Built-in", "Universal Render Pipeline (Universal Renderer)")]
     [BatchModeConverterClassInfo("BuiltInToURP", "AnimationClip")]
     [ElementInfo(Name = "Animation Clip",
@@ -46,6 +46,18 @@ namespace UnityEditor.Rendering.Universal
                  Description = "Updates animation clips that reference material properties to work with URP shaders.\nEnsures material animations continue working after converting Materials from Built-in RP to URP.")]
     internal sealed class AnimationClipConverter : IRenderPipelineConverter
     {
+        public bool isEnabled
+        {
+            get
+            {
+                if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset urpAsset)
+                    return false;
+
+                return urpAsset.scriptableRenderer is UniversalRenderer;
+            }
+        }
+        public string isDisabledMessage => "Converter requires URP with an Universal Renderer. Convert your project to URP to use this converter.";
+
         [SerializeField]
         internal List<AnimationClipConverterItem> assets = new();
 
@@ -96,96 +108,95 @@ namespace UnityEditor.Rendering.Universal
                 onScanFinish?.Invoke(results);
             }
 
-            using (UnityEngine.Pool.DictionaryPool<string, HashSet<AnimationClipConverterItem>>.Get(out var animatorUsingClip))
-            using (UnityEngine.Pool.HashSetPool<(string,string)>.Get(out var animatorReferences))
+            var animatorUsingClip = new Dictionary<string, HashSet<AnimationClipConverterItem>>();
+            var animatorReferences = new HashSet<(string, string)>();
+
+            void OnAnimationClipDependenciesSearchFinish()
             {
-                void OnAnimationClipDependenciesSearchFinish()
-                {
-                    var query = new List<(string, string)>(animatorReferences);
-                    SearchServiceUtils.RunQueuedSearch
-                    (
-                        SearchServiceUtils.IndexingOptions.DeepSearch,
-                        query,
-                        (item, path) =>
-                        {
-                            var unityObject = item.ToObject();
-
-                            if (unityObject == null)
-                                return;
-
-                            var gid = GlobalObjectId.GetGlobalObjectIdSlow(unityObject);
-                            int type = gid.identifierType; // 1=Asset, 2=SceneObject
-
-                            var assetItem = new RenderPipelineConverterAssetItem(gid.ToString())
-                            {
-                                name = unityObject.name,
-                                info = path,
-                            };
-
-                            if (animatorUsingClip.TryGetValue(path, out var list))
-                            {
-                                foreach (var i in list)
-                                {
-                                    i.dependencies.Add(assetItem);
-                                }
-                            }
-                        },
-                        OnSearchFinish  // Invoked when all queued searches complete
-                    );
-                }
-
+                var query = new List<(string, string)>(animatorReferences);
                 SearchServiceUtils.RunQueuedSearch
                 (
                     SearchServiceUtils.IndexingOptions.DeepSearch,
-                    GetAnimationClipsSearchList(),
-                    (searchItem, animationClipPath) =>
+                    query,
+                    (item, path) =>
                     {
-                        // Search callback invoked for each asset that references an animation clip.
-                        // The queued search processes results grouped by animation clip. When we encounter
-                        // a different animationClipPath than the current one, it indicates we've started
-                        // processing dependencies for a new animation clip.
-                        // 
-                        // This batching approach efficiently groups all dependencies (prefabs, GameObjects, etc.)
-                        // under their respective animation clips without requiring separate searches per clip.
+                        var unityObject = item.ToObject();
 
-                        // Create a new converter item when we encounter a different animation clip
-                        if (currentAnimationClipItem == null ||
-                            !currentAnimationClipItem.assetPath.Equals(animationClipPath))
+                        if (unityObject == null)
+                            return;
+
+                        var gid = GlobalObjectId.GetGlobalObjectIdSlow(unityObject);
+                        int type = gid.identifierType; // 1=Asset, 2=SceneObject
+
+                        var assetItem = new RenderPipelineConverterAssetItem(gid.ToString())
                         {
-                            currentAnimationClipItem = new AnimationClipConverterItem(
-                                GlobalObjectId.GetGlobalObjectIdSlow(AssetDatabase.LoadAssetAtPath<AnimationClip>(animationClipPath)),
-                                animationClipPath);
-                            assets.Add(currentAnimationClipItem);
-                        }
+                            name = unityObject.name,
+                            info = path,
+                        };
 
-                        // Add the dependent asset (prefab, GameObject, etc.) to the current clip's dependency list
-                        var assetItem = new RenderPipelineConverterAssetItem(searchItem.id);
-                        
-                        // If the animation clip is being referenced by a controller, we need to enqueue where this controller is being used
-                        // Handle everything at the end and fill clip dependencies, with controller dependencies.
-                        if (assetItem.assetPath.EndsWith(".controller"))
+                        if (animatorUsingClip.TryGetValue(path, out var list))
                         {
-                            var controller = assetItem.LoadObject();
-                            string formattedId = $"<$object:{GlobalObjectId.GetGlobalObjectIdSlow(controller)},UnityEngine.Object$>";
-                            animatorReferences.Add(($"ref={formattedId}", AssetDatabase.GetAssetPath(controller)));
-
-                            if (!animatorUsingClip.TryGetValue(assetItem.assetPath, out var list))
+                            foreach (var i in list)
                             {
-                                list = new ();
-                                animatorUsingClip[assetItem.assetPath] = list;
+                                i.dependencies.Add(assetItem);
                             }
-
-                            list.Add(currentAnimationClipItem);
-                        }
-                        else
-                        {
-                            // A game object with an Animation component directly referencing the animation clip
-                            currentAnimationClipItem.dependencies.Add(assetItem);
                         }
                     },
-                    OnAnimationClipDependenciesSearchFinish  // Queue animators
+                    OnSearchFinish  // Invoked when all queued searches complete
                 );
             }
+
+            SearchServiceUtils.RunQueuedSearch
+            (
+                SearchServiceUtils.IndexingOptions.DeepSearch,
+                GetAnimationClipsSearchList(),
+                (searchItem, animationClipPath) =>
+                {
+                    // Search callback invoked for each asset that references an animation clip.
+                    // The queued search processes results grouped by animation clip. When we encounter
+                    // a different animationClipPath than the current one, it indicates we've started
+                    // processing dependencies for a new animation clip.
+                    // 
+                    // This batching approach efficiently groups all dependencies (prefabs, GameObjects, etc.)
+                    // under their respective animation clips without requiring separate searches per clip.
+
+                    // Create a new converter item when we encounter a different animation clip
+                    if (currentAnimationClipItem == null ||
+                        !currentAnimationClipItem.assetPath.Equals(animationClipPath))
+                    {
+                        currentAnimationClipItem = new AnimationClipConverterItem(
+                            GlobalObjectId.GetGlobalObjectIdSlow(AssetDatabase.LoadAssetAtPath<AnimationClip>(animationClipPath)),
+                            animationClipPath);
+                        assets.Add(currentAnimationClipItem);
+                    }
+
+                    // Add the dependent asset (prefab, GameObject, etc.) to the current clip's dependency list
+                    var assetItem = new RenderPipelineConverterAssetItem(searchItem.id);
+                    
+                    // If the animation clip is being referenced by a controller, we need to enqueue where this controller is being used
+                    // Handle everything at the end and fill clip dependencies, with controller dependencies.
+                    if (assetItem.assetPath.EndsWith(".controller"))
+                    {
+                        var controller = assetItem.LoadObject();
+                        string formattedId = $"<$object:{GlobalObjectId.GetGlobalObjectIdSlow(controller)},UnityEngine.Object$>";
+                        animatorReferences.Add(($"ref={formattedId}", AssetDatabase.GetAssetPath(controller)));
+
+                        if (!animatorUsingClip.TryGetValue(assetItem.assetPath, out var list))
+                        {
+                            list = new ();
+                            animatorUsingClip[assetItem.assetPath] = list;
+                        }
+
+                        list.Add(currentAnimationClipItem);
+                    }
+                    else
+                    {
+                        // A game object with an Animation component directly referencing the animation clip
+                        currentAnimationClipItem.dependencies.Add(assetItem);
+                    }
+                },
+                OnAnimationClipDependenciesSearchFinish  // Queue animators
+            );
         }
 
         /// <summary>
@@ -220,7 +231,12 @@ namespace UnityEditor.Rendering.Universal
         /// <returns>Status indicating success or failure of the conversion.</returns>
         public Status Convert(IRenderPipelineConverterItem item, out string message)
         {
-            var assetItem = item as AnimationClipConverterItem;
+            if (item is not AnimationClipConverterItem assetItem)
+            {
+                message = $"{item?.name ?? "null"} is not an Animation Clip converter item";
+                return Status.Error;
+            }
+
             var animationClip = assetItem.LoadObject() as AnimationClip;
             if (animationClip == null)
             {
@@ -254,7 +270,7 @@ namespace UnityEditor.Rendering.Universal
                 var clipData = AnimationClipUpgrader.GetAssetDataForClipsFiltered(clipPaths);
                 if (clipData.Count == 0)
                 {
-                    message.AppendLine($"The given animation clip ({clip}) does not have material bindings");
+                    message.AppendLine($"The given animation clip ({clip}) at {AssetDatabase.GetAssetPath(clip)} does not have material bindings");
                     return Status.Error;
                 }
 
@@ -332,6 +348,7 @@ namespace UnityEditor.Rendering.Universal
             catch (Exception ex)
             {
                 message.AppendLine($"Error converting {clip}: {ex.Message}");
+                status = Status.Error;
             }
 
             return status;

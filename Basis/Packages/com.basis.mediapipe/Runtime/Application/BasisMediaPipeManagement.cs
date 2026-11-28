@@ -1,4 +1,7 @@
-﻿using System.Collections.Generic;
+using Unity.Scripting.LifecycleManagement;
+using System;
+using System.Collections.Generic;
+using System.Globalization;
 using Basis.Scripts.BasisSdk;
 using Basis.Scripts.BasisSdk.Interactions;
 using Basis.Scripts.BasisSdk.Players;
@@ -10,18 +13,15 @@ using UnityEngine;
 
 namespace Basis.MediaPipe
 {
-    /// <summary>
-    /// Device source that turns webcam MediaPipe landmarks into fake Basis trackers,
-    /// finger data, eye gaze and face blendshapes. Add this to the BasisDeviceManagement
-    /// GameObject and include it in its BaseTypes list; its per-frame work is driven by
-    /// BasisDeviceManagement.Simulate() (the central tick). Inert until the homuler
-    /// MediaPipe Unity Plugin is installed (see README).
-    /// </summary>
-    public class BasisMediaPipeManagement : BasisBaseTypeManagement
+    [AutoStaticsCleanup]
+    public partial class BasisMediaPipeManagement : BasisBaseTypeManagement
     {
         public const string SubSystem = "BasisMediaPipe";
+        public const int LowLightFps = 15;
         public string CameraDeviceName = string.Empty;
-        public BasisMediaPipeConfig Config = BasisMediaPipeConfig.Default;
+        [NonSerialized] public BasisMediaPipeConfig Config = BasisMediaPipeConfig.Default;
+        public static BasisMediaPipeManagement Instance;
+        public event Action OnResult;
 
         private readonly BasisMediaPipeCamera _camera = new BasisMediaPipeCamera();
         private readonly Dictionary<BasisBoneTrackedRole, BasisInputXRSimulate> _trackers = new();
@@ -31,11 +31,12 @@ namespace Basis.MediaPipe
         private readonly MediaPipeHeadConverter _headConverter = new MediaPipeHeadConverter();
         private readonly MediaPipeBodyConverter _bodyConverter = new MediaPipeBodyConverter();
         private readonly MediaPipeArmConverter _armConverter = new MediaPipeArmConverter();
+        private readonly MediaPipeNeutralSampler _neutralSampler = new MediaPipeNeutralSampler();
         private IBasisMediaPipeBackend _backend;
         private BasisMediaPipeResult _latest;
         private bool _hasLatest;
 
-        private Transform _hipsBone, _headBone, _leftUpperArm, _leftLowerArm, _leftHandBone, _rightUpperArm, _rightLowerArm, _rightHandBone;
+        private Transform _hipsBone, _headBone, _leftShoulder, _leftUpperArm, _leftLowerArm, _leftHandBone, _rightShoulder, _rightUpperArm, _rightLowerArm, _rightHandBone;
         private Transform _leftIndexProximal, _leftMiddleProximal, _leftLittleProximal;
         private Transform _rightIndexProximal, _rightMiddleProximal, _rightLittleProximal;
         private float _leftUpperLen, _leftForeLen, _rightUpperLen, _rightForeLen;
@@ -51,16 +52,36 @@ namespace Basis.MediaPipe
         private bool _rateMeasured;
         private bool _armPosePathActive;
         private bool _armDiagLogged;
+        private bool _nonFiniteLogged;
+        private Quaternion _torsoOffset = Quaternion.identity;
+        private Vector3 _torsoShift;
+        private float _darkFor, _brightFor, _blackFor;
+        private int _cameraFps;
+
+        private const float DarkLevel = 0.12f, BrightLevel = 0.2f, DarkSeconds = 4f, BrightSeconds = 6f, BlackLevel = 0.01f, BlackSeconds = 2f;
+        private const string NeutralVersion = "1";
+
+        public BasisMediaPipeCamera Camera => _camera;
+        public bool IsRunning => _backend != null;
+        public bool HasResult => _hasLatest;
+        public BasisMediaPipeResult LatestResult => _latest;
+        public bool MirrorPreview => Config.MirrorHorizontally;
+        public bool HeadCalibrated => _headConverter.Calibrated;
+
         public override bool IsDeviceBootable(string BootRequest) => BootRequest == SubSystem;
 
-        /// <summary>Pulls persisted settings into Config and restarts the backend if it is already running.</summary>
+        // Every setting applies live: converters re-read their tuning, the backend swaps models on its own
+        // threads, and only a camera change restarts the camera. Nothing here restarts the pipeline.
         public void ApplySettings()
         {
+            string device = CameraDeviceName;
+            int width = Config.CameraWidth, height = Config.CameraHeight, fps = Config.TargetFps;
             LoadSettingsIntoConfig();
-            if (_backend != null)
+            if (_backend == null) return;
+            _backend.Reconfigure(Config);
+            if (device != CameraDeviceName || width != Config.CameraWidth || height != Config.CameraHeight || fps != Config.TargetFps)
             {
-                StopSDK();
-                StartSDK();
+                RestartCamera();
             }
         }
 
@@ -73,44 +94,44 @@ namespace Basis.MediaPipe
             Config.EnableHeadPosition = BasisMediaPipeSettings.EnableHeadPosition.RawValue;
             Config.EnableHeadRotation = BasisMediaPipeSettings.EnableHeadRotation.RawValue;
             Config.EnableHandTracking = BasisMediaPipeSettings.EnableHandTracking.RawValue;
-            Config.SwapHands = BasisMediaPipeSettings.SwapHands.RawValue;
             Config.MirrorHorizontally = BasisMediaPipeSettings.Mirror.RawValue;
             Config.CameraWidth = BasisMediaPipeSettings.ResolutionWidth.RawValue;
             Config.CameraHeight = BasisMediaPipeSettings.ResolutionHeight.RawValue;
             Config.TargetFps = BasisMediaPipeSettings.CameraFps.RawValue;
             Config.EnableChest = BasisMediaPipeSettings.EnableBody.RawValue;
             Config.EnableArmElbowPole = BasisMediaPipeSettings.EnableArmElbowPole.RawValue;
+            Config.LowLightBoost = BasisMediaPipeSettings.LowLightBoost.RawValue;
+            Config.CameraFpsAuto = BasisMediaPipeSettings.CameraFpsAuto.RawValue;
+            Config.PoseModel = BasisMediaPipeConfig.NormalizePoseModel(BasisMediaPipeSettings.PoseModel.RawValue);
             Config.EnablePose = Config.EnableChest || Config.EnableHandTracking;
             ApplyTuning();
         }
 
-        /// <summary>Applies converter sign/gain tuning without restarting the backend.</summary>
         public void ApplyTuning()
         {
             _faceConverter.EyeLidIsOpenness = !BasisMediaPipeSettings.InvertBlink.RawValue;
             _headConverter.InvertYaw = BasisMediaPipeSettings.InvertHeadYaw.RawValue;
             _headConverter.InvertPitch = BasisMediaPipeSettings.InvertHeadPitch.RawValue;
-            _faceConverter.InvertEyeX = BasisMediaPipeSettings.InvertHeadYaw.RawValue;
-            _faceConverter.InvertEyeY = BasisMediaPipeSettings.InvertHeadPitch.RawValue;
-            _headConverter.Smoothing = BasisMediaPipeSettings.HeadSmoothing.RawValue;
-            _faceConverter.Smoothing = BasisMediaPipeSettings.FaceSmoothing.RawValue;
+            _faceConverter.InvertEyeX = !BasisMediaPipeSettings.InvertHeadYaw.RawValue;
+            _faceConverter.InvertEyeY = !BasisMediaPipeSettings.InvertHeadPitch.RawValue;
+            _faceConverter.GazeStrength = BasisMediaPipeSettings.GazeStrength.RawValue;
             _faceConverter.TongueGain = BasisMediaPipeSettings.EnableTongue.RawValue
                 ? BasisMediaPipeSettings.TongueStrength.RawValue
                 : 0f;
-            _handConverter.PoseSmoothing = BasisMediaPipeSettings.HandSmoothing.RawValue;
-            _handConverter.FingerSmoothing = BasisMediaPipeSettings.FingerSmoothing.RawValue;
             _handConverter.UseRotation = BasisMediaPipeSettings.HandRotation.RawValue;
-            _armConverter.Smoothing = BasisMediaPipeSettings.HandSmoothing.RawValue;
             _armConverter.HeadAnchor = BasisMediaPipeSettings.ArmHeadAnchor.RawValue;
-            _armConverter.ElbowRestBias = BasisMediaPipeSettings.ElbowRestBias.RawValue;
             _bodyConverter.Strength = BasisMediaPipeSettings.ChestMotion.RawValue;
-            _bodyConverter.Smoothing = BasisMediaPipeSettings.HeadSmoothing.RawValue;
             _headConverter.PositionGain = BasisMediaPipeSettings.HeadPositionStrength.RawValue;
             _headConverter.HeightOffset = BasisMediaPipeSettings.HeadHeight.RawValue;
             _headConverter.YawGain = BasisMediaPipeSettings.HeadRotationStrength.RawValue;
             _headConverter.PitchGain = BasisMediaPipeSettings.HeadRotationStrength.RawValue;
             _headConverter.RollGain = BasisMediaPipeSettings.HeadRotationStrength.RawValue;
             _headConverter.InvertRoll = BasisMediaPipeSettings.InvertHeadRoll.RawValue;
+            bool rejectGlitches = BasisMediaPipeSettings.RejectGlitches.RawValue;
+            _armConverter.RejectGlitches = rejectGlitches;
+            _handConverter.RejectGlitches = rejectGlitches;
+            _headConverter.RejectGlitches = rejectGlitches;
+            _bodyConverter.RejectGlitches = rejectGlitches;
         }
 
         public void SetEnabled(bool value)
@@ -128,24 +149,26 @@ namespace Basis.MediaPipe
         public void SetCamera(string deviceName)
         {
             CameraDeviceName = deviceName;
-            if (_backend != null)
-            {
-                _camera.Start(deviceName, Config.CameraWidth, Config.CameraHeight, Config.TargetFps);
-            }
+            RestartCamera();
         }
 
-        /// <summary>Applies persisted resolution/FPS and restarts only the webcam (no model reload).</summary>
         public void ReloadCamera()
         {
             Config.CameraWidth = BasisMediaPipeSettings.ResolutionWidth.RawValue;
             Config.CameraHeight = BasisMediaPipeSettings.ResolutionHeight.RawValue;
             Config.TargetFps = BasisMediaPipeSettings.CameraFps.RawValue;
-            if (_backend != null)
-            {
-                _camera.Start(CameraDeviceName, Config.CameraWidth, Config.CameraHeight, Config.TargetFps);
-            }
+            RestartCamera();
         }
-        public static BasisMediaPipeManagement Instance;
+
+        private void RestartCamera()
+        {
+            if (_backend == null) return;
+            _cameraFps = Config.TargetFps;
+            _darkFor = 0f;
+            _brightFor = 0f;
+            _camera.Start(CameraDeviceName, Config.CameraWidth, Config.CameraHeight, Config.TargetFps);
+        }
+
         public override void StartSDK()
         {
             Instance = this;
@@ -164,23 +187,24 @@ namespace Basis.MediaPipe
 
             if (!BasisMediaPipeSettings.Enable.RawValue)
             {
+                QueueWebcamPrompt();
                 return;
             }
 
-            _backend = BasisMediaPipeBackendRegistry.Create();
-            _backend.Initialize(Config);
-            BasisDebug.Log($"BasisMediaPipe: backend = {_backend.BackendName}.");
+            IBasisMediaPipeBackend backend = BasisMediaPipeBackendRegistry.Create();
+            backend.Initialize(Config);
+            BasisDebug.Log($"BasisMediaPipe: backend = {backend.BackendName}.");
 
-            if (!_backend.IsAvailable)
+            if (!backend.IsAvailable)
             {
                 BasisDebug.LogError("BasisMediaPipe: MediaPipe plugin not installed; tracking inert. See package README.");
+                backend.Shutdown();
                 return;
             }
 
-            if (!_camera.Start(CameraDeviceName, Config.CameraWidth, Config.CameraHeight, Config.TargetFps))
-            {
-                BasisDebug.LogError("BasisMediaPipe: failed to start webcam.");
-            }
+            _backend = backend;
+            LoadNeutral();
+            RestartCamera();
 
             BasisLocalPlayer.OnLocalAvatarChanged -= HandleAvatarChanged;
             BasisLocalPlayer.OnLocalAvatarChanged += HandleAvatarChanged;
@@ -194,14 +218,12 @@ namespace Basis.MediaPipe
             _armConverter.Reset();
             _handConverter.Reset();
             _bodyConverter.Reset();
-            CalibrateHead();
+            _headConverter.Reset();
+            _faceConverter.Reset();
+            _torsoOffset = Quaternion.identity;
+            _torsoShift = Vector3.zero;
         }
 
-        /// <summary>
-        /// Rebuilds the cached arm rig when the avatar changes. Keyed on the avatar instance so a
-        /// mid-session enable (hand tracking is off by default, so it is always switched on after the
-        /// avatar has already loaded and OnLocalAvatarChanged has been and gone) still gets a rig.
-        /// </summary>
         private bool EnsureArmRig()
         {
             BasisAvatar avatar = BasisLocalPlayer.Instance != null ? BasisLocalPlayer.Instance.BasisAvatar : null;
@@ -229,6 +251,8 @@ namespace Basis.MediaPipe
 
             _hipsBone = anim.GetBoneTransform(HumanBodyBones.Hips);
             _headBone = anim.GetBoneTransform(HumanBodyBones.Head);
+            _leftShoulder = anim.GetBoneTransform(HumanBodyBones.LeftShoulder);
+            _rightShoulder = anim.GetBoneTransform(HumanBodyBones.RightShoulder);
             _leftUpperArm = anim.GetBoneTransform(HumanBodyBones.LeftUpperArm);
             _leftLowerArm = anim.GetBoneTransform(HumanBodyBones.LeftLowerArm);
             _leftHandBone = anim.GetBoneTransform(HumanBodyBones.LeftHand);
@@ -258,11 +282,6 @@ namespace Basis.MediaPipe
                 && _rightIndexProximal != null && _rightMiddleProximal != null && _rightLittleProximal != null;
         }
 
-        /// <summary>
-        /// The constant that maps a MediaPipe palm frame onto the avatar's hand bone rotation. Built from the
-        /// knuckles, which stay put relative to the hand when the fingers curl, so it is invariant to the
-        /// avatar's current pose and does not need a reference pose to capture.
-        /// </summary>
         private bool TryBuildHandRig(in MediaPipeArmConverter.AvatarArmRig arm, out MediaPipeHandConverter.AvatarHandRig rig)
         {
             rig = default;
@@ -289,17 +308,6 @@ namespace Basis.MediaPipe
             return true;
         }
 
-        /// <summary>
-        /// The inverses of the IK's own palm->bone hand offsets, so the hand converter can cancel them (see
-        /// MediaPipeHandConverter.AvatarHandRig for why they must be cancelled at all).
-        ///
-        /// Re-read every frame rather than cached: the offsets are (re)written on calibration, recalibration and
-        /// avatar swap, and TryBuildHandRig already runs per frame, so this self-heals instead of pinning a stale
-        /// offset from whatever avatar happened to be loaded first.
-        ///
-        /// Falls back to identity whenever the rig is not up yet -- an uncancelled rotation is the pre-existing
-        /// behaviour, and the IK is not solving anything at that point anyway.
-        /// </summary>
         private static void GetHandIkOffsetInverses(out Quaternion leftInverse, out Quaternion rightInverse)
         {
             leftInverse = Quaternion.identity;
@@ -319,16 +327,6 @@ namespace Basis.MediaPipe
             rightInverse = InverseOffsetSafe(player.LocalRigDriver.RightHandIKOffset);
         }
 
-        /// <summary>
-        /// Inverse of a calibration offset that can never produce NaN.
-        ///
-        /// A default-initialised Quaternion is (0,0,0,0), NOT identity, and Quaternion.Inverse divides by the
-        /// squared norm -- inverting a zero quaternion yields NaN. That NaN would ride into the tracker rotation,
-        /// through the IK, and into the bone transforms, where in Unity it PERSISTS: a NaN'd transform does not
-        /// recover on the next good frame, so the rig simply dies. The offsets are identity-initialised and then
-        /// calibrated, but they are written from several places and there is a window where a reader can catch one
-        /// before it is valid. Treating an invalid offset as identity (i.e. "no cancellation") costs nothing.
-        /// </summary>
         private static Quaternion InverseOffsetSafe(Quaternion offset)
         {
             float sqrNorm = offset.x * offset.x + offset.y * offset.y + offset.z * offset.z + offset.w * offset.w;
@@ -366,17 +364,32 @@ namespace Basis.MediaPipe
             return Config.CameraHeight > 0 ? (float)Config.CameraWidth / Config.CameraHeight : 1f;
         }
 
-        /// <summary>Avatar body axes from the chest (or hips) bone control — a filtered target the arm solver never writes to.</summary>
-        private static bool TryTorsoAxes(out Vector3 right, out Vector3 up, out Vector3 forward)
+        private static bool TryViewYaw(out Quaternion yaw)
+        {
+            yaw = Quaternion.identity;
+            BasisLocalBoneControl eye = BasisLocalBoneDriver.EyeControl;
+            if (eye == null) return false;
+
+            Quaternion view = eye.OutGoingData.rotation;
+            float yawSqr = view.y * view.y + view.w * view.w;
+            if (!IsUsable(view) || yawSqr < 1e-12f) return false;
+
+            float inv = 1f / Mathf.Sqrt(yawSqr);
+            yaw = new Quaternion(0f, view.y * inv, 0f, view.w * inv);
+            return true;
+        }
+
+        private bool TryViewAxes(out Vector3 right, out Vector3 up, out Vector3 forward)
         {
             right = Vector3.right;
             up = Vector3.up;
             forward = Vector3.forward;
-            if (!TryBodyDelta(out Quaternion body)) return false;
+            if (!TryViewYaw(out Quaternion yaw)) return false;
 
-            right = body * Vector3.right;
-            up = body * Vector3.up;
-            forward = body * Vector3.forward;
+            Quaternion frame = yaw * _torsoOffset;
+            right = frame * Vector3.right;
+            up = frame * Vector3.up;
+            forward = frame * Vector3.forward;
             return true;
         }
 
@@ -405,15 +418,17 @@ namespace Basis.MediaPipe
             if (_hipsBone == null || _leftUpperArm == null || _rightUpperArm == null) return false;
 
             Transform root = BasisLocalPlayer.Instance.transform;
-            Vector3 leftAnchor = root.InverseTransformPoint(_leftUpperArm.position);
-            Vector3 rightAnchor = root.InverseTransformPoint(_rightUpperArm.position);
+            Vector3 leftAnchor = root.InverseTransformPoint(RestShoulderAnchor(_leftShoulder, _leftUpperArm, HumanBodyBones.LeftShoulder, HumanBodyBones.LeftUpperArm));
+            Vector3 rightAnchor = root.InverseTransformPoint(RestShoulderAnchor(_rightShoulder, _rightUpperArm, HumanBodyBones.RightShoulder, HumanBodyBones.RightUpperArm));
 
-            // Axes come from the torso bone control (a pre-IK target), NOT from the shoulder bones. The rig
-            // driver rotates the clavicles, which MOVES the upper-arm bones, so a frame derived from them turns
-            // whenever an arm moves — which then drags the OTHER arm's target and both wrist rotations with it.
-            // The anchor still rides the live shoulder, because the hand should hang off where the shoulder
+            // Axes come from the VIEW yaw (the desktop eye), not from the chest bone control: on desktop the
+            // virtual spine holds the torso inside a 45 degree yaw deadzone while the head turns, and a webcam
+            // user's real body always faces the monitor, so the arms have to come round with the view exactly
+            // as the head tracker does. NOT the shoulder bones either: the rig driver rotates the clavicles,
+            // which MOVES the upper-arm bones, so a frame derived from them turns whenever an arm moves. The
+            // anchor still rides the live shoulder, because the hand should hang off where the shoulder
             // actually is; only the axes have to be stable.
-            if (!TryTorsoAxes(out Vector3 right, out Vector3 up, out Vector3 forward)
+            if (!TryViewAxes(out Vector3 right, out Vector3 up, out Vector3 forward)
                 && !TryShoulderAxes(leftAnchor, rightAnchor, root, out right, out up, out forward))
             {
                 return false;
@@ -421,6 +436,9 @@ namespace Basis.MediaPipe
 
             Vector3 shoulderCenter = (leftAnchor + rightAnchor) * 0.5f;
             Vector3 headLocal = _headBone != null ? root.InverseTransformPoint(_headBone.position) : shoulderCenter + up * 0.2f;
+            Vector3 eyeFromHead = BasisLocalBoneDriver.EyeControl != null && BasisLocalBoneDriver.HeadControl != null
+                ? BasisLocalBoneDriver.EyeControl.TposeLocalScaled.position - BasisLocalBoneDriver.HeadControl.TposeLocalScaled.position
+                : Vector3.zero;
 
             rig = new MediaPipeArmConverter.AvatarArmRig
             {
@@ -434,21 +452,48 @@ namespace Basis.MediaPipe
                 Up = up,
                 Forward = forward,
                 HeadLocal = headLocal,
-                HeadMetric = Vector3.Distance(headLocal, shoulderCenter),
+                FaceLocal = headLocal + right * eyeFromHead.x + up * eyeFromHead.y + forward * eyeFromHead.z,
                 Valid = true,
             };
             return true;
+        }
+
+        private static Vector3 RestShoulderAnchor(Transform clavicle, Transform upperArm, HumanBodyBones clavicleBone, HumanBodyBones upperArmBone)
+        {
+            Transform torso = clavicle != null ? clavicle.parent : null;
+            Basis.Scripts.Common.BasisTransformMapping mapping = BasisLocalAvatarDriver.Mapping;
+            if (torso == null || mapping == null || mapping.TposeLocal == null
+                || !mapping.TposeLocal.TryGetValue(clavicleBone, out Basis.Scripts.Common.BasisCalibratedCoords clavicleRest)
+                || !mapping.TposeLocal.TryGetValue(upperArmBone, out Basis.Scripts.Common.BasisCalibratedCoords upperArmRest)
+                || !IsUsable(clavicleRest.rotation) || upperArm.parent != clavicle)
+            {
+                return upperArm.position;
+            }
+            return torso.TransformPoint(clavicleRest.position + clavicleRest.rotation * Vector3.Scale(clavicle.localScale, upperArmRest.position));
         }
 
         private void HandleBootModeChanged(string mode)
         {
             if (mode != BasisConstants.Desktop)
             {
+                EndWebcamPromptDesktopStint();
                 if (_backend != null) StopSDK();
             }
             else if (_backend == null && BasisMediaPipeSettings.Enable.RawValue)
             {
                 StartSDK();
+            }
+            else if (!BasisMediaPipeSettings.Enable.RawValue)
+            {
+                QueueWebcamPrompt();
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (_backend != null)
+            {
+                StopSDK();
             }
         }
 
@@ -460,19 +505,33 @@ namespace Basis.MediaPipe
             _backend?.Shutdown();
             _backend = null;
             _hasLatest = false;
+            _faceConverter.Reset();
+            _handConverter.Reset();
+            _neutralSampler.Reset();
             IsDeviceBooted = false;
         }
 
         public override void Simulate()
         {
-            if(IsDeviceBooted == false)
+            if (_webcamPromptPending)
             {
+                TickWebcamPrompt();
+            }
+            if (IsDeviceBooted == false)
+            {
+                return;
+            }
+            if (BasisDeviceManagement.StaticCurrentMode != BasisConstants.Desktop)
+            {
+                StopSDK();
                 return;
             }
             if (_backend == null || !_backend.IsAvailable)
             {
                 return;
             }
+            float dt = Time.deltaTime;
+            _camera.Tick(dt);
             if (_camera.IsReady)
             {
                 _backend.SubmitFrame(_camera.Texture, Time.realtimeSinceStartupAsDouble * 1000.0);
@@ -485,11 +544,47 @@ namespace Basis.MediaPipe
                 _latest = result;
                 _hasLatest = true;
                 isNewSample = true;
+                _blackFor = result.LightBoost > 0f && result.LightLevel < BlackLevel ? _blackFor + _sampleDelta : 0f;
+                OnResult?.Invoke();
             }
 
             if (_hasLatest)
             {
-                ApplyResult(in _latest, new MediaPipeTiming(Time.deltaTime, _sampleDelta, isNewSample));
+                UpdateAutoFps(dt);
+                ApplyResult(in _latest, new MediaPipeTiming(dt, _sampleDelta, isNewSample));
+            }
+        }
+
+        // A dark room is better served by a longer exposure than by gain: drop the camera to 15 fps while it stays
+        // dark, and give the frame rate back once the light returns. Both directions wait a few seconds so a
+        // passing shadow never bounces the camera.
+        private void UpdateAutoFps(float dt)
+        {
+            if (!Config.CameraFpsAuto || Config.TargetFps <= LowLightFps || !(_latest.LightBoost > 0f))
+            {
+                if (_cameraFps != Config.TargetFps)
+                {
+                    _cameraFps = Config.TargetFps;
+                    _camera.SetRequestedFps(_cameraFps);
+                }
+                _darkFor = 0f;
+                _brightFor = 0f;
+                return;
+            }
+            bool dark = _latest.LightLevel < DarkLevel, bright = _latest.LightLevel > BrightLevel;
+            _darkFor = dark ? _darkFor + dt : 0f;
+            _brightFor = bright ? _brightFor + dt : 0f;
+            if (_cameraFps != LowLightFps && _darkFor > DarkSeconds)
+            {
+                _cameraFps = LowLightFps;
+                _darkFor = 0f;
+                _camera.SetRequestedFps(LowLightFps);
+            }
+            else if (_cameraFps != Config.TargetFps && _brightFor > BrightSeconds)
+            {
+                _cameraFps = Config.TargetFps;
+                _brightFor = 0f;
+                _camera.SetRequestedFps(Config.TargetFps);
             }
         }
 
@@ -519,31 +614,37 @@ namespace Basis.MediaPipe
 
         private void ApplyResult(in BasisMediaPipeResult result, in MediaPipeTiming timing)
         {
-            if (Config.EnableFace && result.HasFace)
+            if (Config.EnableFace)
             {
-                _faceConverter.Apply(in result, BasisLocalPlayer.Instance.BasisAvatar);
+                _faceConverter.Frontal = _headConverter.Calibrated ? _headConverter.NeutralRotation : Quaternion.identity;
+                _faceConverter.Apply(in result, BasisLocalPlayer.Instance.BasisAvatar, in timing);
             }
             if (Config.EnableHands)
             {
                 _handConverter.Apply(in result, in timing);
             }
 
+            // No saved neutral yet: capture one the first time the head is held still for a moment, so the
+            // avatar's head is level without anyone finding the Calibrate button.
+            if (!_headConverter.Calibrated && timing.IsNewSample && result.HasFace && MediaPipeSpace.IsUsable(result.FaceTransform)
+                && _neutralSampler.Add(result.FaceTransform.rotation, result.FaceTransform.GetColumn(3)))
+            {
+                ApplyNeutral(_neutralSampler.Rotation, _neutralSampler.Position);
+            }
+
             if (Config.EnableHeadPosition || Config.EnableHeadRotation)
             {
-                if (result.HasFace && BasisLocalBoneDriver.EyeControl != null && _headConverter.TryGetHeadOffset(in result, out Quaternion headOffset, out Vector3 headPositionOffset))
+                if (BasisLocalBoneDriver.EyeControl != null && _headConverter.TryGetHeadOffset(in result, in timing, out Quaternion headOffset, out Vector3 headPositionOffset))
                 {
                     BasisLocalBoneControl eye = BasisLocalBoneDriver.EyeControl;
                     BasisLocalBoneControl headControl = BasisLocalBoneDriver.HeadControl;
-                    float eyeToHeadY = headControl != null ? headControl.TposeLocalScaled.position.y - eye.TposeLocalScaled.position.y : 0f;
-
-                    Vector3 headPosition = eye.OutGoingData.position;
-                    headPosition.y += eyeToHeadY + headPositionOffset.y;
-                    if (Config.EnableHeadPosition)
-                    {
-                        headPosition.x += headPositionOffset.x;
-                        headPosition.z += headPositionOffset.z;
-                    }
                     Quaternion headRotation = Config.EnableHeadRotation ? eye.OutGoingData.rotation * headOffset : eye.OutGoingData.rotation;
+                    Vector3 eyeToHead = headControl != null ? (Vector3)headControl.ScaledOffset : Vector3.zero;
+                    if (eyeToHead.sqrMagnitude < 1e-8f && headControl != null) eyeToHead = headControl.TposeLocalScaled.position - eye.TposeLocalScaled.position;
+
+                    Vector3 lean = Config.EnableHeadPosition ? new Vector3(headPositionOffset.x, 0f, headPositionOffset.z) : Vector3.zero;
+                    if (TryViewYaw(out Quaternion viewYaw)) lean = viewYaw * lean;
+                    Vector3 headPosition = eye.OutGoingData.position + lean + Vector3.up * headPositionOffset.y + eye.OutGoingData.rotation * eyeToHead;
                     WriteTracker(BasisBoneTrackedRole.Head, headPosition, headRotation);
                 }
                 else
@@ -554,6 +655,28 @@ namespace Basis.MediaPipe
             else
             {
                 RemoveTracker(BasisBoneTrackedRole.Head);
+            }
+
+            _torsoOffset = Quaternion.identity;
+            _torsoShift = Vector3.zero;
+            if (Config.EnableChest)
+            {
+                if (_bodyConverter.TryGetTorsoOffset(in result, in timing, out Quaternion torsoOffset, out Vector3 torsoShift)
+                    && TryComposeChest(torsoOffset, torsoShift, out Vector3 chestPosition, out Quaternion chestRotation))
+                {
+                    _torsoOffset = torsoOffset;
+                    _torsoShift = torsoShift;
+                    SetChestFollowsBody(true);
+                    WriteTracker(BasisBoneTrackedRole.Chest, chestPosition, chestRotation);
+                }
+                else
+                {
+                    RemoveTracker(BasisBoneTrackedRole.Chest);
+                }
+            }
+            else
+            {
+                RemoveTracker(BasisBoneTrackedRole.Chest);
             }
 
             if (Config.EnableHandTracking)
@@ -578,50 +701,9 @@ namespace Basis.MediaPipe
                 RemoveTracker(BasisBoneTrackedRole.LeftLowerArm);
                 RemoveTracker(BasisBoneTrackedRole.RightLowerArm);
             }
-
-            if (Config.EnableChest)
-            {
-                if (result.HasPose && _bodyConverter.TryGetTorsoOffset(in result, in timing, out Quaternion torsoOffset)
-                    && TryComposeChest(torsoOffset, out Vector3 chestPosition, out Quaternion chestRotation))
-                {
-                    WriteTracker(BasisBoneTrackedRole.Chest, chestPosition, chestRotation);
-                }
-                else
-                {
-                    RemoveTracker(BasisBoneTrackedRole.Chest);
-                }
-
-            }
-            else
-            {
-                RemoveTracker(BasisBoneTrackedRole.Chest);
-            }
         }
 
-
-        /// <summary>Torso orientation in player space, as a delta from the avatar's rest pose.</summary>
-        private static bool TryBodyDelta(out Quaternion body)
-        {
-            body = Quaternion.identity;
-            BasisLocalBoneControl torso = BasisLocalBoneDriver.ChestControl != null
-                ? BasisLocalBoneDriver.ChestControl
-                : BasisLocalBoneDriver.HipsControl;
-            if (torso == null) return false;
-
-            Quaternion rest = torso.TposeLocal.rotation;
-            Quaternion live = torso.OutGoingData.rotation;
-            if (!IsUsable(rest) || !IsUsable(live)) return false;
-
-            body = live * Quaternion.Inverse(rest);
-            return true;
-        }
-
-        /// <summary>
-        /// Places the chest by carrying it on the hips and adding the webcam's lean/twist on top. The converter
-        /// hands back an OFFSET from neutral; writing that straight onto the tracker (as this used to) pinned the
-        /// chest to a fixed rotation in player space, so it stopped turning with the body altogether.
-        /// </summary>
-        private static bool TryComposeChest(Quaternion torsoOffset, out Vector3 position, out Quaternion rotation)
+        private static bool TryComposeChest(Quaternion torsoOffset, Vector3 torsoShift, out Vector3 position, out Quaternion rotation)
         {
             position = Vector3.zero;
             rotation = Quaternion.identity;
@@ -630,27 +712,98 @@ namespace Basis.MediaPipe
             BasisLocalBoneControl chest = BasisLocalBoneDriver.ChestControl;
             if (hips == null || chest == null) return false;
 
-            Quaternion hipsRest = hips.TposeLocal.rotation;
-            Quaternion chestRest = chest.TposeLocal.rotation;
-            if (!IsUsable(hipsRest) || !IsUsable(chestRest)) return false;
-
             Basis.Scripts.Common.BasisCalibratedCoords hipsNow = hips.OutGoingData;
-            Quaternion body = hipsNow.rotation * Quaternion.Inverse(hipsRest);
+            if (!TryViewYaw(out Quaternion body))
+            {
+                body = hipsNow.rotation;
+                if (!IsUsable(body)) return false;
+                body.Normalize();
+            }
 
-            position = hipsNow.position + body * (chest.TposeLocal.position - hips.TposeLocal.position);
-            rotation = body * torsoOffset * chestRest;
+            position = hipsNow.position + body * (torsoOffset * (chest.TposeLocalScaled.position - hips.TposeLocalScaled.position) + torsoShift);
+            rotation = body * torsoOffset;
             return true;
         }
 
-        /// <summary>
-        /// The only door camera data gets through to a tracker, and it is barred to anything non-finite.
-        ///
-        /// This is not belt-and-braces. Every threshold guard in this package reads `x &lt; epsilon`, and that
-        /// comparison is FALSE for NaN — so one NaN landmark walks through all of them untouched, latches into the
-        /// one-euro filters (which lerp it forward forever), and finally reaches the Burst IK job, where
-        /// `BasisArmBendLookup.SampleTrilinear` turns it into `(int)NaN` == int.MinValue and aborts the process
-        /// with no managed stack to read. Dropping the tracker instead costs one frame of arm and is recoverable.
-        /// </summary>
+        private void ApplyNeutral(Quaternion rotation, Vector3 position)
+        {
+            _headConverter.SetNeutral(rotation, position);
+            if (_hasLatest) _bodyConverter.Calibrate(_latest);
+            _faceConverter.CalibrateGaze();
+            SaveNeutral();
+        }
+
+        public void CalibrateHead()
+        {
+            if (!_hasLatest || !_latest.HasFace)
+            {
+                return;
+            }
+
+            _headConverter.Calibrate(_latest);
+            _bodyConverter.Calibrate(_latest);
+            _faceConverter.CalibrateGaze();
+            _neutralSampler.Reset();
+            SaveNeutral();
+        }
+
+        private void SaveNeutral()
+        {
+            if (!_headConverter.Calibrated) return;
+            Quaternion q = _headConverter.NeutralRotation;
+            Vector3 p = _headConverter.NeutralPosition;
+            Vector2 l = _faceConverter.GazeCenterLeft, r = _faceConverter.GazeCenterRight;
+            BasisMediaPipeSettings.HeadNeutral.SetValue(string.Join("|", NeutralVersion, Fields(q.x, q.y, q.z, q.w), Fields(p.x, p.y, p.z), Fields(l.x, l.y), Fields(r.x, r.y)));
+        }
+
+        private void LoadNeutral()
+        {
+            if (TryParseNeutral(BasisMediaPipeSettings.HeadNeutral.RawValue, out Quaternion rotation, out Vector3 position, out Vector2 gazeLeft, out Vector2 gazeRight))
+            {
+                _headConverter.SetNeutral(rotation, position);
+                _faceConverter.SetGazeCenter(gazeLeft, gazeRight);
+            }
+        }
+
+        private static string Fields(params float[] values)
+        {
+            string[] parts = new string[values.Length];
+            for (int i = 0; i < values.Length; i++) parts[i] = values[i].ToString("R", CultureInfo.InvariantCulture);
+            return string.Join(";", parts);
+        }
+
+        public static bool TryParseNeutral(string text, out Quaternion rotation, out Vector3 position, out Vector2 gazeLeft, out Vector2 gazeRight)
+        {
+            rotation = Quaternion.identity;
+            position = Vector3.zero;
+            gazeLeft = Vector2.zero;
+            gazeRight = Vector2.zero;
+            if (string.IsNullOrEmpty(text)) return false;
+            string[] groups = text.Split('|');
+            if (groups.Length < 5 || groups[0] != NeutralVersion) return false;
+            if (!TryFields(groups[1], 4, out float[] q) || !TryFields(groups[2], 3, out float[] p) || !TryFields(groups[3], 2, out float[] l) || !TryFields(groups[4], 2, out float[] r)) return false;
+            float sqr = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            if (sqr < 0.5f || sqr > 2f) return false;
+            rotation = new Quaternion(q[0], q[1], q[2], q[3]).normalized;
+            position = new Vector3(p[0], p[1], p[2]);
+            gazeLeft = new Vector2(l[0], l[1]);
+            gazeRight = new Vector2(r[0], r[1]);
+            return true;
+        }
+
+        private static bool TryFields(string group, int count, out float[] values)
+        {
+            values = null;
+            string[] parts = group.Split(';');
+            if (parts.Length != count) return false;
+            values = new float[count];
+            for (int i = 0; i < count; i++)
+            {
+                if (!float.TryParse(parts[i], NumberStyles.Float, CultureInfo.InvariantCulture, out values[i]) || !float.IsFinite(values[i])) return false;
+            }
+            return true;
+        }
+
         private void WriteTracker(BasisBoneTrackedRole role, Vector3 position, Quaternion rotation)
         {
             if (!IsFinite(position) || !IsFinite(rotation))
@@ -667,8 +820,6 @@ namespace Basis.MediaPipe
             }
             EnsureTracker(role).FollowMovement.SetLocalPositionAndRotation(position, rotation);
         }
-
-        private bool _nonFiniteLogged;
 
         private static bool IsFinite(Vector3 v) =>
             float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
@@ -694,14 +845,6 @@ namespace Basis.MediaPipe
         private const float HandFadeInHz = 5f;
         private const float HandFadeOutHz = 3f;
 
-        /// <summary>
-        /// Eases the hand's IK weight toward tracked/untracked instead of switching it. Returns false once the
-        /// hand has faded fully out and is free, meaning the caller should release it altogether.
-        ///
-        /// A hand that is CARRYING something never fades: the held object is constrained to the hand BONE, so
-        /// letting the IK go would fling it to the avatar's rest pose. It stays pinned at full weight, holding its
-        /// last good pose, until you let go — at which point it fades out normally.
-        /// </summary>
         private bool FadeHandIK(bool left, bool trackable, BasisBoneTrackedRole role, float deltaTime)
         {
             BasisLocalBoneControl control = left
@@ -725,7 +868,6 @@ namespace Basis.MediaPipe
             return weight > 0f;
         }
 
-        /// <summary>Whether this hand is currently gripping an interactable, in which case its IK must stay put.</summary>
         private static bool HandIsHolding(BasisBoneTrackedRole role)
         {
             BasisPlayerInteract interact = BasisPlayerInteract.Instance;
@@ -782,7 +924,7 @@ namespace Basis.MediaPipe
             }
 
             if (Config.EnablePose && result.HasPose && TryBuildArmRig(out MediaPipeArmConverter.AvatarArmRig rig)
-                && _armConverter.TryGetArm(result.PoseWorldLandmarks, in rig, left, in timing,
+                && _armConverter.TryGetArm(result.PoseWorldLandmarks, result.PoseVisibility, BuildHandFaceInput(in result, left), in rig, left, in timing,
                     out Vector3 wristLocal, out Vector3 elbowLocal, out Quaternion forearmRotation))
             {
                 Quaternion wristRotation = forearmRotation;
@@ -812,11 +954,9 @@ namespace Basis.MediaPipe
                 return;
             }
 
-            // No body pose: place the wrist from the hand landmarker, anchored to the head (face) when present.
-            float faceSize = result.HasFace ? result.FaceImageSize : 0f;
             if (TryBuildArmRig(out MediaPipeArmConverter.AvatarArmRig handOnlyRig)
-                && _armConverter.TryGetArmFromHand(landmarks[MediaPipeSpace.HandWrist], result.HeadImagePosition,
-                    faceSize, CameraAspect(), in handOnlyRig, left, in timing, out Vector3 handWrist, out Quaternion handWristRotation))
+                && _armConverter.TryGetArmFromFace(BuildHandFaceInput(in result, left), in handOnlyRig, left, in timing,
+                    out Vector3 handWrist, out Quaternion handWristRotation))
             {
                 WriteTracker(handRole, handWrist, handWristRotation);
                 return;
@@ -825,34 +965,66 @@ namespace Basis.MediaPipe
             RemoveTracker(handRole);
         }
 
-        public void CalibrateHead()
+        private MediaPipeArmConverter.HandFaceInput BuildHandFaceInput(in BasisMediaPipeResult result, bool left)
         {
-            if (!_hasLatest)
+            bool hand = left ? result.HasLeftHand : result.HasRightHand;
+            if (!hand || !result.HasFace || !MediaPipeSpace.IsUsable(result.FaceTransform)) return default;
+            int poseWrist = left ? MediaPipeSpace.LeftWrist : MediaPipeSpace.RightWrist;
+            bool hasPoseWrist = result.HasPose && result.PoseLandmarks != null && result.PoseLandmarks.Length >= MediaPipeSpace.PoseCount
+                && MediaPipeSpace.IsFinite(result.PoseLandmarks[poseWrist])
+                && (result.PoseVisibility == null || result.PoseVisibility.Length < MediaPipeSpace.PoseCount
+                    || result.PoseVisibility[poseWrist] >= MediaPipeArmConverter.MinPoseWristVisibility);
+            return new MediaPipeArmConverter.HandFaceInput
             {
-                return;
-            }
+                HandImage = left ? result.LeftHandLandmarks : result.RightHandLandmarks,
+                HandWorld = left ? result.LeftHandWorldLandmarks : result.RightHandWorldLandmarks,
+                FaceImage = result.HeadImagePosition,
+                PoseWristImage = hasPoseWrist ? (Vector2)result.PoseLandmarks[poseWrist] : Vector2.zero,
+                HasPoseWrist = hasPoseWrist,
+                FaceDepth = Mathf.Abs(result.FaceTransform.m23) * 0.01f,
+                Aspect = result.ImageAspect > 0f ? result.ImageAspect : CameraAspect(),
+            };
+        }
 
-            _headConverter.Calibrate(_latest);
-            _bodyConverter.Calibrate(_latest);
+        public string StatusKey
+        {
+            get
+            {
+                if (_backend == null) return "settings.mediapipe.status.off";
+                switch (_camera.State)
+                {
+                    case BasisMediaPipeCamera.Status.NoDevice: return "settings.mediapipe.status.noCamera";
+                    case BasisMediaPipeCamera.Status.Starting: return "settings.mediapipe.status.starting";
+                    case BasisMediaPipeCamera.Status.Stalled: return "settings.mediapipe.status.stalled";
+                }
+                if (!_backend.IsReady) return "settings.mediapipe.status.loading";
+                if (_blackFor > BlackSeconds) return "settings.mediapipe.status.black";
+                return "settings.mediapipe.status.running";
+            }
         }
 
         public string DiagnosticsText()
         {
             if (_backend == null)
             {
-                return "Not running.";
+                return Basis.BasisUI.BasisLocalization.Get("settings.mediapipe.diagnostics.notRunning");
             }
 
-            string status = $"Backend: {_backend.BackendName}\nAvailable: {_backend.IsAvailable}\nCamera: {(_camera.IsReady ? "ready" : "not ready")}";
+            string status = $"Backend: {_backend.BackendName}\nModels: {(_backend.IsReady ? "ready" : "loading")} (body model {Config.PoseModel})\nCamera: {_camera.State} at {_cameraFps} fps, {_camera.Restarts} restart(s)";
             if (_hasLatest)
             {
-                status += $"\nFace: {_latest.HasFace}   L-Hand: {_latest.HasLeftHand}   R-Hand: {_latest.HasRightHand}   Pose: {_latest.HasPose}";
-                status += $"\nArm rig: {(_armRigValid ? "ready" : "unavailable")}";
+                status += $"\nFace: {_latest.HasFace}   L-Hand: {_latest.HasLeftHand}   R-Hand: {_latest.HasRightHand}   Pose: {_latest.HasPose}   Iris: {(_latest.HasLeftGaze || _latest.HasRightGaze)}";
+                status += $"\nArm rig: {(_armRigValid ? "ready" : "unavailable")}   Head neutral: {(_headConverter.Calibrated ? "set" : "waiting for a still face")}";
                 status += _rateMeasured
                     ? $"\nTracking: {1f / Mathf.Max(_sampleDelta, 1e-4f):F1} Hz (camera set to {Config.TargetFps})"
                     : $"\nTracking: not measured yet (camera set to {Config.TargetFps})";
+                status += _latest.LightBoost > 0f
+                    ? $"\nLight: {_latest.LightLevel:P0}" + (_latest.LightBoost > 1.05f ? $" (boosted {_latest.LightBoost:F1}x)" : string.Empty)
+                    : "\nLight: not measured";
+                status += $"\nGlitches rejected: {_armConverter.RejectedSamples + _handConverter.RejectedSamples + _headConverter.RejectedSamples + _bodyConverter.RejectedSamples}";
 
-                // Where the milliseconds actually go. The stages are serial, so the biggest one IS the bottleneck.
+                // Where the milliseconds actually go. Readback, flip and inference are serial; the three models
+                // inside the inference stage run at the same time, so the slowest one is the one worth attacking.
                 string breakdown = _backend.TimingBreakdown();
                 if (!string.IsNullOrEmpty(breakdown))
                 {
@@ -866,10 +1038,18 @@ namespace Basis.MediaPipe
             return status;
         }
 
+        private void ReleaseHandIK(bool left)
+        {
+            if (left) _leftHandIK = 0f;
+            else _rightHandIK = 0f;
+            BasisLocalBoneControl control = left ? BasisLocalBoneDriver.LeftHandControl : BasisLocalBoneDriver.RightHandControl;
+            if (control != null) control.RigLayerWeight = 1f;
+        }
+
         private void RemoveTracker(BasisBoneTrackedRole role)
         {
-            if (role == BasisBoneTrackedRole.LeftHand) _leftHandIK = 0f;
-            else if (role == BasisBoneTrackedRole.RightHand) _rightHandIK = 0f;
+            if (role == BasisBoneTrackedRole.LeftHand) ReleaseHandIK(true);
+            else if (role == BasisBoneTrackedRole.RightHand) ReleaseHandIK(false);
 
             if (!_activeTrackers.Remove(role))
             {
@@ -879,6 +1059,12 @@ namespace Basis.MediaPipe
             {
                 input.UnAssignTracker();
             }
+            if (role == BasisBoneTrackedRole.Chest) SetChestFollowsBody(false);
+        }
+
+        private static void SetChestFollowsBody(bool value)
+        {
+            if (BasisLocalBoneDriver.ChestControl != null) BasisLocalBoneDriver.ChestControl.TrackerFollowsBody = value;
         }
 
         private BasisInputXRSimulate EnsureTracker(BasisBoneTrackedRole role)
@@ -907,9 +1093,9 @@ namespace Basis.MediaPipe
 
             BasisInputXRSimulate input = go.AddComponent<BasisInputXRSimulate>();
             input.IsCameraTracked = true;
-            input.TrackingHardware = BasisTrackingHardware.Optical;
             input.FollowMovement = move;
             input.InitializeTracking(id, SubSystem, SubSystem, false, role);
+            input.TrackingHardware = BasisTrackingHardware.Simulated;
             input.AssignRoleAndTracker(role);
 
             BasisDeviceManagement.Instance.TryAdd(input);
@@ -934,7 +1120,21 @@ namespace Basis.MediaPipe
                 return;
             }
 
-            dm.BasisDeviceNameMatcher.BasisDevice.Add(new DeviceSupportInformation
+            List<DeviceSupportInformation> devices = dm.BasisDeviceNameMatcher.BasisDevice;
+            for (int i = 0; i < devices.Count; i++)
+            {
+                DeviceSupportInformation existing = devices[i];
+                if (existing == null || (existing.DeviceID != SubSystem && (existing.matchableDeviceIds == null || Array.IndexOf(existing.matchableDeviceIds, SubSystem) < 0))) continue;
+                existing.HasTrackedRole = false;
+                existing.TrackedRole = BasisBoneTrackedRole.CenterEye;
+                existing.HasRayCastSupport = false;
+                existing.HasRayCastVisual = false;
+                existing.HasRayCastRadical = false;
+                _deviceMatchRegistered = true;
+                return;
+            }
+
+            devices.Add(new DeviceSupportInformation
             {
                 DeviceID = SubSystem,
                 matchableDeviceIds = new[] { SubSystem },
@@ -956,6 +1156,9 @@ namespace Basis.MediaPipe
             }
             _trackers.Clear();
             _activeTrackers.Clear();
+            SetChestFollowsBody(false);
+            ReleaseHandIK(true);
+            ReleaseHandIK(false);
         }
     }
 }

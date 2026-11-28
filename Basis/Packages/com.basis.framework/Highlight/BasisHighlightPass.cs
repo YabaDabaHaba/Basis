@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
@@ -21,7 +22,8 @@ namespace Basis.Scripts.BasisSdk.Highlight
     ///   4. Composite — combine raw, dilated, and glow into a ring + halo and
     ///                 alpha-blend over camera color.
     /// </summary>
-    internal class BasisHighlightPass : ScriptableRenderPass
+    [AutoStaticsCleanup]
+    internal partial class BasisHighlightPass : ScriptableRenderPass
     {
         private static readonly int PropMask = Shader.PropertyToID("_BasisHighlightMask");
         private static readonly int PropDilated = Shader.PropertyToID("_BasisHighlightDilated");
@@ -41,6 +43,10 @@ namespace Basis.Scripts.BasisSdk.Highlight
 
         internal static readonly List<BasisHighlightPass> Live = new();
 
+        [NoAutoStaticsCleanup] private static readonly ProfilingSampler samplerHighlight = new ProfilingSampler("BasisHighlight");
+        public static float GpuMs => samplerHighlight.gpuElapsedTime;
+        public static void SetProfilingEnabled(bool enabled) => samplerHighlight.enableRecording = enabled;
+
         private readonly BasisHighlightSettings _settings;
         private Color _outlineColor;
 
@@ -48,7 +54,7 @@ namespace Basis.Scripts.BasisSdk.Highlight
         {
             _settings = settings;
             _outlineColor = settings.outlineColor;
-            profilingSampler = new ProfilingSampler("BasisHighlight");
+            profilingSampler = samplerHighlight;
 
             // The composite hardware-blends a full-screen pass over the camera
             // color. On untethered VR (Quest/Adreno) URP renders the camera
@@ -168,7 +174,12 @@ namespace Basis.Scripts.BasisSdk.Highlight
             TextureHandle dilated = UniversalRenderer.CreateRenderGraphTexture(
                 renderGraph, maskDesc, "_BasisHighlightDilated", clear: false);
 
-            float dilateRadius = Mathf.Clamp(_settings.outlineWidth, 0, 8);
+            float dilateRadius = _settings.outlineWidth;
+            if (dilateRadius > 0f)
+            {
+                dilateRadius = Mathf.Max(1f, Mathf.Round(dilateRadius * BasisHighlightManager.WidthScale));
+            }
+            dilateRadius = Mathf.Clamp(dilateRadius, 0, 8);
             Blit1D(renderGraph, rawMask, dilateH, _settings.blurMaterial, PassDilateH,
                 blurRadius: 0f, dilateRadius: dilateRadius, "BasisHighlight DilateH");
             Blit1D(renderGraph, dilateH, dilated, _settings.blurMaterial, PassDilateV,
@@ -254,7 +265,7 @@ namespace Basis.Scripts.BasisSdk.Highlight
                 data.glow = glow;
                 data.dilated = dilatedSoft; // softened mask drives ring AA
                 data.rawMask = rawSoft; // inner-softened mask drives inner-edge AA
-                data.color = _outlineColor;
+                data.color = BasisHighlightManager.TryGetColorOverride(out Color colorOverride) ? colorOverride : _outlineColor;
                 data.softness = _settings.ringSoftness;
                 data.glowIntensity = _settings.glowIntensity;
                 data.interiorFill = _settings.interiorFill;
@@ -269,6 +280,7 @@ namespace Basis.Scripts.BasisSdk.Highlight
                 builder.UseTexture(rawSoft, AccessFlags.Read);
 
                 builder.SetRenderAttachment(resourceData.activeColorTexture, 0, AccessFlags.Write);
+                builder.EnableFoveatedRasterization(cameraData.xr.supportsFoveatedRendering);
                 builder.AllowPassCulling(false);
                 builder.AllowGlobalStateModification(true);
 

@@ -1,6 +1,5 @@
 using Basis.Scripts.Drivers;
 using Unity.Mathematics;
-using Unity.Profiling;
 using UnityEngine;
 
 namespace Basis.Scripts.BasisCharacterController
@@ -38,6 +37,10 @@ namespace Basis.Scripts.BasisCharacterController
             // amplitudes and step urgency at maximum and roughly doubled cadence at half size.
             ctx.CurrentSpeed = (math.lerp(ctx.MinimumMovementSpeed, ctx.MaximumMovementSpeed, ctx.MovementSpeedScale) + ctx.MinimumMovementSpeed * ctx.MovementSpeedBoost)
                 * BasisLocalCharacterDriver.LocomotionSpeedScale();
+            if (ctx.StanceSpeedProne)
+            {
+                ctx.CurrentSpeed = ctx.ProneMovementSpeed * BasisLocalCharacterDriver.LocomotionSpeedScale();
+            }
 
             Vector3 move = facing * inputDir * ctx.CurrentSpeed * dt;
 
@@ -61,21 +64,55 @@ namespace Basis.Scripts.BasisCharacterController
             ctx.currentVerticalSpeed = Mathf.Max(ctx.currentVerticalSpeed, -BasisLocalCharacterDriver.TerminalVelocity());
             ctx.HasJumpAction = false;
 
-            move.y = ctx.currentVerticalSpeed * dt;
+            move.y = ctx.currentVerticalSpeed * dt + ctx.ConsumeStanceLift();
 
             if (ctx.MovementLock)
             {
                 move.x = 0;
                 move.z = 0;
             }
+            Vector3 settled = ctx.ApplyMovementSettle(new Vector3(move.x, 0f, move.z), dt);
+            move.x = settled.x;
+            move.z = settled.z;
 
-            using (BasisLocalCharacterDriver.MovePhysicsMarker.Auto())
+            bool pushed = ctx.HasExternalVelocity;
+            if (pushed)
+            {
+                Vector3 planar = BasisLocalCharacterDriver.CombineMotion(new Vector3(move.x, 0f, move.z), ctx.ExternalVelocity * dt);
+                move.x = planar.x;
+                move.z = planar.z;
+            }
+
+            using (BasisLocalPlayerMarkers.MovePhysics.Auto())
             {
                 ctx.Flags = ctx.characterController.Move(move);
             }
             // PhysX writes the root transform directly; the pose cache cannot observe it.
             BasisLocalPose.InvalidateAll();
             ctx.BasisLocalPlayerTransform.GetPose(out ctx.CurrentPosition, out ctx.CurrentRotation);
+
+            if ((ctx.Flags & CollisionFlags.Above) != 0 && ctx.currentVerticalSpeed > 0f)
+            {
+                ctx.currentVerticalSpeed = 0f;
+            }
+            if (ctx.IsSettling && (ctx.Flags & CollisionFlags.Sides) != 0)
+            {
+                Vector3 slid = ctx.CurrentPosition - ctx.MoveStartPosition;
+                slid.y = 0f;
+                ctx.ClipMovementSettle(slid, dt);
+            }
+            if (pushed)
+            {
+                if ((ctx.Flags & CollisionFlags.Sides) != 0)
+                {
+                    Vector3 moved = ctx.CurrentPosition - ctx.MoveStartPosition;
+                    ctx.ClipExternalVelocity(new Vector3(move.x, 0f, move.z), new Vector3(moved.x, 0f, moved.z), dt);
+                }
+                if (ctx.groundedPlayer && ctx.currentVerticalSpeed <= 0f)
+                {
+                    ctx.DecayExternalVelocity(dt);
+                }
+            }
         }
     }
 }

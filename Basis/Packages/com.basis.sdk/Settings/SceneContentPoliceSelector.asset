@@ -17,15 +17,19 @@ MonoBehaviour:
   - BasisMediaPlayer
   - BasisMediaPlayerNetworking
   - BasisMediaPlayerAudio
+  - BasisMediaPlayerAudioTap
   - BasisMediaAudioChannel
   - BasisMediaPlayerStreaming
   - BasisMediaPlayerSynthetic
   - BasisVideoDisplay
   - BasisVideoMaterialOutput
+  - BasisVideoTextureOutput
   - BasisMediaCaptionOverlay
   - BasisSDKMirror
   - Basis.Scripts.BasisSdk.BasisAvatar
   - Basis.Scripts.BasisSdk.BasisScene
+  - Basis.Scripts.BasisSdk.Contacts.BasisContactSender
+  - Basis.Scripts.BasisSdk.Contacts.BasisContactReceiver
   - FFmpeg.Unity.FFUnity
   - FFmpeg.Unity.FFUnityAudio
   - HVR.Basis.Comms.AcquisitionAssist
@@ -315,7 +319,6 @@ MonoBehaviour:
   - ExampleMovingChair
   - ExampleRotatingChair
   - Cilbox.CilboxPropBasis
-  - BasisNetworkedVehicles
   - Basis.Scripts.Vehicles.Parts.BasisVehicleSteeringWheel
   - Basis.Scripts.Vehicles.Parts.BasisVehicleEngineAudio
   - Basis.Network.Vehicles.BasisNetworkedVehicle
@@ -368,7 +371,6 @@ MonoBehaviour:
   - Basis.BasisInteractableShim
   - Basis.BasisNetworkShim
   - Basis.Scripts.BasisSdk.Interactions.BasisInteractableButton
-  - Basis.Shims.MediaPlayerShim
   - Basis.Shims.BasisInteractableShim
   - Basis.Shims.BasisOsc
   - UnityEngine.Video.VideoPlayer
@@ -387,6 +389,10 @@ MonoBehaviour:
   - BakeryPackAsSingleSquare
   - BakerySharedLodUv
   - Basis.Shims.BasisActionTrigger
+  - Basis.Shims.BasisPermissionEventShim
+  - BasisPlatformSwitch
+  - Basis.Shims.BasisPlatformEventShim
+  - Basis.Scripts.BasisSdk.Interactions.BasisExternalLinkInteractable
   - SeatCalibrationn
   - uLipSyncInformationUI
   - uLipSync.Samples.AudioListPlayer

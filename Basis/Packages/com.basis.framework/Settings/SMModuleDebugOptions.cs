@@ -1,3 +1,5 @@
+using Unity.Scripting.LifecycleManagement;
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 using Basis.BasisUI;
@@ -10,7 +12,8 @@ using Basis.Scripts.Device_Management.Devices.Pairing;
 using Basis.Scripts.Drivers;
 using Basis.Scripts.TransformBinders.BoneControl;
 
-public class SMModuleDebugOptions : BasisSettingsBase
+[AutoStaticsCleanup]
+public partial class SMModuleDebugOptions : BasisSettingsBase
 {
     public static SMModuleDebugOptions Instance;
 
@@ -18,6 +21,7 @@ public class SMModuleDebugOptions : BasisSettingsBase
     public static bool UseTrackerGizmos = false;
     public static bool UseLinkedTrackerLines = false;
     public static bool UseEyeGazeGizmo = false;
+    public static bool UseAvatarProxyGizmo = false;
     public static bool UseIKColliders = false;
     public static bool UseHintOffsets = false;
     public static bool UseFootPlacement = false;
@@ -35,18 +39,17 @@ public class SMModuleDebugOptions : BasisSettingsBase
 
     // Per-gizmo toggles. All default off; the derived UseGizmos gate
     // (RecomputeUseGizmos) stays off until the user enables at least one.
-    public static bool UseSkeletonLines = false;
     public static bool UseCalibrationSpheres = false;
     public static bool UseJiggleVisuals = false;
 
     // --- Canonical setting keys (from defaults) ---
     private static string K_SHOW_GIZMOS => BasisSettingsDefaults.ShowGizmos.BindingKey;                       // "showgizmos"
-    private static string K_GIZMO_SKELETON_LINES => BasisSettingsDefaults.GizmoSkeletonLines.BindingKey;       // "gizmoskeletonlines"
     private static string K_GIZMO_CALIB_SPHERES => BasisSettingsDefaults.GizmoCalibrationSpheres.BindingKey;   // "gizmocalibrationspheres"
     private static string K_GIZMO_JIGGLE_VISUALS => BasisSettingsDefaults.GizmoJiggleVisuals.BindingKey;       // "gizmojigglevisuals"
     private static string K_TRACKER_GIZMOS => BasisSettingsDefaults.TrackerGizmos.BindingKey;                  // "trackergizmos"
     private static string K_LINKED_TRACKER_LINES => BasisSettingsDefaults.LinkedTrackerLines.BindingKey;      // "linkedtrackerlines"
     private static string K_GIZMO_EYE_GAZE => BasisSettingsDefaults.GizmoEyeGaze.BindingKey;                  // "gizmoeyegaze"
+    private static string K_GIZMO_AVATAR_PROXY => BasisSettingsDefaults.GizmoAvatarProxy.BindingKey;          // "gizmoavatarproxy"
     private static string K_GIZMO_IK_COLLIDERS => BasisSettingsDefaults.GizmoIKColliders.BindingKey;          // "gizmoikcolliders"
     private static string K_GIZMO_AUDIO_RANGES => BasisSettingsDefaults.GizmoAudioRanges.BindingKey;          // "gizmoaudioranges"
     private static string K_GIZMO_AUDIO_CONE => BasisSettingsDefaults.GizmoAudioListenerCone.BindingKey;      // "gizmoaudiolistenercone"
@@ -104,6 +107,92 @@ public class SMModuleDebugOptions : BasisSettingsBase
         // When the master gizmo system tears down, our cached IDs become stale —
         // the manager's destroy pass clears every entry in BasisGizmoManager.Gizmos.
         BasisGizmoManager.OnUseGizmosChanged += OnUseGizmosChanged;
+        HookSolveGizmoStages();
+        HookGizmoDrawOnTop();
+        HookGizmoRenderInAllCameras();
+    }
+
+    // Driven off the binding rather than ValidSettingsChange so the current value lands on the
+    // manager at startup too — the settings file is read after this Awake on a cold boot, and
+    // the reload notifies through the same event.
+    private Action<bool> _gizmoDrawOnTopChanged;
+
+    private void HookGizmoDrawOnTop()
+    {
+        if (_gizmoDrawOnTopChanged != null)
+        {
+            return;
+        }
+        _gizmoDrawOnTopChanged = value => BasisGizmoManager.DrawOnTop = value;
+        BasisSettingsDefaults.GizmoDrawOnTop.OnChanged += _gizmoDrawOnTopChanged;
+        BasisGizmoManager.DrawOnTop = BasisSettingsDefaults.GizmoDrawOnTop.RawValue;
+    }
+
+    private void UnhookGizmoDrawOnTop()
+    {
+        if (_gizmoDrawOnTopChanged == null)
+        {
+            return;
+        }
+        BasisSettingsDefaults.GizmoDrawOnTop.OnChanged -= _gizmoDrawOnTopChanged;
+        _gizmoDrawOnTopChanged = null;
+    }
+
+    private Action<bool> _gizmoRenderInAllCamerasChanged;
+
+    private void HookGizmoRenderInAllCameras()
+    {
+        if (_gizmoRenderInAllCamerasChanged != null)
+        {
+            return;
+        }
+        _gizmoRenderInAllCamerasChanged = value => BasisGizmoManager.RenderInAllCameras = value;
+        BasisSettingsDefaults.GizmoRenderInAllCameras.OnChanged += _gizmoRenderInAllCamerasChanged;
+        BasisGizmoManager.RenderInAllCameras = BasisSettingsDefaults.GizmoRenderInAllCameras.RawValue;
+    }
+
+    private void UnhookGizmoRenderInAllCameras()
+    {
+        if (_gizmoRenderInAllCamerasChanged == null)
+        {
+            return;
+        }
+        BasisSettingsDefaults.GizmoRenderInAllCameras.OnChanged -= _gizmoRenderInAllCamerasChanged;
+        _gizmoRenderInAllCamerasChanged = null;
+    }
+
+    // The IK solve gizmo toggles are generated from BasisIKSolveGizmoStages rather than declared
+    // one by one in BasisSettingsDefaults, so they never reach ValidSettingsChange's key dispatch.
+    // Subscribing to the bindings keeps them feeding the derived render gate all the same.
+    private Action<bool> _solveGizmoStageChanged;
+
+    private void HookSolveGizmoStages() 
+    {
+        if (_solveGizmoStageChanged != null)
+        {
+            return;
+        }
+        _solveGizmoStageChanged = _ => RecomputeUseGizmos();
+        BasisIKSolveGizmoStages.Enabled.OnChanged += _solveGizmoStageChanged;
+        for (int i = 0; i < BasisIKSolveGizmoStages.All.Length; i++)
+        {
+            BasisIKSolveGizmoStages.All[i].Binding.OnChanged += _solveGizmoStageChanged;
+        }
+        RecomputeUseGizmos();
+    }
+
+    private void UnhookSolveGizmoStages()
+    {
+        if (_solveGizmoStageChanged == null)
+        {
+            return;
+        }
+        BasisIKSolveGizmoStages.Enabled.OnChanged -= _solveGizmoStageChanged;
+        for (int i = 0; i < BasisIKSolveGizmoStages.All.Length; i++)
+        {
+            BasisIKSolveGizmoStages.All[i].Binding.OnChanged -= _solveGizmoStageChanged;
+        }
+        _solveGizmoStageChanged = null;
     }
 
     public new void OnDestroy()
@@ -113,6 +202,9 @@ public class SMModuleDebugOptions : BasisSettingsBase
             Instance = null;
         }
         BasisGizmoManager.OnUseGizmosChanged -= OnUseGizmosChanged;
+        UnhookSolveGizmoStages();
+        UnhookGizmoDrawOnTop();
+        UnhookGizmoRenderInAllCameras();
         ClearTrackerGizmos();
         ClearLinkLines();
         BasisAudioGizmos.Shutdown();
@@ -121,8 +213,10 @@ public class SMModuleDebugOptions : BasisSettingsBase
         BasisNetworkOverviewGizmos.Shutdown();
         BasisPointerRayGizmos.Shutdown();
         BasisHintOffsetGizmos.Shutdown();
+        BasisIKSolveGizmos.Shutdown();
         BasisHandGripGizmos.Shutdown();
         BasisMouthEyeGizmos.Shutdown();
+        BasisEyePositionGizmo.Shutdown();
         base.OnDestroy();
     }
 
@@ -133,20 +227,6 @@ public class SMModuleDebugOptions : BasisSettingsBase
             // The master gizmo toggle was removed from the UI; rendering is now derived
             // from the individual gizmo toggles. Recompute in case a persisted legacy
             // value still fires this key.
-            RecomputeUseGizmos();
-            return;
-        }
-
-        if (matchedSettingName == K_GIZMO_SKELETON_LINES)
-        {
-            if (bool.TryParse(optionValue, out UseSkeletonLines))
-            {
-                BasisLocalPlayer player = BasisLocalPlayer.Instance;
-                if (player != null && player.LocalBoneDriver != null)
-                {
-                    player.LocalBoneDriver.ApplySkeletonLineVisibility();
-                }
-            }
             RecomputeUseGizmos();
             return;
         }
@@ -185,6 +265,14 @@ public class SMModuleDebugOptions : BasisSettingsBase
         if (matchedSettingName == K_LINKED_TRACKER_LINES)
         {
             HandleLinkedTrackerLines(optionValue);
+            RecomputeUseGizmos();
+            return;
+        }
+
+        if (matchedSettingName == K_GIZMO_AVATAR_PROXY)
+        {
+            bool.TryParse(optionValue, out UseAvatarProxyGizmo);
+            BasisAvatarProxyGizmo.SetEnabled(UseAvatarProxyGizmo);
             RecomputeUseGizmos();
             return;
         }
@@ -385,16 +473,18 @@ public class SMModuleDebugOptions : BasisSettingsBase
     // Derived gizmo render gate: on whenever any individual gizmo toggle is enabled.
     // Replaces the old master ShowGizmos switch. Gizmo labels are intentionally
     // excluded — they only adorn other gizmos and can't render anything on their own.
+    public static void RefreshGizmoGate() => Instance?.RecomputeUseGizmos();
     private void RecomputeUseGizmos()
     {
         bool anyOn =
-            UseSkeletonLines ||
             UseCalibrationSpheres ||
             UseJiggleVisuals ||
             UseTrackerGizmos ||
             UseLinkedTrackerLines ||
             UseEyeGazeGizmo ||
+            UseAvatarProxyGizmo ||
             UseIKColliders ||
+            BasisIKSolveGizmoStages.Active ||
             BasisPointerRayGizmos.Show ||
             UseHintOffsets ||
             UseFootPlacement ||
@@ -407,6 +497,7 @@ public class SMModuleDebugOptions : BasisSettingsBase
             BasisJiggleGrabGizmos.Show ||
             BasisHandGripGizmos.Show ||
             BasisMouthEyeGizmos.Show ||
+            BasisEyePositionGizmo.Show ||
             BasisSyncGizmos.Show ||
             BasisSyncGizmos.ShowBandwidth ||
             BasisPlayerNetworkGizmos.Show ||
@@ -552,7 +643,14 @@ public class SMModuleDebugOptions : BasisSettingsBase
         {
             BasisLocalPlayer player = BasisLocalPlayer.Instance;
             bool ikReady = player != null && player.LocalRigDriver != null && player.LocalRigDriver.IKDataReady;
-            BasisIKColliderGizmo.Tick(ikReady, ikReady ? player.LocalRigDriver.basisTransformMapping : null, ikReady ? player.LocalRigDriver.IKJob : default, UseGizmoLabels, _camPos);
+            if (ikReady)
+            {
+                BasisIKColliderGizmo.Tick(true, player.LocalRigDriver.basisTransformMapping, in player.LocalRigDriver.IKJob, UseGizmoLabels, _camPos);
+            }
+            else
+            {
+                BasisIKColliderGizmo.Hide();
+            }
         }
 
         BasisHintOffsetGizmos.Tick(UseHintOffsets, UseGizmoLabels, _camPos);
@@ -570,17 +668,13 @@ public class SMModuleDebugOptions : BasisSettingsBase
         BasisJiggleGrabGizmos.Tick(scale);
         BasisHandGripGizmos.Tick(scale);
         BasisMouthEyeGizmos.Tick(scale);
+        BasisEyePositionGizmo.Tick(scale);
         BasisAudioGizmos.Tick(scale);
         BasisSyncGizmos.Tick(scale);
         BasisPlayerNetworkGizmos.Tick(scale);
         BasisNetworkOverviewGizmos.Tick(scale);
     }
 
-    /// <summary>
-    /// Lazily creates / updates a billboarded text label keyed by <paramref name="key"/>.
-    /// Shared by tracker and link labels; the gizmo diffs text/colour internally so a
-    /// steady label costs only the billboard transform write.
-    /// </summary>
     private static void UpdateLabel<T>(Dictionary<T, int> map, T key, string gizmoName, string text, Vector3 position, Color color, float scale)
     {
         Quaternion rot = BasisGizmoManager.BillboardRotation(position, _camPos);

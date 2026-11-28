@@ -14,8 +14,8 @@ namespace UnityEngine.Rendering.Universal
 
     internal class DBufferRenderPass : ScriptableRenderPass
     {
-        internal static string[] s_DBufferNames = { "_DBufferTexture0", "_DBufferTexture1", "_DBufferTexture2", "_DBufferTexture3" };
-        internal static string s_DBufferDepthName = "DBufferDepth";
+        internal static readonly string[] s_DBufferNames = { "_DBufferTexture0", "_DBufferTexture1", "_DBufferTexture2", "_DBufferTexture3" };
+        internal static readonly string s_DBufferDepthName = "DBufferDepth";
         static readonly int s_SSAOTextureID = Shader.PropertyToID("_ScreenSpaceOcclusionTexture");
 
         private DecalDrawDBufferSystem m_DrawSystem;
@@ -66,6 +66,7 @@ namespace UnityEngine.Rendering.Universal
 
         private class PassData
         {
+            internal System.IntPtr basisVrs;
             internal DecalDrawDBufferSystem drawSystem;
             internal DBufferSettings settings;
             internal bool decalLayers;
@@ -164,10 +165,14 @@ namespace UnityEngine.Rendering.Universal
 
                 builder.AllowGlobalStateModification(true);
 
+                passData.basisVrs = UniversalShadingRateData.TryBind(builder, frameData);
+
                 builder.SetRenderFunc(static (PassData data, RasterGraphContext rgContext) =>
                 {
+                    UniversalShadingRateData.BeginNative(rgContext.cmd, data.basisVrs);
                     SetKeywords(rgContext.cmd, data);
                     ExecutePass(rgContext.cmd, data, data.rendererList, true);
+                    UniversalShadingRateData.EndNative(rgContext.cmd, data.basisVrs);
                 });
             }
 

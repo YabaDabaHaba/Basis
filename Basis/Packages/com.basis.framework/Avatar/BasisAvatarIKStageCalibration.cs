@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Device_Management;
 using Basis.Scripts.Device_Management.Devices;
@@ -9,54 +10,49 @@ using UnityEngine;
 using Basis.IK;
 namespace Basis.Scripts.Avatar
 {
-    /// <summary>
-    /// this class handles tracker calibration onto the IK system.
-    /// </summary>
-    public static class BasisAvatarIKStageCalibration
+    [AutoStaticsCleanup]
+    public static partial class BasisAvatarIKStageCalibration
     {
-        public static class BasisHintBiasStore
+        [AutoStaticsCleanup]
+        public static partial class BasisHintBiasStore
         {
             public static readonly Dictionary<BasisBoneTrackedRole, Vector3> LocalOffset = new();
 
-            public static void Set(BasisBoneTrackedRole role, Vector3 localOffset) => LocalOffset[role] = localOffset;
-            public static bool TryGet(BasisBoneTrackedRole role, out Vector3 localOffset) => LocalOffset.TryGetValue(role, out localOffset);
+            public static void Set(BasisBoneTrackedRole role, Vector3 localOffset) => LocalOffset[role] = localOffset / SizeRatio();
+            public static bool TryGet(BasisBoneTrackedRole role, out Vector3 localOffset)
+            {
+                if (LocalOffset.TryGetValue(role, out localOffset))
+                {
+                    localOffset *= SizeRatio();
+                    return true;
+                }
+                return false;
+            }
             public static void Clear() => LocalOffset.Clear();
+            static float SizeRatio()
+            {
+                float ratio = BasisHeightDriver.AvatarEyeHeight * BasisHeightDriver.AppliedUpScale / BasisHeightDriver.FallbackHeightInMeters;
+                return float.IsNaN(ratio) || float.IsInfinity(ratio) || ratio <= 1e-4f ? 1f : ratio;
+            }
         }
 
-        // Per-role limb bend-plane normal captured in the tracker's local frame at calibration. Consumed by
-        // BasisLocalRigDriver via BasisTrackerBendNormalCore.ResolveWorldNormal so the knee bend plane follows
-        // the lower-leg tracker's rotation instead of a fixed hips-frame axis (flip-free, natural bending).
-        public static class BasisBendNormalStore
-        {
-            public static readonly Dictionary<BasisBoneTrackedRole, Vector3> LocalAxis = new();
-
-            public static void Set(BasisBoneTrackedRole role, Vector3 localAxis) => LocalAxis[role] = localAxis;
-            public static bool TryGet(BasisBoneTrackedRole role, out Vector3 localAxis) => LocalAxis.TryGetValue(role, out localAxis);
-            public static void Clear() => LocalAxis.Clear();
-        }
-
-        /// <summary>
-        /// Per-role tracker-to-bone rotation reference, captured at calibration: <c>Inverse(trackerWorld) *
-        /// boneWorld</c>, so <c>trackerWorldLive * reference</c> is the tracker-implied BONE world rotation.
-        /// A limb strap's clock angle around the limb is arbitrary and gets no <c>Recalibrated*</c> offset
-        /// (those cover only head/hips/chest/feet/toes/shoulders), so a raw tracker rotation cannot be
-        /// compared against a bone directly.
-        /// </summary>
-        public static class BasisLimbRollStore
+        [AutoStaticsCleanup]
+        public static partial class BasisLimbRollStore
         {
             public static readonly Dictionary<BasisBoneTrackedRole, Quaternion> TrackerToBone = new();
+            public static readonly Dictionary<BasisBoneTrackedRole, Quaternion> TrackerToBody = new();
 
             public static void Set(BasisBoneTrackedRole role, Quaternion trackerToBone) => TrackerToBone[role] = trackerToBone;
             public static bool TryGet(BasisBoneTrackedRole role, out Quaternion trackerToBone) => TrackerToBone.TryGetValue(role, out trackerToBone);
-            public static void Clear() => TrackerToBone.Clear();
+            public static void Clear()
+            {
+                TrackerToBone.Clear();
+                TrackerToBody.Clear();
+            }
         }
 
-        /// <summary>
-        /// Read-only snapshot of the most recent constellation calibration pass. Populated
-        /// each time FullBodyCalibration runs and consumed by the editor visualizer. Live
-        /// runtime never reads this — flipping any field cannot affect avatar behavior.
-        /// </summary>
-        public static class ConstellationDebug
+        [AutoStaticsCleanup]
+        public static partial class ConstellationDebug
         {
             public class DebugSample
             {
@@ -118,9 +114,6 @@ namespace Basis.Scripts.Avatar
             public bool NearOrigin;     // tracker's UnscaledDeviceCoord came back ≈ Vector3.zero — almost always a stale/missing poll
         }
 
-        /// <summary>
-        /// data for ik calibration
-        /// </summary>
         public class BasisCalibrationData
         {
             [SerializeField]
@@ -128,26 +121,8 @@ namespace Basis.Scripts.Avatar
             public float Distance;
             public int SideSign; // -1 left, +1 right, 0 center/unknown
         }
-        /// <summary>
-        /// If Any trackers are actively connected to the IK system
-        /// </summary>
         public static bool HasFBIKTrackers = false;
 
-        /// <summary>
-        /// Do trackers actually pose the LEGS?
-        ///
-        /// HasFBIKTrackers is a WHOLE-BODY flag -- it is true for a chest, shoulder, elbow or hips tracker just as
-        /// readily as for a foot. Asking it a LEG question gives the wrong answer, and the failure is silent and
-        /// severe: the animator suppresses the walk cycle "because we're in FBT", while leg IK simultaneously
-        /// disables itself during locomotion (so the animation can take over) -- and the legs end up with NO driver
-        /// at all. They freeze mid-stride.
-        ///
-        /// That went unnoticed for as long as the only things producing chest/shoulder/elbow trackers were real FBT
-        /// rigs, which carry leg trackers too -- so the suppression happened to be right, for the wrong reason.
-        /// MediaPipe spawns chest/shoulder/elbow trackers with no leg trackers anywhere, which is what exposed it.
-        ///
-        /// A leg question gets a leg answer. Read live so it self-heals on tracker dropout/reconnect.
-        /// </summary>
         public static bool HasLegFBIKTrackers =>
                IsRoleTracked(BasisLocalBoneDriver.LeftFootControl)
             || IsRoleTracked(BasisLocalBoneDriver.RightFootControl)
@@ -156,42 +131,25 @@ namespace Basis.Scripts.Avatar
             || IsRoleTracked(BasisLocalBoneDriver.LeftUpperLegControl)
             || IsRoleTracked(BasisLocalBoneDriver.RightUpperLegControl);
 
-        /// <summary>
-        /// Is the PELVIS specifically tracker-driven?
-        ///
-        /// Distinct from HasLegFBIKTrackers on purpose: a hip tracker moves the leg ROOT but does not pose the legs,
-        /// so it should not silence the walk cycle. It DOES make the pelvis authoritative, so anything that
-        /// synthesises pelvis motion (the landing hip-dip, gait bob/sway/pelvis-rotation) must stand down or it
-        /// fights the user's real body.
-        /// </summary>
         public static bool HasHipsFBIKTracker => IsRoleTracked(BasisLocalBoneDriver.HipsControl);
 
         private static bool IsRoleTracked(BasisLocalBoneControl control)
         {
             return control != null && control.HasTracked == BasisHasTracked.HasTracker;
         }
-        /// <summary>
-        /// Builds a tracker→role assignment from the player's T-pose constellation alone.
-        /// The avatar is no longer the source of truth for "where should this tracker be";
-        /// instead the HMD defines a body frame and each tracker is classified by its
-        /// height-above-floor and lateral offset, normalized to the calibrated player eye
-        /// height. ComputeHints below still consults the avatar (chest/hips reference
-        /// rotations), but the role-matching pass itself is avatar-independent — so the
-        /// same trackers map the same way whether the user wears a child avatar or a
-        /// three-meter giant.
-        /// </summary>
-        /// <summary>Raised at the end of <see cref="FullBodyCalibration"/>, after tracker roles have been (re)assigned.</summary>
         public static System.Action OnFullBodyCalibrated;
 
         public static void FullBodyCalibration()
         {
             BasisCalibrationDebugRecorder.Begin("fbt_recalib");
+            // Decide Auto's mode once for the whole pass: trackers are unassigned below and reassigned
+            // mid-way, and letting Auto follow that would change DeviceScale after the offsets lock in.
+            BasisHeightDriver.HoldAutoResolution(HasFbTrackerCandidates());
             try
             {
                 BasisHeightDriver.OnAvatarFBCalibration();//avatar height is good,player height is needed
                 HasFBIKTrackers = false;
                 BasisHintBiasStore.Clear();
-                BasisBendNormalStore.Clear();
                 BasisLimbRollStore.Clear();
                 BasisDeviceManagement.UnassignFBTrackers();
                 BasisLocalPlayer.Instance.LocalBoneDriver.SimulateAndApplyWithoutLerp(BasisLocalPlayer.Instance);
@@ -291,11 +249,23 @@ namespace Basis.Scripts.Avatar
                 BasisLocalHeightCalculator.CalculatePlayerHipHeight();
                 BasisHeightDriver.ApplyScaleAndHeight();
 
+                // The guess only misses when calibration assigned no hips/legs despite having trackers
+                // (or the reverse). Then follow the real assignment, as before.
+                if (BasisHeightDriver.ReleaseAutoResolution())
+                {
+                    BasisHeightDriver.ApplyScaleAndHeight();
+                }
+
+                Persistence.SaveAfterCalibration();
                 OnFullBodyCalibrated?.Invoke();
             }
             finally
             {
+                BasisHeightDriver.ReleaseAutoResolution();
                 BasisCalibrationDebugRecorder.Flush();
+                // Sample the live solve for a few frames after the bind, so drift between the
+                // calibration capture and what the rig actually does afterwards shows up.
+                BasisCalibrationDebugRecorder.RuntimeBegin("fbt_post");
             }
         }
 
@@ -354,12 +324,6 @@ namespace Basis.Scripts.Avatar
         private static Vector3 s_calibHeadUnscaledPos;
         private static Quaternion s_calibHeadUnscaledRot = Quaternion.identity;
 
-        /// <summary>
-        /// The scale-free head anchor of the last ritual calibration — the reference for "standing in
-        /// roughly the calibration pose". Per-tracker snapshot edits must be expressed in that tracker's
-        /// OWN capture frame (BasisInput.CalibratedUnscaledHead*), which equals this frame for trackers
-        /// captured during the ritual.
-        /// </summary>
         public static bool TryGetCalibrationHeadSnapshot(out Vector3 unscaledPosition, out Quaternion unscaledRotation)
         {
             unscaledPosition = s_calibHeadUnscaledPos;
@@ -368,18 +332,88 @@ namespace Basis.Scripts.Avatar
         }
 
         /// <summary>
-        /// Re-derives every calibrated FBT tracker's POSITION inverse offset for the CURRENT avatar and
-        /// DeviceScale from the scale-free calibration snapshots — the position analog of
-        /// <see cref="ApplyCalibrationToCurrentAvatar"/> (which re-derives the per-effector ROTATION
-        /// offsets). BasisHeightDriver calls this whenever the height/scale pipeline re-resolves
-        /// (avatar swap, scale slider, OSC override), so FBT keeps fitting without redoing the T-pose.
-        /// The player's live pose is irrelevant: only the stored calibration geometry and the current
-        /// avatar's T-pose bind (TposeLocalScaled) are used. Each tracker rebuilds against the head
-        /// anchor it was captured with (BasisInput.CalibratedUnscaledHead*), so a mid-session recapture
-        /// keeps its own frame instead of inheriting the ritual one. The offset ROTATION is untouched —
-        /// it maps tracker rotation to the bone-sim body frame, which is avatar- and scale-independent.
-        /// No-op for trackers without a snapshot.
+        /// Resolves the head and target bone from the fitted rest skeleton at the avatar's current
+        /// rendered scale. This is the calibration reference after body fitting has changed segment
+        /// lengths; the raw load-time snapshot remains untouched for avatar measurement.
         /// </summary>
+        public static bool TryGetFittedTposePositions(BasisBoneTrackedRole role, out Vector3 headTpose, out Vector3 boneTpose)
+        {
+            headTpose = Vector3.zero;
+            boneTpose = Vector3.zero;
+            BasisLocalPlayer player = BasisLocalPlayer.Instance;
+            BasisLocalRigDriver rig = player != null ? player.LocalRigDriver : null;
+            BasisLocalAvatarDriver avatar = player != null ? player.LocalAvatarDriver : null;
+            if (rig == null || avatar == null || rig.basisTransformMapping == null
+                || avatar.StoredRolesTransforms == null
+                || !avatar.StoredRolesTransforms.TryGetValue(role, out Transform bone)
+                || bone == null)
+            {
+                return false;
+            }
+
+            Transform head = rig.basisTransformMapping.head;
+            return head != null
+                && rig.TryGetFittedTposeLocalScaled(head, out headTpose)
+                && rig.TryGetFittedTposeLocalScaled(bone, out boneTpose);
+        }
+
+        /// <summary>
+        /// Where calibration will attach <paramref name="role"/>, in the player-root frame: the avatar's
+        /// T-pose bone, anchored to the head's flattened facing (the same frame DriveTpose places the
+        /// root in), plus that head-aligned body rotation. Prefers the fitted rest skeleton, then the raw
+        /// load-time snapshot. Feet/toes sit on the floor. Reads only the head, so the virtual spine's
+        /// lagging torso yaw never leaks in. Shared by CalculateOffset and the T-pose lock-in guides so
+        /// what the guides show is exactly what a bind captures.
+        /// </summary>
+        public static bool TryGetCalibrationReference(BasisBoneTrackedRole role, out Vector3 localPosition, out Quaternion localRotation)
+        {
+            localPosition = Vector3.zero;
+            localRotation = Quaternion.identity;
+            BasisLocalPlayer player = BasisLocalPlayer.Instance;
+            BasisLocalBoneControl headControl = BasisLocalBoneDriver.HeadControl;
+            BasisLocalAvatarDriver avatarDriver = player != null ? player.LocalAvatarDriver : null;
+            if (headControl == null || avatarDriver == null)
+            {
+                return false;
+            }
+
+            var headWorld = headControl.OutgoingWorldData;
+            Vector3 headTpose, boneTpose;
+            if (!TryGetFittedTposePositions(role, out headTpose, out boneTpose))
+            {
+                // Anchor derived from the head (the same math DriveTpose uses to PLACE the avatar
+                // root), not read from the live root: reading the root is only valid in the instant
+                // after DriveTpose ran, and is wrong for captures outside a T-posed calibration
+                // (device-reconnect restores, T-pose-free calibration).
+                if (!BasisLocalAvatarDriver.HasTposeBoneSnapshot || !BasisLocalAvatarDriver.TposeBoneSnapshot.TryGetValue(role, out var bind))
+                {
+                    return false;
+                }
+                float avatarScale = avatarDriver.ScaleAvatarModification != null ? avatarDriver.ScaleAvatarModification.ApplyScale : 1f;
+                if (float.IsNaN(avatarScale) || float.IsInfinity(avatarScale) || avatarScale <= 1e-6f) avatarScale = 1f;
+                headTpose = headControl.TposeLocalScaled.position;
+                boneTpose = bind.position * avatarScale;
+            }
+
+            BasisCalibrationMath.ComputeTposeAnchor(headWorld.position, headWorld.rotation, headTpose, out Vector3 anchorPos, out Quaternion anchorRot);
+            Matrix4x4 playerToWorld = BasisLocalPlayer.localToWorldMatrix;
+            localPosition = playerToWorld.inverse.MultiplyPoint3x4(anchorPos + anchorRot * boneTpose);
+            localRotation = Quaternion.Inverse(playerToWorld.rotation) * anchorRot;
+            return true;
+        }
+
+        public static bool TryGetUnscaledHeadFromEye(out Vector3 headFromEye)
+        {
+            headFromEye = Vector3.zero;
+            BasisLocalBoneControl head = BasisLocalBoneDriver.HeadControl, eye = BasisLocalBoneDriver.EyeControl;
+            float deviceScale = BasisHeightDriver.DeviceScale;
+            if (head == null || eye == null || !head.HasTarget || head.Owner == null || head.Owner.Controls == null || head.TargetIndex >= head.Owner.Controls.Length || head.Owner.Controls[head.TargetIndex] != eye || head.HasTracked == BasisHasTracked.HasTracker || !(deviceScale > 1e-6f) || float.IsInfinity(deviceScale))
+            {
+                return false;
+            }
+            headFromEye = (Vector3)head.ScaledOffset / deviceScale;
+            return float.IsFinite(headFromEye.x) && float.IsFinite(headFromEye.y) && float.IsFinite(headFromEye.z);
+        }
         public static void ReprojectTrackerOffsetsForCurrentAvatar()
         {
             BasisLocalPlayer player = BasisLocalPlayer.Instance;
@@ -387,9 +421,8 @@ namespace Basis.Scripts.Avatar
             {
                 return;
             }
-            // Head anchor uses the head CONTROL's T-pose (what DriveTpose itself anchors the root with);
-            // each bone reference uses the RAW-joint load-time snapshot (what CalculateOffset captures
-            // against), scaled by the current avatar scale — the same two sources the live capture uses.
+            // Raw snapshot values are the fallback. When body fit is active, each tracker instead uses
+            // the fitted rest skeleton so offsets follow the final arm/leg/torso lengths.
             Vector3 headTpose = BasisLocalBoneDriver.HeadControl.TposeLocalScaled.position;
             float avatarScale = player.LocalAvatarDriver != null && player.LocalAvatarDriver.ScaleAvatarModification != null
                 ? player.LocalAvatarDriver.ScaleAvatarModification.ApplyScale : 1f;
@@ -422,12 +455,26 @@ namespace Basis.Scripts.Avatar
                     && BasisLocalAvatarDriver.TposeBoneSnapshot.TryGetValue(role, out var bind)
                     ? bind.position * avatarScale
                     : input.Control.TposeLocalScaled.position;
+                Vector3 roleHeadTpose = headTpose;
+                if (TryGetFittedTposePositions(role, out Vector3 fittedHeadTpose, out Vector3 fittedBoneTpose))
+                {
+                    roleHeadTpose = fittedHeadTpose;
+                    boneTpose = fittedBoneTpose;
+                }
 
+                Vector3 calibratedHead = input.CalibratedUnscaledHeadPosition;
+                if (input.HasCalibratedHeadFromEye && TryGetUnscaledHeadFromEye(out Vector3 headFromEyeNow))
+                {
+                    calibratedHead += input.CalibratedUnscaledHeadRotation * (headFromEyeNow - input.CalibratedUnscaledHeadFromEye);
+                }
+                // Feet are re-derived from the head like every other tracker. Pinning them to Basis's
+                // floor (raw tracking y = 0) dragged them to the wrong height whenever an external tool
+                // (e.g. OVR Advanced Settings) moved the playspace floor.
                 BasisCalibrationMath.ReprojectInverseOffsetPosition(
                     input.CalibratedUnscaledPosition, input.CalibratedUnscaledRotation,
-                    input.CalibratedUnscaledHeadPosition, input.CalibratedUnscaledHeadRotation,
+                    calibratedHead, input.CalibratedUnscaledHeadRotation,
                     BasisHeightDriver.DeviceScale, BasisInput.OffsetCoords.position, BasisInput.OffsetCoords.rotation,
-                    headTpose, boneTpose,
+                    roleHeadTpose, boneTpose,
                     out Vector3 inverseOffsetPosition);
                 input.Control.SetInverseOffset(inverseOffsetPosition, input.Control.InverseOffsetFromBone.rotation);
             }
@@ -453,14 +500,11 @@ namespace Basis.Scripts.Avatar
                 rootRot = Mapping.HasAnimatorRoot ? Mapping.AnimatorRoot.rotation : Quaternion.identity;
             }
 
-            // The head is driven straight from the HMD with no tracker mounting offset, so its calibrated
-            // reference is pose-independent: the head effector offset is purely the avatar's head bind.
-            // Capturing it like a tracker — against the LIVE head rotation — baked the head's
-            // calibration-time pitch/roll into the offset. That's harmless for a level manual calibration
-            // (get-ready pose), but automatic calibration fires whenever the trackers announce or a
-            // SlimeVR reset lands — usually while you're looking down at the trackers — so the head sat
-            // rotated wrong afterward. An identity reference makes the head offset the bind exactly, which
-            // is what a perfectly level manual calibration already yields (so no manual regression).
+            // A control without a tracker has no mounting to calibrate: its reference is identity and the
+            // offset is the avatar's bind exactly — the same value the load path bakes. Capturing it against
+            // the LIVE control baked whatever the virtual spine held at trigger time (look-down pitch, torso
+            // yaw lag) into the offset, so the bone sat rotated wrong afterward. The head stays identity even
+            // under a Head-role HMD: it is worn on the eyes, not mounted.
             s_refHead = Quaternion.identity;
             s_refHips = CaptureCalibrationReference(BasisLocalBoneDriver.HipsControl, rootRot);
             s_refChest = CaptureCalibrationReference(BasisLocalBoneDriver.ChestControl, rootRot);
@@ -475,11 +519,6 @@ namespace Basis.Scripts.Avatar
             ApplyCalibrationToCurrentAvatar();
         }
 
-        /// <summary>
-        /// Re-derives the per-effector FBT rotation offsets for the CURRENT avatar from the stored
-        /// calibration reference, so the calibration survives an avatar swap (no T-pose redo). Called at
-        /// calibration and again from the rig (re)build. No-op until a calibration has been captured.
-        /// </summary>
         public static void ApplyCalibrationToCurrentAvatar()
         {
             if (!HasCalibrationReference) return;
@@ -499,12 +538,36 @@ namespace Basis.Scripts.Avatar
             BasisLocalRigDriver.RecalibratedLeftShoulder = OffsetFromReference(s_refLeftShoulder, rootInv, Mapping.leftShoulder, BasisBoneTrackedRole.LeftShoulder, data.offsetRotationLeftShoulder);
             BasisLocalRigDriver.RecalibratedRightShoulder = OffsetFromReference(s_refRightShoulder, rootInv, Mapping.RightShoulder, BasisBoneTrackedRole.RightShoulder, data.offsetRotationRightShoulder);
             BasisLocalRigDriver.HasRecalibratedRotationOffsets = true;
+            foreach (KeyValuePair<BasisBoneTrackedRole, Quaternion> pair in BasisLimbRollStore.TrackerToBody)
+            {
+                BasisLimbRollStore.Set(pair.Key, pair.Value * PureBind(rootInv, LimbRollBone(Mapping, pair.Key), pair.Key));
+            }
+        }
+        static Transform LimbRollBone(Common.BasisTransformMapping mapping, BasisBoneTrackedRole role)
+        {
+            switch (role)
+            {
+                case BasisBoneTrackedRole.LeftLowerLeg: return mapping.LeftLowerLeg;
+                case BasisBoneTrackedRole.RightLowerLeg: return mapping.RightLowerLeg;
+                case BasisBoneTrackedRole.LeftLowerArm: return mapping.leftLowerArm;
+                case BasisBoneTrackedRole.RightLowerArm: return mapping.RightLowerArm;
+                default: return null;
+            }
         }
 
-        // Avatar-bind-independent calibration reference: Inverse(boneSimOutgoing) * AnimatorRoot.
+        // Avatar-bind-independent calibration reference: Inverse(boneSimOutgoing) * AnimatorRoot for a
+        // tracked control, identity (pure bind) for an untracked one.
         private static Quaternion CaptureCalibrationReference(BasisLocalBoneControl control, Quaternion animatorRootRot)
         {
-            return control != null ? Quaternion.Inverse(control.OutgoingWorldData.rotation) * animatorRootRot : Quaternion.identity;
+            return control != null ? EffectorReference(control.HasTracked == BasisHasTracked.HasTracker, control.OutgoingWorldData.rotation, animatorRootRot) : Quaternion.identity;
+        }
+        public static Quaternion EffectorReference(bool tracked, Quaternion controlWorldRotation, Quaternion anchorRotation)
+        {
+            return tracked ? Quaternion.Inverse(controlWorldRotation) * anchorRotation : Quaternion.identity;
+        }
+        public static Quaternion PureBind(Quaternion animatorRootInv, Transform avatarBone, BasisBoneTrackedRole role)
+        {
+            return OffsetFromReference(Quaternion.identity, animatorRootInv, avatarBone, role, Quaternion.identity);
         }
 
         // offset = reference * (avatar bone relative to its own animator root). On the calibration avatar this
@@ -574,10 +637,6 @@ namespace Basis.Scripts.Avatar
             BasisCalibrationDebugRecorder.Meta("ConstellationStatus", ConstellationDebug.Status);
         }
 
-        /// <summary>
-        /// Classifies every free FB-trackable device by its position in the player's T-pose
-        /// and assigns roles. Pure geometry — no avatar lookup, no tracker metadata.
-        /// </summary>
         private static void ClassifyAndAssignTrackersFromTPose()
         {
             ConstellationDebug.Reset("calibration in progress");
@@ -717,11 +776,6 @@ namespace Basis.Scripts.Avatar
             ConstellationDebug.HasSnapshot = true;
         }
 
-        /// <summary>
-        /// Resolves a user-set override for the given input. Plain inputs use
-        /// their own id. Virtual midpoints check both physical halves so an
-        /// override saved against either tracker before pairing still applies.
-        /// </summary>
         private static bool TryResolveOverride(BasisInput input, out BasisBoneTrackedRole role)
         {
             if (BasisTrackerRoleOverride.TryGetOverride(input.UniqueDeviceIdentifier, out role))
@@ -856,6 +910,69 @@ namespace Basis.Scripts.Avatar
             return false;
         }
 
+        /// <summary>
+        /// Whether a device may compete for a full-body role in calibration. Shared by the classifier's
+        /// sample collection and <see cref="HasFbTrackerCandidates"/> so the two never disagree.
+        /// </summary>
+        private static bool IsFreeFbTrackerCandidate(BasisInput input, BasisInput hmdDevice)
+        {
+            // Screen-touch finger inputs aren't spatial trackers — they never populate
+            // UnscaledDeviceCoord, so they'd only trip the near-origin diagnostic.
+            if (input is BasisTouchInputDevice) return false;
+            // Hand-tracking software publishes its solved hands as roleless SteamVR trackers;
+            // they sit at hand height and would be scored into LowerArm/Shoulder.
+            if (BasisIgnoredCalibrationTrackers.ShouldIgnore(input)) return false;
+            // Never reassign the HMD itself — even if it has no role assigned, its
+            // position would otherwise score against Chest and we'd happily glue the
+            // headset to the player's torso.
+            if (input == hmdDevice) return false;
+
+            // Linked half of a tracker pair — the merged virtual midpoint device
+            // emits the sample for the pair, so the physical bases bail out here
+            // and never compete for a role on their own.
+            if (input.IsLinked) return false;
+
+            if (input.IgnoresPose || input.HasRoleOverride) return false;
+
+            // Devices the matcher pinned to a role (HMD, named hand controllers) keep
+            // their role no matter what.
+            if (input.DeviceMatchSettings != null && input.DeviceMatchSettings.HasTrackedRole) return false;
+
+            // Devices currently bound to a role that the user has not enabled for
+            // calibration (e.g. controllers acting as hands, or shoulders by default)
+            // are off-limits — only roles ticked in the bone editor participate.
+            if (input.TryGetRole(out BasisBoneTrackedRole existing))
+            {
+                if (existing == BasisBoneTrackedRole.CenterEye || existing == BasisBoneTrackedRole.Head) return false;
+                if (!Basis.BasisUI.BasisSettingsDefaults.IsRoleEnabledForCalibration(existing)) return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// True when at least one device will compete for a body role this calibration — in practice,
+        /// hips or legs end up tracked. Read before trackers are unassigned, to pin what Auto resolves to.
+        /// </summary>
+        private static bool HasFbTrackerCandidates()
+        {
+            BasisDeviceManagement manager = BasisDeviceManagement.Instance;
+            if (manager == null)
+            {
+                return false;
+            }
+            BasisObservableList<BasisInput> devices = manager.AllInputDevices;
+            int count = devices.Count;
+            for (int Index = 0; Index < count; Index++)
+            {
+                BasisInput input = devices[Index];
+                if (input != null && IsFreeFbTrackerCandidate(input, null))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private static List<TrackerSample> CollectFreeFbTrackerSamples(Vector3 bodyOrigin, Quaternion bodyRotInv, float eyeHeight, BasisInput hmdDevice)
         {
             List<TrackerSample> samples = new List<TrackerSample>(16);
@@ -869,30 +986,7 @@ namespace Basis.Scripts.Avatar
                     BasisDebug.LogError("Missing Input this should never occur!", BasisDebug.LogTag.IK);
                     continue;
                 }
-                // Screen-touch finger inputs aren't spatial trackers — they never populate
-                // UnscaledDeviceCoord, so they'd only trip the near-origin diagnostic below.
-                if (input is BasisTouchInputDevice) continue;
-                // Never reassign the HMD itself — even if it has no role assigned, its
-                // position would otherwise score against Chest and we'd happily glue the
-                // headset to the player's torso.
-                if (input == hmdDevice) continue;
-
-                // Linked half of a tracker pair — the merged virtual midpoint device
-                // emits the sample for the pair, so the physical bases bail out here
-                // and never compete for a role on their own.
-                if (input.IsLinked) continue;
-
-                // Devices the matcher pinned to a role (HMD, named hand controllers) keep
-                // their role no matter what.
-                if (input.DeviceMatchSettings != null && input.DeviceMatchSettings.HasTrackedRole) continue;
-
-                // Devices currently bound to a role that the user has not enabled for
-                // calibration (e.g. controllers acting as hands, or shoulders by default)
-                // are off-limits — only roles ticked in the bone editor participate.
-                if (input.TryGetRole(out BasisBoneTrackedRole existing) && !Basis.BasisUI.BasisSettingsDefaults.IsRoleEnabledForCalibration(existing))
-                {
-                    continue;
-                }
+                if (!IsFreeFbTrackerCandidate(input, hmdDevice)) continue;
 
                 // UnassignFBTrackers() at the top of FullBodyCalibration already cleared any
                 // prior FB role; this is defensive in case a tracker came online late.
@@ -922,13 +1016,6 @@ namespace Basis.Scripts.Avatar
             return samples;
         }
 
-        /// <summary>
-        /// User-facing FBIK calibration tolerance: a multiplier applied to every prior's
-        /// sigma in <see cref="BasisConstellationClassifier.BuildPriors"/>. 1 = stock behavior (identical acceptance
-        /// regions); higher widens every band for players whose proportions, tracker mounts,
-        /// or calibration pose fall outside the typical envelope. Clamped so a maxed slider
-        /// can't collapse role discrimination entirely.
-        /// </summary>
         private static float GetCalibrationTolerance()
         {
             float t = Basis.BasisUI.BasisSettingsDefaults.CalibrationTolerance.RawValue;
@@ -937,12 +1024,6 @@ namespace Basis.Scripts.Avatar
             return t;
         }
 
-        /// <summary>
-        /// Finds the device currently bound to <paramref name="handRole"/> and returns its
-        /// body-local height/lateral ratios in the same playspace frame the classifier uses
-        /// (UnscaledDeviceCoord, normalized to eye height). Returns false when no such device
-        /// exists or it polled at the world origin (a pose it never actually wrote).
-        /// </summary>
         private static bool TryGetHandBodyLocalRatios(BasisBoneTrackedRole handRole, Vector3 bodyOrigin, Quaternion bodyRotInv, float eyeHeight, out float heightRatio, out float lateralRatio)
         {
             heightRatio = 0f;
@@ -972,11 +1053,6 @@ namespace Basis.Scripts.Avatar
             return false;
         }
 
-        /// <summary>
-        /// Reads the live hand controller pose for the constellation classifier (the elbow
-        /// prior re-center), or returns <see cref="BasisConstellationHand.None"/> when the hand
-        /// isn't present / polled at the origin.
-        /// </summary>
         private static BasisConstellationHand ReadHandForClassifier(BasisBoneTrackedRole handRole, Vector3 bodyOrigin, Quaternion bodyRotInv, float eyeHeight)
         {
             if (TryGetHandBodyLocalRatios(handRole, bodyOrigin, bodyRotInv, eyeHeight, out float h, out float lat))
@@ -993,20 +1069,16 @@ namespace Basis.Scripts.Avatar
         // Bounds for the user-facing calibration tolerance (a sigma multiplier).
         private const float ConstellationMinCalibrationTolerance = 1.0f;
         private const float ConstellationMaxCalibrationTolerance = 3.0f;
-        /// <summary>
-        /// gets a roles dictionary with the roles and transforms
-        /// </summary>
-        /// <returns></returns>
         public static Dictionary<BasisBoneTrackedRole, Transform> GetAllRolesAsTransform()
         {
             Common.BasisTransformMapping Mapping = BasisLocalAvatarDriver.Mapping;
             Dictionary<BasisBoneTrackedRole, Transform> transforms = new Dictionary<BasisBoneTrackedRole, Transform>
     {
         { BasisBoneTrackedRole.Hips,Mapping.Hips },
-      //  { BasisBoneTrackedRole.Spine, Mapping.spine },
+        { BasisBoneTrackedRole.Spine, Mapping.spine },
         { BasisBoneTrackedRole.Chest, Mapping.chest },
     //    { BasisBoneTrackedRole.Upperchest, BasisLocalPlayer.Instance.AvatarDriver.References.Upperchest },
-      //  { BasisBoneTrackedRole.Neck, Mapping.neck },
+        { BasisBoneTrackedRole.Neck, Mapping.neck },
         { BasisBoneTrackedRole.Head, Mapping.head },
        // { BasisBoneTrackedRole.CenterEye, LeftEye },
        // { BasisBoneTrackedRole.RightEye, RightEye },
@@ -1014,8 +1086,8 @@ namespace Basis.Scripts.Avatar
         { BasisBoneTrackedRole.LeftShoulder, Mapping.leftShoulder },
         { BasisBoneTrackedRole.RightShoulder, Mapping.RightShoulder },
 
-      // { BasisBoneTrackedRole.LeftUpperArm, Mapping.leftUpperArm },
-      // { BasisBoneTrackedRole.RightUpperArm,Mapping. RightUpperArm },
+        { BasisBoneTrackedRole.LeftUpperArm, Mapping.leftUpperArm },
+        { BasisBoneTrackedRole.RightUpperArm,Mapping. RightUpperArm },
 
         { BasisBoneTrackedRole.RightLowerArm, Mapping.RightLowerArm },
         { BasisBoneTrackedRole.LeftLowerArm, Mapping.leftLowerArm },
@@ -1023,9 +1095,9 @@ namespace Basis.Scripts.Avatar
         { BasisBoneTrackedRole.LeftHand, Mapping.leftHand },
         { BasisBoneTrackedRole.RightHand, Mapping.rightHand },
 
-      //  { BasisBoneTrackedRole.LeftUpperLeg,Mapping.LeftUpperLeg },
+        { BasisBoneTrackedRole.LeftUpperLeg,Mapping.LeftUpperLeg },
        { BasisBoneTrackedRole.LeftLowerLeg,Mapping. LeftLowerLeg },
-      //  { BasisBoneTrackedRole.RightUpperLeg, Mapping.RightUpperLeg },
+        { BasisBoneTrackedRole.RightUpperLeg, Mapping.RightUpperLeg },
         { BasisBoneTrackedRole.RightLowerLeg,Mapping. RightLowerLeg },
 
         { BasisBoneTrackedRole.LeftFoot, Mapping.leftFoot },
@@ -1037,11 +1109,6 @@ namespace Basis.Scripts.Avatar
 
             return transforms;
         }
-        /// <summary>
-        /// Per-role radius used for tracker debug gizmos (BasisLocalBoneDriver). The
-        /// constellation classifier in FullBodyCalibration no longer consults these
-        /// values — they survive only as visualization hints.
-        /// </summary>
         public static float MaxDistanceBeforeTrackerIsIrrelivant(BasisBoneTrackedRole role)
         {
 
@@ -1115,18 +1182,6 @@ namespace Basis.Scripts.Avatar
         private static readonly List<ConstellationDebug.DebugPrior> _defaultPriorsCache = new List<ConstellationDebug.DebugPrior>(16);
         private static float _defaultPriorsArmReach = -1f;
 
-        /// <summary>
-        /// Returns the body-frame anchor and per-role priors used to render
-        /// calibration acceptance-region gizmos. Always prefers a live HMD pose
-        /// so the regions track wherever the player is now (rather than freezing
-        /// at the last calibration snapshot). Falls back to the snapshot frame if
-        /// no HMD device is available, or returns false if there's no usable
-        /// frame source at all.
-        /// </summary>
-        /// <param name="bodyOrigin">World-space anchor: HMD position projected to the floor.</param>
-        /// <param name="bodyRotation">Body forward rotation: HMD facing flattened to horizontal.</param>
-        /// <param name="eyeHeight">Eye height (meters), used to convert ratio-space priors to world distances.</param>
-        /// <param name="priors">Per-role priors. Snapshot priors when a calibration has run, default-armReach priors otherwise.</param>
         public static bool TryGetCalibrationVisualizationFrame(
             out Vector3 bodyOrigin,
             out Quaternion bodyRotation,
@@ -1203,11 +1258,6 @@ namespace Basis.Scripts.Avatar
             return false;
         }
 
-        /// <summary>
-        /// Passive HMD pose read — same lookup as <see cref="TryGetHmdPose"/>
-        /// but without the <c>LatePollData()</c> call. Safe to invoke from
-        /// per-frame render paths since it never re-runs the device poll.
-        /// </summary>
         private static bool TryReadHmdPosePassive(out Vector3 unscaledPos, out Quaternion unscaledRot)
         {
             BasisDeviceManagement manager = BasisDeviceManagement.Instance;
@@ -1266,11 +1316,6 @@ namespace Basis.Scripts.Avatar
             return _defaultPriorsCache;
         }
 
-        /// <summary>
-        /// Legacy ordered role list from the radius-based matcher. The constellation
-        /// classifier no longer reads this — kept public for external consumers that
-        /// still rely on it as a "trackable FB roles" enumeration.
-        /// </summary>
         public static BasisBoneTrackedRole[] desiredOrder = new BasisBoneTrackedRole[]
         {
         BasisBoneTrackedRole.LeftHand,
@@ -1300,10 +1345,9 @@ namespace Basis.Scripts.Avatar
             //    We store offsets in tracker-local space so they rotate with the tracker at runtime.
             //    Then BasisLocalRigDriver applies: hintPos = rawPos + rawRot * localOffset;
 
-            // Reference rotations of the T-posed chest/hips: derived from the head anchor + the
+            // Reference rotation of the T-posed hips: derived from the head anchor + the
             // load-time bind snapshot (pose-independent), falling back to the live bones — which are
             // only valid when the avatar is physically T-posed (the legacy no-snapshot path).
-            Quaternion chestRefRot = Quaternion.identity;
             Quaternion hipsRefRot = Quaternion.identity;
 
             BasisLocalBoneControl headAnchorControl = BasisLocalBoneDriver.HeadControl;
@@ -1311,10 +1355,6 @@ namespace Basis.Scripts.Avatar
             {
                 var headWorld = headAnchorControl.OutgoingWorldData;
                 BasisCalibrationMath.ComputeTposeAnchor(headWorld.position, headWorld.rotation, headAnchorControl.TposeLocalScaled.position, out _, out Quaternion anchorRot);
-                if (BasisLocalAvatarDriver.TposeBoneSnapshot.TryGetValue(BasisBoneTrackedRole.Chest, out var chestBind))
-                {
-                    chestRefRot = anchorRot * chestBind.rotation;
-                }
                 if (BasisLocalAvatarDriver.TposeBoneSnapshot.TryGetValue(BasisBoneTrackedRole.Hips, out var hipsBind))
                 {
                     hipsRefRot = anchorRot * hipsBind.rotation;
@@ -1322,52 +1362,26 @@ namespace Basis.Scripts.Avatar
             }
             else
             {
-                if (storedRoleTransforms.TryGetValue(BasisBoneTrackedRole.Chest, out var chestT) && chestT != null)
-                {
-                    chestRefRot = chestT.rotation;
-                }
-
                 if (storedRoleTransforms.TryGetValue(BasisBoneTrackedRole.Hips, out var hipsT) && hipsT != null)
                 {
                     hipsRefRot = hipsT.rotation;
                 }
             }
 
-            // Push magnitudes are world metres, so they must scale with the avatar's RENDERED size.
-            // ScaledToMatchValue is only the authored->target ratio (1.0 for any unscaled avatar, and
-            // inversely proportional to the authored size when custom scale is on), so authored units
-            // leaked into the push: a 0.5m-authored avatar scaled to 1.6m got a ~33cm knee hint.
-            float calibrationScaleY = 1f;
-            BasisLocalAvatarDriver hintAvatarDriver = BasisLocalPlayer.Instance != null ? BasisLocalPlayer.Instance.LocalAvatarDriver : null;
-            if (hintAvatarDriver != null && hintAvatarDriver.ScaleAvatarModification != null)
-            {
-                calibrationScaleY = hintAvatarDriver.ScaleAvatarModification.DuringCalibrationScale.y;
-            }
-            if (float.IsNaN(calibrationScaleY) || float.IsInfinity(calibrationScaleY) || calibrationScaleY <= 0f)
-            {
-                calibrationScaleY = 1f;
-            }
-            float renderedEyeHeight = calibrationScaleY * BasisHeightDriver.AvatarEyeHeight * BasisHeightDriver.AppliedUpScale;
+            // AvatarEyeHeight is already authored in metres after import/root scaling. The rendered
+            // size therefore adds only the runtime override; applying DuringCalibrationScale.y again
+            // made tracker hint offsets 100x too small on common 0.01-imported rigs.
+            float renderedEyeHeight = BasisHeightDriver.AvatarEyeHeight * BasisHeightDriver.AppliedUpScale;
             float hs = (float.IsNaN(renderedEyeHeight) || float.IsInfinity(renderedEyeHeight) || renderedEyeHeight <= 0f)
                 ? 1f
                 : renderedEyeHeight / BasisHeightDriver.FallbackHeightInMeters;
             float kneePush = 0.10f * hs;
-            float headPush = 0.08f * hs;
 
             // Optional clamp so calibration can never store insane offsets
             float maxPush = 0.25f * hs;
-            // Chest-as-head-hint bias (push "up" in chest frame)
-            {
-                var chestCtrl = BasisLocalBoneDriver.ChestControl;
-                Quaternion trackerRot = chestCtrl.OutgoingWorldData.rotation;
-
-                Vector3 worldUp = chestRefRot * Vector3.up;
-                Vector3 localUp = Quaternion.Inverse(trackerRot) * worldUp;
-                Vector3 localOffset = (localUp.sqrMagnitude < 1e-8f ? Vector3.up : localUp.normalized) * headPush;
-                localOffset = Vector3.ClampMagnitude(localOffset, maxPush);
-
-                BasisHintBiasStore.Set(BasisBoneTrackedRole.Chest, localOffset);
-            }
+            // No chest bias: the chest tracker is a position target for the spine solve, not a hint.
+            // A baked "up" push lifted the target off the calibrated chest while hips and head stayed
+            // pinned, so the spine bowed (usually backward) to keep its bone lengths.
             // Knee hints (lower legs) — often better with a touch of forward
             {
                 var lll = BasisLocalBoneDriver.LeftLowerLegControl;
@@ -1384,9 +1398,6 @@ namespace Basis.Scripts.Avatar
 
                     if (lll.HasTracked == BasisHasTracked.HasTracker)
                     {
-                        BasisBendNormalStore.Set(BasisBoneTrackedRole.LeftLowerLeg,
-                            Basis.IK.BasisTrackerBendNormalCore.CaptureLocalAxis(trackerRot, hipsRefRot * Vector3.right));
-
                         CaptureLimbRoll(storedRoleTransforms, BasisBoneTrackedRole.LeftLowerLeg, trackerRot);
                     }
                 }
@@ -1405,9 +1416,6 @@ namespace Basis.Scripts.Avatar
 
                     if (rll.HasTracked == BasisHasTracked.HasTracker)
                     {
-                        BasisBendNormalStore.Set(BasisBoneTrackedRole.RightLowerLeg,
-                            Basis.IK.BasisTrackerBendNormalCore.CaptureLocalAxis(trackerRot, hipsRefRot * Vector3.right));
-
                         CaptureLimbRoll(storedRoleTransforms, BasisBoneTrackedRole.RightLowerLeg, trackerRot);
                     }
                 }
@@ -1437,18 +1445,16 @@ namespace Basis.Scripts.Avatar
             }
         }
 
-        /// <summary>
-        /// Store <c>Inverse(trackerWorld) * boneWorld</c> for a limb role, so the live path can recover the
-        /// tracker-implied BONE rotation as <c>trackerWorldLive * reference</c>. A strap is rigid on the limb,
-        /// so the reference is exactly the inverse of the strap offset and cancels it for any mounting angle.
-        /// Roles with no entry leave the consumer's zero-quaternion "feature off" sentinel in place.
-        /// </summary>
         static void CaptureLimbRoll(Dictionary<BasisBoneTrackedRole, Transform> storedRoleTransforms,
                                     BasisBoneTrackedRole role, Quaternion trackerWorldRot)
         {
             if (storedRoleTransforms.TryGetValue(role, out Transform bone) && bone != null)
             {
-                BasisLimbRollStore.Set(role, Quaternion.Inverse(trackerWorldRot) * bone.rotation);
+                Quaternion trackerToBone = Quaternion.Inverse(trackerWorldRot) * bone.rotation;
+                Common.BasisTransformMapping mapping = BasisLocalAvatarDriver.Mapping;
+                Quaternion rootInv = mapping.HasAnimatorRoot ? Quaternion.Inverse(mapping.AnimatorRoot.rotation) : Quaternion.identity;
+                BasisLimbRollStore.Set(role, trackerToBone);
+                BasisLimbRollStore.TrackerToBody[role] = trackerToBone * Quaternion.Inverse(PureBind(rootInv, bone, role));
             }
         }
         // Helper local function to compute a tracker-local offset vector that points "up and out"

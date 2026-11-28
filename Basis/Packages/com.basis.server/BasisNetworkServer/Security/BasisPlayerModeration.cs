@@ -1,4 +1,5 @@
-using Basis.Network.Core;
+﻿using Basis.Network.Core;
+using Basis.Network.Core.Compression;
 using BasisNetworkCore;
 using BasisNetworkCore.Security;
 using BasisPermissions;
@@ -9,7 +10,6 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Xml.Serialization;
-using BasisNetworking.InitialData;
 using BasisNetworking.InitialData;
 using BasisServerHandle;
 using static BasisNetworkCore.Serializable.SerializableBasis;
@@ -24,6 +24,20 @@ namespace BasisNetworkServer.Security
         private static readonly string BanFilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, Configuration.ConfigFolderName, "banned_players.xml");
 
         public static bool UseFileOnDisc = true;
+
+        /// <summary>
+        /// QueryPermission is the one admin-channel request any player may send, so it is the one
+        /// that needs its own budget. A UI badge asks about each player once as they join and again
+        /// when permissions change; the burst covers arriving into a full instance, the refill
+        /// covers churn, and anything past that is someone walking the permission store one node
+        /// at a time. Silent drop on exhaustion, same as the chat limiter — replying "slow down"
+        /// hands a flooder an amplification vector.
+        /// </summary>
+        private static readonly BasisPeerRateLimiter PermissionQueryLimiter =
+            new BasisPeerRateLimiter(tokensPerSecond: 10f, tokenBurst: 60f);
+
+        /// <summary>Longest node or group name a query may name. Real ones are well under this.</summary>
+        private const int MaxPermissionQueryLength = 128;
 
         public class BannedPlayer
         {
@@ -46,6 +60,7 @@ namespace BasisNetworkServer.Security
             if (IsProtected(UUID))
                 return "Target is protected";
 
+            Basis.Network.Server.Generic.BasisMediaPersistenceRegistry.MarkRemoved(peer.Id);
             peer.Disconnect(Encoding.UTF8.GetBytes(reason));
 
             BannedPlayer bannedPlayer = new()
@@ -73,6 +88,7 @@ namespace BasisNetworkServer.Security
                 return "Target is protected";
 
             string ip = peer.Address.ToString();
+            Basis.Network.Server.Generic.BasisMediaPersistenceRegistry.MarkRemoved(peer.Id);
             peer.Disconnect(Encoding.UTF8.GetBytes(reason));
 
             BannedPlayer bannedPlayer = new()
@@ -99,6 +115,7 @@ namespace BasisNetworkServer.Security
             if (IsProtected(UUID))
                 return "Target is protected";
 
+            Basis.Network.Server.Generic.BasisMediaPersistenceRegistry.MarkRemoved(peer.Id);
             peer.Disconnect(Encoding.UTF8.GetBytes(reason));
             return $"Player {UUID} kicked.";
         }
@@ -139,8 +156,17 @@ namespace BasisNetworkServer.Security
         // Ban Storage
         // =========================
 
+        private static volatile HashSet<string> BannedIps = new HashSet<string>();
+        private static void RebuildBannedIps()
+        {
+            HashSet<string> ips = new HashSet<string>();
+            foreach (BannedPlayer p in BannedPlayers.Values) if (p.HasBannedIp && !string.IsNullOrEmpty(p.BannedIp)) ips.Add(p.BannedIp);
+            BannedIps = ips;
+        }
+
         public static void SaveBannedPlayers()
         {
+            RebuildBannedIps();
             if (!UseFileOnDisc) return;
 
             try
@@ -175,6 +201,7 @@ namespace BasisNetworkServer.Security
                     BannedPlayers[p.UUID] = p;
                     BannedUUIDs[p.UUID] = 0;
                 }
+                RebuildBannedIps();
             }
             catch (Exception ex)
             {
@@ -238,6 +265,18 @@ namespace BasisNetworkServer.Security
                 }
 
                 HandleGetPermissions(peer);
+                reader.Recycle();
+                return;
+            }
+
+            // ===== QUERY ONE PERMISSION / GROUP =====
+            // Not gated, unlike the snapshot above. This answers a single yes/no about a single
+            // player already in the room, which is what a client needs to badge staff on a
+            // nameplate or gate a moderator-only door — a check every player has to be able to
+            // make, not just the ones who could already read the whole table.
+            if (mode == AdminRequestMode.QueryPermission)
+            {
+                HandleQueryPermission(peer, reader);
                 reader.Recycle();
                 return;
             }
@@ -315,15 +354,73 @@ namespace BasisNetworkServer.Security
                     });
                     break;
 
+                case AdminRequestMode.EnableAnnounceMode:
+                    Require(peer, PermNodes.ModerationAnnounce, () => HandleAnnounceMode(peer, reader.GetUShort(), true));
+                    break;
+
+                case AdminRequestMode.DisableAnnounceMode:
+                    ReleaseMode(peer, reader.GetUShort(), id => HandleAnnounceMode(peer, id, false));
+                    break;
+
                 case AdminRequestMode.EnableShoutMode:
+                    Require(peer, PermNodes.ModerationAnnounce, () => HandleShoutMode(peer, reader.GetUShort(), true));
+                    break;
+
                 case AdminRequestMode.DisableShoutMode:
-                    Require(peer, PermNodes.ModerationShout, () =>
-                        HandleShoutMode(peer, reader, mode == AdminRequestMode.EnableShoutMode));
+                    ReleaseMode(peer, reader.GetUShort(), id => HandleShoutMode(peer, id, false));
                     break;
 
                 case AdminRequestMode.SetFullQualityBroadcast:
                     Require(peer, PermNodes.ModerationFullQualityBroadcast, () =>
                         HandleFullQualityBroadcast(peer, reader));
+                    break;
+
+                case AdminRequestMode.SetVoiceMute:
+                    Require(peer, PermNodes.ModerationMute, () =>
+                    {
+                        string uuid = reader.GetString();
+                        SendBackMessage(peer, BasisPlayerMuteManager.Apply(uuid, voice: true, reader.GetBool()));
+                        BasisPlayerMuteManager.SendStateToModerator(peer, uuid);
+                    });
+                    break;
+
+                case AdminRequestMode.SetTextMute:
+                    Require(peer, PermNodes.ModerationMute, () =>
+                    {
+                        string uuid = reader.GetString();
+                        SendBackMessage(peer, BasisPlayerMuteManager.Apply(uuid, voice: false, reader.GetBool()));
+                        BasisPlayerMuteManager.SendStateToModerator(peer, uuid);
+                    });
+                    break;
+
+                case AdminRequestMode.GetMuteState:
+                    Require(peer, PermNodes.ModerationMute, () =>
+                        BasisPlayerMuteManager.SendStateToModerator(peer, reader.GetString()));
+                    break;
+
+                case AdminRequestMode.RenamePlayer:
+                    Require(peer, PermNodes.ModerationRename, () =>
+                        HandleRenamePlayer(peer, reader));
+                    break;
+
+                case AdminRequestMode.ForceAvatar:
+                    Require(peer, PermNodes.ModerationForceAvatar, () =>
+                        HandleForceAvatar(peer, reader));
+                    break;
+
+                case AdminRequestMode.ForceAvatarAll:
+                    Require(peer, PermNodes.ModerationForceAvatar, () =>
+                        HandleForceAvatarAll(peer, reader));
+                    break;
+
+                case AdminRequestMode.SetLocomotionOverride:
+                    Require(peer, PermNodes.ModerationLocomotion, () =>
+                        HandleSetLocomotionOverride(peer, reader));
+                    break;
+
+                case AdminRequestMode.SetLocomotionOverrideAll:
+                    Require(peer, PermNodes.ModerationLocomotion, () =>
+                        HandleSetLocomotionOverrideAll(peer, reader));
                     break;
 
                 // ===== GLOBAL LOCK =====
@@ -349,7 +446,7 @@ namespace BasisNetworkServer.Security
 
                 case AdminRequestMode.GlobalToggleThirdPerson:
                     Require(peer, PermNodes.ModerationGlobalLock, () =>
-                        HandleGlobalToggle(peer, "Third-person camera", BasisGlobalLockManager.ToggleThirdPerson()));
+                        HandleGlobalFeatureToggle(peer, "The third-person camera", BasisGlobalLockManager.ToggleThirdPerson()));
                     break;
 
                 case AdminRequestMode.GlobalToggleAdditionalAvatarDataLock:
@@ -397,7 +494,7 @@ namespace BasisNetworkServer.Security
 
                 case AdminRequestMode.GlobalToggleCilbox:
                     Require(peer, PermNodes.ModerationGlobalLock, () =>
-                        HandleGlobalToggle(peer, "Avatar Cilbox code", BasisGlobalLockManager.ToggleCilbox()));
+                        HandleGlobalFeatureToggle(peer, "Avatar Cilbox code", BasisGlobalLockManager.ToggleCilbox()));
                     break;
 
                 case AdminRequestMode.GlobalToggleImages:
@@ -407,37 +504,93 @@ namespace BasisNetworkServer.Security
 
                 case AdminRequestMode.GlobalToggleEndEffectorIK:
                     Require(peer, PermNodes.ModerationGlobalLock, () =>
-                        HandleGlobalToggle(peer, "Remote end-effector IK", BasisGlobalLockManager.ToggleEndEffectorIK()));
+                        HandleGlobalFeatureToggle(peer, "Remote end-effector IK", BasisGlobalLockManager.ToggleEndEffectorIK()));
                     break;
 
                 case AdminRequestMode.GlobalToggleTextChat:
                     Require(peer, PermNodes.ModerationGlobalLock, () =>
-                        HandleGlobalToggle(peer, "Text chat", BasisGlobalLockManager.ToggleTextChat()));
+                        HandleGlobalFeatureToggle(peer, "Text chat", BasisGlobalLockManager.ToggleTextChat()));
                     break;
 
                 case AdminRequestMode.GlobalToggleVoiceChat:
                     Require(peer, PermNodes.ModerationGlobalLock, () =>
-                        HandleGlobalToggle(peer, "Voice chat", BasisGlobalLockManager.ToggleVoiceChat()));
+                        HandleGlobalFeatureToggle(peer, "Voice chat", BasisGlobalLockManager.ToggleVoiceChat()));
                     break;
 
                 case AdminRequestMode.GlobalToggleMediaPlayer:
                     Require(peer, PermNodes.ModerationGlobalLock, () =>
-                        HandleGlobalToggle(peer, "Media player", BasisGlobalLockManager.ToggleMediaPlayer()));
+                        HandleGlobalFeatureToggle(peer, "Media players", BasisGlobalLockManager.ToggleMediaPlayer()));
                     break;
 
                 case AdminRequestMode.GlobalToggleCameraCapture:
                     Require(peer, PermNodes.ModerationGlobalLock, () =>
-                        HandleGlobalToggle(peer, "Camera capture", BasisGlobalLockManager.ToggleCameraCapture()));
+                        HandleGlobalFeatureToggle(peer, "Camera capture", BasisGlobalLockManager.ToggleCameraCapture()));
                     break;
 
                 case AdminRequestMode.GlobalTogglePropGrabbing:
                     Require(peer, PermNodes.ModerationGlobalLock, () =>
-                        HandleGlobalToggle(peer, "Prop grabbing", BasisGlobalLockManager.TogglePropGrabbing()));
+                        HandleGlobalFeatureToggle(peer, "Prop grabbing", BasisGlobalLockManager.TogglePropGrabbing()));
                     break;
 
                 case AdminRequestMode.GlobalToggleSafeDisplayNames:
                     Require(peer, PermNodes.ModerationGlobalLock, () =>
-                        HandleGlobalToggle(peer, "Safe display names", BasisGlobalLockManager.ToggleSafeDisplayNames()));
+                        HandleGlobalProtectionToggle(peer, "Safe display names", BasisGlobalLockManager.ToggleSafeDisplayNames()));
+                    break;
+
+                case AdminRequestMode.GlobalToggleGifs:
+                    Require(peer, PermNodes.ModerationGlobalLock, () =>
+                    {
+                        bool nowLocked = BasisGlobalLockManager.ToggleGifs();
+                        HandleGlobalFeatureToggle(peer, "GIF animation", nowLocked);
+                        if (!nowLocked)
+                        {
+                            Basis.Network.Server.Generic.BasisNetworkImageCache.ResumeAnimationsAfterUnlock();
+                        }
+                    });
+                    break;
+
+                case AdminRequestMode.GlobalToggleContentRemoval:
+                    Require(peer, PermNodes.ModerationGlobalLock, () =>
+                        HandleGlobalFeatureToggle(peer, "Removing other players' content", BasisGlobalLockManager.ToggleContentRemoval()));
+                    break;
+
+                case AdminRequestMode.GlobalToggleExternalLinks:
+                    Require(peer, PermNodes.ModerationGlobalLock, () =>
+                        HandleGlobalFeatureToggle(peer, "Opening web pages from worlds and props", BasisGlobalLockManager.ToggleExternalLinks()));
+                    break;
+
+                case AdminRequestMode.GlobalToggleAvatarHosting:
+                    Require(peer, PermNodes.ModerationGlobalLock, () =>
+                    {
+                        bool nowLocked = BasisGlobalLockManager.ToggleAvatarHosting();
+                        Basis.Network.Server.Generic.BasisAvatarHostRelay.ApplyConfiguration();
+                        HandleGlobalFeatureToggle(peer, "Sharing local avatars through the server", nowLocked);
+                    });
+                    break;
+
+                case AdminRequestMode.GlobalToggleVideoClips:
+                    Require(peer, PermNodes.ModerationGlobalLock, () =>
+                        HandleGlobalFeatureToggle(peer, "Sharing video clips", BasisGlobalLockManager.ToggleVideoClips()));
+                    break;
+
+                case AdminRequestMode.GlobalToggleKeepSharedMediaOnLeave:
+                    Require(peer, PermNodes.ModerationGlobalLock, () =>
+                        HandleGlobalProtectionToggle(peer, "Keeping shared images and clips after their sharer leaves", BasisGlobalLockManager.ToggleKeepSharedMediaOnLeave()));
+                    break;
+
+                case AdminRequestMode.SetGlobalImageMaxResolution:
+                    Require(peer, PermNodes.ModerationGlobalLock, () =>
+                        HandleImageMaxResolutionSet(peer, reader));
+                    break;
+
+                case AdminRequestMode.SetGlobalVideoClipMaxSize:
+                    Require(peer, PermNodes.ModerationGlobalLock, () =>
+                        HandleVideoClipMaxSizeSet(peer, reader));
+                    break;
+
+                case AdminRequestMode.SetGlobalVideoClipMaxPerPlayer:
+                    Require(peer, PermNodes.ModerationGlobalLock, () =>
+                        HandleVideoClipMaxPerPlayerSet(peer, reader));
                     break;
 
                 case AdminRequestMode.SetGlobalAvatarScaleLimits:
@@ -445,14 +598,37 @@ namespace BasisNetworkServer.Security
                         HandleAvatarScaleLimitsSet(peer, reader));
                     break;
 
+                // The persisted instance-wide policy, not the one-shot fan-out above: it rewrites
+                // config.xml and governs every future joiner, so it takes the same node every other
+                // persisted SetGlobal* takes rather than the moderator-level locomotion node.
+                case AdminRequestMode.SetGlobalLocomotionPolicy:
+                    Require(peer, PermNodes.ModerationGlobalLock, () =>
+                        HandleLocomotionPolicySet(peer, reader));
+                    break;
+
                 case AdminRequestMode.SetGlobalResourceLimits:
                     Require(peer, PermNodes.ModerationGlobalLock, () =>
                         HandleResourceLimitsSet(peer, reader));
                     break;
 
+                case AdminRequestMode.GetProtectionSettings:
+                    Require(peer, PermNodes.ConfigurationEditor, () =>
+                        SendProtectionSettings(peer));
+                    break;
+
+                case AdminRequestMode.SetProtectionSettings:
+                    Require(peer, PermNodes.ConfigurationEditor, () =>
+                        HandleProtectionSettingsSet(peer, reader));
+                    break;
+
                 case AdminRequestMode.SetGlobalReductionSettings:
                     Require(peer, PermNodes.ModerationGlobalLock, () =>
                         HandleReductionSettingsSet(peer, reader));
+                    break;
+
+                case AdminRequestMode.SetGlobalImageBandwidth:
+                    Require(peer, PermNodes.ModerationGlobalLock, () =>
+                        HandleImageBandwidthSet(peer, reader));
                     break;
 
                 case AdminRequestMode.RequestAllLogs:
@@ -517,14 +693,37 @@ namespace BasisNetworkServer.Security
                         SendBackMessage(peer, ApplyAllowlistMode(reader.GetByte())));
                     break;
 
+                case AdminRequestMode.SetGlobalPeerLimit:
+                    Require(peer, PermNodes.ConfigurationEditor, () =>
+                        HandlePeerLimitSet(peer, reader));
+                    break;
+
                 case AdminRequestMode.AddAllowlist:
                     Require(peer, PermNodes.ModerationAllowlist, () =>
-                        SendBackMessage(peer, ApplyAllowlistAdd(reader.GetString())));
+                    {
+                        SendBackMessage(peer, ApplyAllowlistAdd(reader.GetString()));
+                        SendAllowlist(peer);
+                    });
                     break;
 
                 case AdminRequestMode.RemoveAllowlist:
                     Require(peer, PermNodes.ModerationAllowlist, () =>
-                        SendBackMessage(peer, ApplyAllowlistRemove(reader.GetString())));
+                    {
+                        SendBackMessage(peer, ApplyAllowlistRemove(reader.GetString()));
+                        SendAllowlist(peer);
+                    });
+                    break;
+
+                case AdminRequestMode.GetAllowlist:
+                    Require(peer, PermNodes.ModerationAllowlist, () => SendAllowlist(peer));
+                    break;
+
+                case AdminRequestMode.AddAllowlistEveryone:
+                    Require(peer, PermNodes.ModerationAllowlist, () =>
+                    {
+                        SendBackMessage(peer, ApplyAllowlistAddEveryone());
+                        SendAllowlist(peer);
+                    });
                     break;
 
                 case AdminRequestMode.AddDefaultLibraryItem:
@@ -585,33 +784,104 @@ namespace BasisNetworkServer.Security
                 return $"Unknown restriction mode value {mode}.";
             NetworkServer.Configuration.BasisUserRestrictionMode = parsed;
 
-            if (parsed == BasisUserRestrictionMode.RejoinOnly)
-                BasisRejoinLockManager.CaptureCurrentPopulation();
-            else
+            if (parsed != BasisUserRestrictionMode.RejoinOnly)
                 BasisRejoinLockManager.Clear();
+            else if (!BasisRejoinLockManager.Captured)
+                BasisRejoinLockManager.CaptureCurrentPopulation();
 
             SaveConfig();
             // Restriction mode rides on the lock-state payload; push it so connected clients refresh.
             BasisGlobalLockManager.BroadcastLockState();
-            return $"Restriction mode set to {parsed}.";
+            switch (parsed)
+            {
+                case BasisUserRestrictionMode.AllowList:
+                    int outside = CountConnectedOutsideAllowlist();
+                    return outside == 0
+                        ? $"Restriction mode set to AllowList ({NetworkServer.AllowList?.Count ?? 0} on the list). Staff can always join."
+                        : $"Restriction mode set to AllowList ({NetworkServer.AllowList?.Count ?? 0} on the list). {outside} player(s) here now are not on it: they stay connected but cannot rejoin until added.";
+                case BasisUserRestrictionMode.RejoinOnly:
+                    return $"Restriction mode set to RejoinOnly. {BasisRejoinLockManager.Count} player(s) here now may rejoin; staff can always join.";
+                default:
+                    return $"Restriction mode set to {parsed}.";
+            }
+        }
+
+        private static int CountConnectedOutsideAllowlist()
+        {
+            if (NetworkServer.AllowList == null || NetworkServer.AuthIdentity == null) return 0;
+            int outside = 0;
+            foreach (NetPeer connected in NetworkServer.AuthenticatedPeers.Values)
+            {
+                if (NetworkServer.AuthIdentity.NetIDToUUID(connected, out string uuid) && !string.IsNullOrEmpty(uuid)
+                    && !NetworkServer.AllowList.IsAllowed(uuid) && !BasisRejoinLockManager.IsStaff(uuid))
+                    outside++;
+            }
+            return outside;
         }
 
         private static string ApplyAllowlistAdd(string uuid)
         {
-            if (string.IsNullOrWhiteSpace(uuid)) return "UUID was empty.";
             if (NetworkServer.AllowList == null) return "AllowList not initialized.";
-            // Fire-and-forget: BasisAllowList.AddToAllowlistAsync appends one line and
-            // is safe to leave running while we report the operation back to the admin.
-            _ = NetworkServer.AllowList.AddToAllowlistAsync(uuid);
-            return $"Added {uuid} to allowlist.";
+            string id = BasisAllowList.Sanitize(uuid);
+            if (id == null) return string.IsNullOrWhiteSpace(uuid) ? "UUID was empty." : $"UUID is longer than {BasisAllowList.MaxIdLength} characters.";
+            bool admitted = NetworkServer.Configuration.BasisUserRestrictionMode == BasisUserRestrictionMode.RejoinOnly && BasisRejoinLockManager.Admit(id);
+            if (!NetworkServer.AllowList.Add(id))
+                return admitted ? $"{id} was already on the allowlist; let through the current lockdown." : $"{id} is already on the allowlist.";
+            _ = NetworkServer.AllowList.SaveAllowlistAsync();
+            return admitted ? $"Added {id} to allowlist and let through the current lockdown." : $"Added {id} to allowlist.";
         }
 
         private static string ApplyAllowlistRemove(string uuid)
         {
-            if (string.IsNullOrWhiteSpace(uuid)) return "UUID was empty.";
             if (NetworkServer.AllowList == null) return "AllowList not initialized.";
-            _ = NetworkServer.AllowList.RemoveFromAllowlistAsync(uuid);
-            return $"Removed {uuid} from allowlist.";
+            string id = BasisAllowList.Sanitize(uuid);
+            if (id == null) return "UUID was empty.";
+            if (!NetworkServer.AllowList.Remove(id)) return $"{id} is not on the allowlist.";
+            _ = NetworkServer.AllowList.SaveAllowlistAsync();
+            bool connected = NetworkServer.AuthIdentity != null && NetworkServer.AuthIdentity.UUIDToNetID(id, out _);
+            return connected
+                ? $"Removed {id} from allowlist. They are connected now and stay until they leave or are kicked."
+                : $"Removed {id} from allowlist.";
+        }
+
+        private static string ApplyAllowlistAddEveryone()
+        {
+            if (NetworkServer.AllowList == null) return "AllowList not initialized.";
+            if (NetworkServer.AuthIdentity == null) return "Player identities are not available on this server.";
+            int added = 0;
+            foreach (NetPeer connected in NetworkServer.AuthenticatedPeers.Values)
+            {
+                if (NetworkServer.AuthIdentity.NetIDToUUID(connected, out string uuid) && NetworkServer.AllowList.Add(uuid))
+                    added++;
+            }
+            if (added > 0) _ = NetworkServer.AllowList.SaveAllowlistAsync();
+            return $"Added {added} connected player(s) to the allowlist ({NetworkServer.AllowList.Count} total).";
+        }
+
+        private const int AllowlistPageSize = 32;
+
+        private static void SendAllowlist(NetPeer peer)
+        {
+            string[] entries = NetworkServer.AllowList?.Snapshot() ?? Array.Empty<string>();
+            int offset = 0;
+            do
+            {
+                int count = Math.Min(AllowlistPageSize, entries.Length - offset);
+                NetDataWriter writer = NetworkServer.RentWriter();
+                new AdminRequest().Serialize(writer, AdminRequestMode.AllowlistResult);
+                writer.Put(entries.Length);
+                writer.Put(offset);
+                writer.Put((ushort)count);
+                for (int i = offset; i < offset + count; i++)
+                {
+                    writer.Put(entries[i]);
+                    writer.Put(PermissionIntegration.TryGetPlayerMeta(entries[i], out var meta) ? meta.playerDisplayName ?? string.Empty : string.Empty);
+                }
+                NetworkServer.TrySend(peer, writer, BasisNetworkCommons.AdminChannel, DeliveryMethod.ReliableOrdered);
+                NetworkServer.ReturnWriter(writer);
+                offset += count;
+            }
+            while (offset < entries.Length);
         }
 
         private static string ApplyAddDefaultLibraryItem(byte mode, string url, string password)
@@ -704,6 +974,12 @@ namespace BasisNetworkServer.Security
             action();
         }
 
+        private static void ReleaseMode(NetPeer peer, ushort target, Action<ushort> release)
+        {
+            if (target == peer.Id) release(target);
+            else Require(peer, PermNodes.ModerationAnnounce, () => release(target));
+        }
+
         private static void HandlePermissionEdit(AdminRequestMode mode, NetPeer peer, NetPacketReader reader)
         {
             // SetUserGroup/SetUserNode/SetGroupNode/SetGroupParent all carry a trailing `add` bool.
@@ -780,6 +1056,56 @@ namespace BasisNetworkServer.Security
             SendBackMessage(peer, result);
         }
 
+        private static void HandleQueryPermission(NetPeer peer, NetPacketReader reader)
+        {
+            ushort targetId = reader.GetUShort();
+            byte kind = reader.GetByte();
+            string value = reader.GetString();
+
+            if (!PermissionQueryLimiter.TryConsume(peer))
+            {
+                return;
+            }
+
+            // Answered with an empty echo rather than the value: only a modified client gets here
+            // (the sending side caps the same length), and there is no reason to spend the reply
+            // carrying an oversized string back out again.
+            if (string.IsNullOrWhiteSpace(value) || value.Length > MaxPermissionQueryLength)
+            {
+                SendQueryPermissionResult(peer, targetId, kind, string.Empty, held: false, targetFound: false);
+                return;
+            }
+
+            // Only players connected right now can be asked about. Answering by UUID instead would
+            // turn this into a lookup over the whole store, which is what GetPermissions gates.
+            if (!NetworkServer.AuthenticatedPeers.TryGetValue(targetId, out NetPeer targetPeer) ||
+                !NetworkServer.AuthIdentity.NetIDToUUID(targetPeer, out string targetUUID))
+            {
+                SendQueryPermissionResult(peer, targetId, kind, value, held: false, targetFound: false);
+                return;
+            }
+
+            bool held = (AdminPermissionQueryKind)kind == AdminPermissionQueryKind.Group
+                ? PermissionIntegration.Manager.IsInGroup(targetUUID, value)
+                : PermissionIntegration.Manager.Has(targetUUID, value);
+
+            SendQueryPermissionResult(peer, targetId, kind, value, held, targetFound: true);
+        }
+
+        private static void SendQueryPermissionResult(NetPeer peer, ushort targetId, byte kind, string value, bool held, bool targetFound)
+        {
+            var writer = NetworkServer.RentWriter();
+            new AdminRequest().Serialize(writer, AdminRequestMode.QueryPermissionResult);
+            writer.Put(targetId);
+            writer.Put(kind);
+            writer.Put(value ?? string.Empty);
+            writer.Put(held);
+            writer.Put(targetFound);
+
+            NetworkServer.TrySend(peer, writer, BasisNetworkCommons.AdminChannel, DeliveryMethod.ReliableOrdered);
+            NetworkServer.ReturnWriter(writer);
+        }
+
         private static void HandleGetPermissions(NetPeer peer)
         {
             var snap = PermissionIntegration.Manager.Snapshot();
@@ -825,9 +1151,14 @@ namespace BasisNetworkServer.Security
             NetworkServer.ReturnWriter(writer);
         }
 
-        private static void HandleShoutMode(NetPeer peer, NetPacketReader reader, bool enable)
+        private static void HandleAnnounceMode(NetPeer peer, ushort id, bool enable)
         {
-            ushort id = reader.GetUShort();
+            Basis.Network.Server.Generic.BasisSavedState.SetAnnounceMode(id, enable);
+            BasisServerHandle.BasisServerHandleEvents.BroadcastAnnounceModeState(id, enable, (ushort)peer.Id);
+        }
+
+        private static void HandleShoutMode(NetPeer peer, ushort id, bool enable)
+        {
             Basis.Network.Server.Generic.BasisSavedState.SetShoutMode(id, enable);
             BasisServerHandle.BasisServerHandleEvents.BroadcastShoutModeState(id, enable, (ushort)peer.Id);
         }
@@ -838,6 +1169,230 @@ namespace BasisNetworkServer.Security
             bool enable = reader.GetBool();
             BasisNetworkServer.BasisNetworkingReductionSystem.BasisServerReductionSystemEvents.SetBypassReduction(id, enable);
             SendBackMessage(peer, $"Full-quality broadcast {(enable ? "ENABLED" : "DISABLED")} for player {id}.");
+        }
+
+        private static void HandleRenamePlayer(NetPeer peer, NetPacketReader reader)
+        {
+            ushort targetId = reader.GetUShort();
+            string newName = BasisDisplayNameSanitizer.Sanitize(reader.GetString());
+
+            if (string.IsNullOrEmpty(newName))
+            {
+                SendBackMessage(peer, "Name invalid");
+                return;
+            }
+
+            if (!NetworkServer.AuthenticatedPeers.TryGetValue(targetId, out NetPeer targetPeer))
+            {
+                SendBackMessage(peer, "Player not found");
+                return;
+            }
+
+            bool hasUuid = NetworkServer.AuthIdentity.NetIDToUUID(targetPeer, out string targetUUID);
+            if (targetPeer.Id != peer.Id && hasUuid && IsProtected(targetUUID))
+            {
+                SendBackMessage(peer, "Target is protected");
+                return;
+            }
+
+            Basis.Network.Server.Generic.BasisSavedState.SetDisplayName(targetPeer.Id, newName);
+            if (hasUuid && PermissionIntegration.TryGetPlayerMeta(targetUUID, out var meta))
+            {
+                meta.playerDisplayName = newName;
+                PermissionIntegration.StorePlayerMeta(targetUUID, meta);
+            }
+
+            var writer = NetworkServer.RentWriter();
+            new AdminRequest().Serialize(writer, AdminRequestMode.RenamePlayer);
+            writer.Put(targetId);
+            writer.Put(newName);
+            writer.Put((ushort)peer.Id);
+            NetworkServer.BroadcastMessageToClients(writer, BasisNetworkCommons.AdminChannel, NetworkServer.PeerSnapshot, DeliveryMethod.ReliableOrdered);
+            NetworkServer.ReturnWriter(writer);
+
+            SendBackMessage(peer, $"Player {targetId} renamed to '{newName}'.");
+        }
+
+        /// <summary>
+        /// Relays a moderator's avatar choice to the one peer it targets. The server never loads or
+        /// validates the bundle itself — it only decides who is allowed to be told to wear it. The
+        /// target's own avatar-change broadcast is what reaches everyone else, so
+        /// <see cref="BasisSavedState"/> stays correct for late joiners with nothing extra here.
+        /// </summary>
+        private static void HandleSetLocomotionOverrideAll(NetPeer peer, NetPacketReader reader)
+        {
+            byte fields = reader.GetByte();
+            float jumpHeight = reader.GetFloat();
+            float walkSpeed = reader.GetFloat();
+            float runSpeed = reader.GetFloat();
+            float gravity = reader.GetFloat();
+            byte movementMode = reader.GetByte();
+
+            var writer = NetworkServer.RentWriter();
+            new AdminRequest().Serialize(writer, AdminRequestMode.LocomotionOverrideApply);
+            writer.Put((ushort)peer.Id);
+            writer.Put(fields);
+            writer.Put(jumpHeight);
+            writer.Put(walkSpeed);
+            writer.Put(runSpeed);
+            writer.Put(gravity);
+            writer.Put(movementMode);
+
+            int sent = 0;
+            int protectedSkipped = 0;
+            foreach (NetPeer target in NetworkServer.PeerSnapshot)
+            {
+                if (target == null || target.Id == peer.Id)
+                {
+                    continue;
+                }
+
+                if (NetworkServer.AuthIdentity.NetIDToUUID(target, out string targetUUID) && IsProtected(targetUUID))
+                {
+                    protectedSkipped++;
+                    continue;
+                }
+
+                NetworkServer.TrySend(target, writer, BasisNetworkCommons.AdminChannel, DeliveryMethod.ReliableOrdered);
+                sent++;
+            }
+            NetworkServer.ReturnWriter(writer);
+
+            string verb = fields == 0 ? "cleared on" : "applied to";
+            SendBackMessage(peer, protectedSkipped > 0
+                ? $"Locomotion override {verb} {sent} player(s); {protectedSkipped} protected player(s) skipped."
+                : $"Locomotion override {verb} {sent} player(s).");
+        }
+
+        private static void HandleSetLocomotionOverride(NetPeer peer, NetPacketReader reader)
+        {
+            ushort targetId = reader.GetUShort();
+            byte fields = reader.GetByte();
+            float jumpHeight = reader.GetFloat();
+            float walkSpeed = reader.GetFloat();
+            float runSpeed = reader.GetFloat();
+            float gravity = reader.GetFloat();
+            byte movementMode = reader.GetByte();
+
+            if (!NetworkServer.AuthenticatedPeers.TryGetValue(targetId, out NetPeer targetPeer))
+            {
+                SendBackMessage(peer, "Player not found");
+                return;
+            }
+
+            // Protection keeps other moderators off a player; it was never meant to lock a moderator
+            // out of their own movement, so a request aimed at the sender skips it.
+            if (targetPeer.Id != peer.Id &&
+                NetworkServer.AuthIdentity.NetIDToUUID(targetPeer, out string targetUUID) && IsProtected(targetUUID))
+            {
+                SendBackMessage(peer, "Target is protected");
+                return;
+            }
+
+            var writer = NetworkServer.RentWriter();
+            new AdminRequest().Serialize(writer, AdminRequestMode.LocomotionOverrideApply);
+            writer.Put((ushort)peer.Id);
+            writer.Put(fields);
+            writer.Put(jumpHeight);
+            writer.Put(walkSpeed);
+            writer.Put(runSpeed);
+            writer.Put(gravity);
+            writer.Put(movementMode);
+            NetworkServer.TrySend(targetPeer, writer, BasisNetworkCommons.AdminChannel, DeliveryMethod.ReliableOrdered);
+            NetworkServer.ReturnWriter(writer);
+
+            SendBackMessage(peer, fields == 0
+                ? $"Locomotion override cleared on player {targetId}."
+                : $"Locomotion override applied to player {targetId}.");
+        }
+
+        private static void HandleForceAvatar(NetPeer peer, NetPacketReader reader)
+        {
+            ushort targetId = reader.GetUShort();
+            string url = reader.GetString();
+            string password = reader.GetString();
+            byte embeddedSource = reader.GetByte();
+
+            if (string.IsNullOrEmpty(url))
+            {
+                SendBackMessage(peer, "Avatar url invalid");
+                return;
+            }
+
+            if (!NetworkServer.AuthenticatedPeers.TryGetValue(targetId, out NetPeer targetPeer))
+            {
+                SendBackMessage(peer, "Player not found");
+                return;
+            }
+
+            // Same courtesy Kick/Ban extend: a protected user can't be dressed by another moderator.
+            if (NetworkServer.AuthIdentity.NetIDToUUID(targetPeer, out string targetUUID) && IsProtected(targetUUID))
+            {
+                SendBackMessage(peer, "Target is protected");
+                return;
+            }
+
+            var writer = NetworkServer.RentWriter();
+            new AdminRequest().Serialize(writer, AdminRequestMode.ForceAvatarApply);
+            writer.Put((ushort)peer.Id);
+            writer.Put(url);
+            writer.Put(password ?? string.Empty);
+            writer.Put(embeddedSource);
+            NetworkServer.TrySend(targetPeer, writer, BasisNetworkCommons.AdminChannel, DeliveryMethod.ReliableOrdered);
+            NetworkServer.ReturnWriter(writer);
+
+            SendBackMessage(peer, $"Avatar forced on player {targetId}.");
+        }
+
+        /// <summary>
+        /// The crowd version of <see cref="HandleForceAvatar"/> — one avatar, every peer. Sent peer by
+        /// peer rather than through BroadcastMessageToClients because a blanket broadcast has no way to
+        /// exempt <see cref="PermNodes.protection"/> holders, and force-dressing another moderator is
+        /// exactly what that node exists to prevent. The payload is a plain ForceAvatarApply, so the
+        /// client needs no separate receive path for this.
+        /// </summary>
+        private static void HandleForceAvatarAll(NetPeer peer, NetPacketReader reader)
+        {
+            string url = reader.GetString();
+            string password = reader.GetString();
+            byte embeddedSource = reader.GetByte();
+
+            if (string.IsNullOrEmpty(url))
+            {
+                SendBackMessage(peer, "Avatar url invalid");
+                return;
+            }
+
+            var writer = NetworkServer.RentWriter();
+            new AdminRequest().Serialize(writer, AdminRequestMode.ForceAvatarApply);
+            writer.Put((ushort)peer.Id);
+            writer.Put(url);
+            writer.Put(password ?? string.Empty);
+            writer.Put(embeddedSource);
+
+            int sent = 0;
+            int protectedSkipped = 0;
+            foreach (NetPeer target in NetworkServer.PeerSnapshot)
+            {
+                if (target == null || target.Id == peer.Id)
+                {
+                    continue;
+                }
+
+                if (NetworkServer.AuthIdentity.NetIDToUUID(target, out string targetUUID) && IsProtected(targetUUID))
+                {
+                    protectedSkipped++;
+                    continue;
+                }
+
+                NetworkServer.TrySend(target, writer, BasisNetworkCommons.AdminChannel, DeliveryMethod.ReliableOrdered);
+                sent++;
+            }
+            NetworkServer.ReturnWriter(writer);
+
+            SendBackMessage(peer, protectedSkipped > 0
+                ? $"Avatar forced on {sent} player(s); {protectedSkipped} protected player(s) skipped."
+                : $"Avatar forced on {sent} player(s).");
         }
 
         private static void HandleCrashReportingSet(NetPeer peer, NetPacketReader reader)
@@ -892,14 +1447,91 @@ namespace BasisNetworkServer.Security
             SendBackMessage(peer, $"Avatar scale limits set: {NetworkServer.Configuration.MinAvatarEyeHeightMeters} m .. {NetworkServer.Configuration.MaxAvatarEyeHeightMeters} m.");
         }
 
+        private static void HandleLocomotionPolicySet(NetPeer peer, NetPacketReader reader)
+        {
+            byte fields = reader.GetByte();
+            float jumpHeight = reader.GetFloat();
+            float walkSpeed = reader.GetFloat();
+            float runSpeed = reader.GetFloat();
+            float gravity = reader.GetFloat();
+            byte mode = reader.GetByte();
+
+            BasisLocomotionPolicyManager.SetPolicy(fields, jumpHeight, walkSpeed, runSpeed, gravity, mode);
+            BasisLocomotionPolicyManager.WriteToConfig(NetworkServer.Configuration);
+            SaveConfig();
+            BasisLocomotionPolicyManager.BroadcastState();
+
+            SendBackMessage(peer, BasisLocomotionPolicyManager.Fields == 0
+                ? "Locomotion policy cleared; players keep their own movement values."
+                : $"Locomotion policy set for the instance (fields {BasisLocomotionPolicyManager.Fields}); it applies to everyone here and to every player who joins.");
+        }
+
+        public static void SendProtectionSettings(NetPeer peer)
+        {
+            NetDataWriter writer = NetworkServer.RentWriter();
+            try
+            {
+                new AdminRequest().Serialize(writer, AdminRequestMode.GlobalGetProtectionSettings);
+                BasisProtectionSettings.Write(writer);
+                NetworkServer.TrySend(peer, writer, BasisNetworkCommons.AdminChannel, DeliveryMethod.ReliableOrdered);
+            }
+            finally
+            {
+                NetworkServer.ReturnWriter(writer);
+            }
+        }
+
+        public static void SendProtectionSettingsIfEditor(NetPeer peer)
+        {
+            if (NetworkServer.PeerHasCapability(peer, BasisNetworkVersion.CapabilityProtectionSettings) && PermissionIntegration.HasValidRequirement(peer, PermNodes.ConfigurationEditor)) SendProtectionSettings(peer);
+        }
+
+        private static void HandleProtectionSettingsSet(NetPeer peer, NetPacketReader reader)
+        {
+            if (!BasisProtectionSettings.TryReadChanges(reader, out List<KeyValuePair<string, double>> changes))
+            {
+                SendBackMessage(peer, "Protection settings were not changed: the request was malformed.");
+                return;
+            }
+            List<string> applied = new List<string>(), unknown = new List<string>();
+            foreach (KeyValuePair<string, double> change in changes)
+            {
+                if (BasisProtectionSettings.TrySet(change.Key, change.Value, out double value)) applied.Add($"{change.Key} = {value.ToString(System.Globalization.CultureInfo.InvariantCulture)}");
+                else unknown.Add(change.Key);
+            }
+            if (applied.Count > 0)
+            {
+                SaveConfig();
+                NetworkServer.ApplyLiveConfiguration();
+                BasisProtectionSettings.RaiseChanged();
+                BNL.Log($"Admin (peer {peer.Id}) changed protection settings: {string.Join(", ", applied)}");
+            }
+            foreach (NetPeer editor in NetworkServer.PeerSnapshot ?? Array.Empty<NetPeer>())
+            {
+                if (editor != null) SendProtectionSettingsIfEditor(editor);
+            }
+            SendBackMessage(peer, unknown.Count == 0
+                ? $"Protection settings saved ({applied.Count} changed)."
+                : $"Protection settings saved ({applied.Count} changed); not recognised: {string.Join(", ", unknown)}.");
+        }
+
         private static void HandleResourceLimitsSet(NetPeer peer, NetPacketReader reader)
         {
             int maxContentSpheresPerPlayer = reader.GetInt();
             BasisResourceLimitManager.SetLimits(maxContentSpheresPerPlayer);
             NetworkServer.Configuration.MaxContentSpheresPerPlayer = BasisResourceLimitManager.MaxContentSpheresPerPlayer;
+            if (reader.AvailableBytes >= sizeof(int) * 2)
+            {
+                int leaveTimeoutSeconds = reader.GetInt();
+                int deletionTimerSeconds = reader.GetInt();
+                BasisResourceLimitManager.SetContentSphereTimers(leaveTimeoutSeconds, deletionTimerSeconds);
+                NetworkServer.Configuration.ContentSphereLeaveTimeoutSeconds = BasisResourceLimitManager.ContentSphereLeaveTimeoutSeconds;
+                NetworkServer.Configuration.ContentSphereDeletionTimerSeconds = BasisResourceLimitManager.ContentSphereDeletionTimerSeconds;
+            }
             SaveConfig();
             BasisResourceLimitManager.BroadcastState();
-            SendBackMessage(peer, $"Resource limits set: spheres/player {BasisResourceLimitManager.MaxContentSpheresPerPlayer}.");
+            int deletionTimer = BasisResourceLimitManager.ContentSphereDeletionTimerSeconds;
+            SendBackMessage(peer, $"Resource limits set: spheres/player {BasisResourceLimitManager.MaxContentSpheresPerPlayer}, orbs stay {BasisResourceLimitManager.ContentSphereLeaveTimeoutSeconds}s after their sharer leaves, deletion timer {(deletionTimer > 0 ? $"{deletionTimer}s" : "off")}.");
         }
 
         private static void HandleReductionSettingsSet(NetPeer peer, NetPacketReader reader)
@@ -916,6 +1548,10 @@ namespace BasisNetworkServer.Security
             config.AvatarBundleMinMessages = reader.GetInt();
             config.AvatarBundleMinBytes = reader.GetInt();
             config.EnableBSRProfiling = reader.GetBool();
+            config.EnableAvatarBundleZstd = reader.GetBool();
+            config.AvatarBundleZstdDeltaBundles = reader.GetBool();
+            config.AvatarBundleZstdLevel = reader.GetInt();
+            config.AvatarBundleZstdMaxShedTier = reader.GetInt();
 
             if (config.BSRSMillisecondDefaultInterval < 1) config.BSRSMillisecondDefaultInterval = 1;
             if (config.BSRBaseMultiplier < 1) config.BSRBaseMultiplier = 1;
@@ -933,11 +1569,121 @@ namespace BasisNetworkServer.Security
             if (config.LowQualityDistance > MaxQualityDistanceMeters) config.LowQualityDistance = MaxQualityDistanceMeters;
             if (config.AvatarBundleMinMessages < 1) config.AvatarBundleMinMessages = 1;
             if (config.AvatarBundleMinBytes < 0) config.AvatarBundleMinBytes = 0;
+            // Clamp to the range zstd actually accepts — a level outside it throws inside the
+            // codec, and this value arrives from an admin client rather than from config.xml.
+            if (config.AvatarBundleZstdLevel < BasisAvatarBundleZstd.MinLevel) config.AvatarBundleZstdLevel = BasisAvatarBundleZstd.MinLevel;
+            if (config.AvatarBundleZstdLevel > BasisAvatarBundleZstd.MaxLevel) config.AvatarBundleZstdLevel = BasisAvatarBundleZstd.MaxLevel;
 
             NetworkServer.InitializePulseSettings();
             SaveConfig();
             BroadcastReductionSettings();
             SendBackMessage(peer, $"Reduction settings set: interval {config.BSRSMillisecondDefaultInterval}ms, base x{config.BSRBaseMultiplier}, rate {config.BSRSIncreaseRate}, slowest {config.BSRSlowestSendRate}, distances {config.HighQualityDistance}/{config.MediumQualityDistance}/{config.LowQualityDistance}m, bundle {config.EnableAvatarBundleCompression} (min {config.AvatarBundleMinMessages}msg/{config.AvatarBundleMinBytes}B), profiling {config.EnableBSRProfiling}. SlowestSendRate applies to new joins only.");
+        }
+
+        /// <summary>
+        /// Applies the image/gif bandwidth budgets from an admin.
+        ///
+        /// The upload figure lands live in two places at once: it is what the server enforces from
+        /// the next packet onward, and it is what new joiners are told to pace themselves to. It is
+        /// NOT re-advertised to players already connected — the number rides
+        /// <c>ServerMetaDataMessage</c>, which is only built at join and on a permission refresh —
+        /// so lowering it takes hold immediately as a limit and gradually as a request. That
+        /// asymmetry is safe in the direction that matters: the enforced value is the strict one.
+        /// </summary>
+        private static void HandleImageBandwidthSet(NetPeer peer, NetPacketReader reader)
+        {
+            var config = NetworkServer.Configuration;
+            config.ImageShareEgressMegabitsPerSecond = reader.GetInt();
+            config.ImageShareDownloadMegabitsPerSecond = reader.GetInt();
+            config.ImageShareEgressEnforcementPercent = reader.GetInt();
+
+            // 0 is meaningful on both rates — "unmetered" for download, "client keeps its own
+            // conservative default" for upload — so only negatives are corrected.
+            if (config.ImageShareEgressMegabitsPerSecond < 0) config.ImageShareEgressMegabitsPerSecond = 0;
+            if (config.ImageShareDownloadMegabitsPerSecond < 0) config.ImageShareDownloadMegabitsPerSecond = 0;
+
+            // Enforcing below what was advertised would drop honest clients doing exactly what they
+            // were told, which is the one outcome this feature must never produce.
+            if (config.ImageShareEgressEnforcementPercent < 100) config.ImageShareEgressEnforcementPercent = 100;
+            if (config.ImageShareEgressEnforcementPercent > 1000) config.ImageShareEgressEnforcementPercent = 1000;
+
+            SaveConfig();
+            BroadcastImageBandwidth();
+            SendBackMessage(peer,
+                $"Image bandwidth set: upload {config.ImageShareEgressMegabitsPerSecond} Mb/s per sharer " +
+                $"(enforced at {config.ImageShareEgressEnforcementPercent}%), " +
+                $"download {config.ImageShareDownloadMegabitsPerSecond} Mb/s per joining player. " +
+                "Upload applies live as a limit; the advertised figure reaches existing players on their next join or permission refresh.");
+        }
+
+        private static void WriteImageBandwidth(NetDataWriter writer)
+        {
+            var config = NetworkServer.Configuration;
+            new AdminRequest().Serialize(writer, AdminRequestMode.GlobalGetImageBandwidth);
+            writer.Put(config.ImageShareEgressMegabitsPerSecond);
+            writer.Put(config.ImageShareDownloadMegabitsPerSecond);
+            writer.Put(config.ImageShareEgressEnforcementPercent);
+        }
+
+        private static void BroadcastImageBandwidth()
+        {
+            var writer = NetworkServer.RentWriter();
+            WriteImageBandwidth(writer);
+            NetworkServer.BroadcastMessageToClients(writer, BasisNetworkCommons.AdminChannel, NetworkServer.PeerSnapshot, DeliveryMethod.ReliableOrdered);
+            NetworkServer.ReturnWriter(writer);
+        }
+
+        public static void SendImageBandwidthToPeer(NetPeer peer)
+        {
+            var writer = NetworkServer.RentWriter();
+            WriteImageBandwidth(writer);
+            NetworkServer.TrySend(peer, writer, BasisNetworkCommons.AdminChannel, DeliveryMethod.ReliableOrdered);
+            NetworkServer.ReturnWriter(writer);
+        }
+
+        /// <summary>
+        /// Applies the maximum player count from an admin.
+        ///
+        /// The gate that reads it runs per connection request, so the new cap binds from the next
+        /// join onward. Setting it below the current population is allowed and drops nobody — the
+        /// instance stops admitting players until it drains under the cap.
+        /// </summary>
+        private static void HandlePeerLimitSet(NetPeer peer, NetPacketReader reader)
+        {
+            var config = NetworkServer.Configuration;
+            config.PeerLimit = reader.GetInt();
+
+            // 0 or negative would seal the instance shut, and player ids are ushort on the wire, so
+            // a cap past ushort.MaxValue could never be reached anyway.
+            if (config.PeerLimit < 1) config.PeerLimit = 1;
+            if (config.PeerLimit > ushort.MaxValue) config.PeerLimit = ushort.MaxValue;
+
+            SaveConfig();
+            BroadcastPeerLimit();
+            SendBackMessage(peer,
+                $"Max players set to {config.PeerLimit}. Applies from the next join; nobody connected now is disconnected.");
+        }
+
+        private static void WritePeerLimit(NetDataWriter writer)
+        {
+            new AdminRequest().Serialize(writer, AdminRequestMode.GlobalGetPeerLimit);
+            writer.Put(NetworkServer.Configuration.PeerLimit);
+        }
+
+        private static void BroadcastPeerLimit()
+        {
+            var writer = NetworkServer.RentWriter();
+            WritePeerLimit(writer);
+            NetworkServer.BroadcastMessageToClients(writer, BasisNetworkCommons.AdminChannel, NetworkServer.PeerSnapshot, DeliveryMethod.ReliableOrdered);
+            NetworkServer.ReturnWriter(writer);
+        }
+
+        public static void SendPeerLimitToPeer(NetPeer peer)
+        {
+            var writer = NetworkServer.RentWriter();
+            WritePeerLimit(writer);
+            NetworkServer.TrySend(peer, writer, BasisNetworkCommons.AdminChannel, DeliveryMethod.ReliableOrdered);
+            NetworkServer.ReturnWriter(writer);
         }
 
         private static void WriteReductionSettings(NetDataWriter writer)
@@ -955,6 +1701,10 @@ namespace BasisNetworkServer.Security
             writer.Put(config.AvatarBundleMinMessages);
             writer.Put(config.AvatarBundleMinBytes);
             writer.Put(config.EnableBSRProfiling);
+            writer.Put(config.EnableAvatarBundleZstd);
+            writer.Put(config.AvatarBundleZstdDeltaBundles);
+            writer.Put(config.AvatarBundleZstdLevel);
+            writer.Put(config.AvatarBundleZstdMaxShedTier);
         }
 
         private static void BroadcastReductionSettings()
@@ -989,6 +1739,7 @@ namespace BasisNetworkServer.Security
             NetworkServer.BroadcastMessageToClients(writer, BasisNetworkCommons.AdminChannel, NetworkServer.PeerSnapshot, DeliveryMethod.ReliableOrdered);
             NetworkServer.ReturnWriter(writer);
 
+            PersistGlobalLockState();
             BasisGlobalLockManager.BroadcastLockState();
         }
 
@@ -996,6 +1747,28 @@ namespace BasisNetworkServer.Security
         {
             string state = nowLocked ? "DISABLED" : "ENABLED";
             HandleGlobalStateNotification(peer, $"{contentType} loading has been globally {state} by an admin.");
+        }
+
+        /// <summary>
+        /// Notification for locks over a live feature rather than content loading (chat, voice,
+        /// grabbing, ...). HandleGlobalToggle's "<c>X loading</c>" template reads as nonsense for
+        /// these — nothing is being loaded — so they get a plain "<c>X has been ... DISABLED</c>".
+        /// </summary>
+        private static void HandleGlobalFeatureToggle(NetPeer peer, string featureName, bool nowLocked)
+        {
+            string state = nowLocked ? "DISABLED" : "ENABLED";
+            HandleGlobalStateNotification(peer, $"{featureName} has been globally {state} by an admin.");
+        }
+
+        /// <summary>
+        /// Notification for a protection that is ENABLED when its flag is set — the opposite sense
+        /// to every lock above, so the shared templates would announce the exact inverse of what
+        /// the admin just did.
+        /// </summary>
+        private static void HandleGlobalProtectionToggle(NetPeer peer, string protectionName, bool nowEnforced)
+        {
+            string state = nowEnforced ? "ENABLED" : "DISABLED";
+            HandleGlobalStateNotification(peer, $"{protectionName} has been globally {state} by an admin.");
         }
 
         /// <summary>
@@ -1019,7 +1792,19 @@ namespace BasisNetworkServer.Security
             NetworkServer.ReturnWriter(writer);
 
             // Broadcast updated lock state so clients track it
+            PersistGlobalLockState();
             BasisGlobalLockManager.BroadcastLockState();
+        }
+
+        /// <summary>
+        /// Mirrors the live global lock state onto Configuration and writes config.xml. Every lock
+        /// seeds itself from config at boot, so a toggle that isn't persisted here silently reverts
+        /// on the next restart.
+        /// </summary>
+        private static void PersistGlobalLockState()
+        {
+            BasisGlobalLockManager.WriteToConfig(NetworkServer.Configuration);
+            SaveConfig();
         }
 
         private static void HandleHeadlessAudioSet(NetPeer peer, NetPacketReader reader)
@@ -1065,6 +1850,9 @@ namespace BasisNetworkServer.Security
                 BasisHeadlessConnectionPolicyManager.DisconnectConnectedHeadlessPeers();
             }
 
+            // Seeded from Configuration.DisallowHeadless at boot — persist or it reverts on restart.
+            NetworkServer.Configuration.DisallowHeadless = BasisHeadlessConnectionPolicyManager.HeadlessDisallowed;
+            SaveConfig();
             BasisHeadlessConnectionPolicyManager.BroadcastState();
         }
 
@@ -1100,6 +1888,52 @@ namespace BasisNetworkServer.Security
             BasisGlobalLockManager.SetCameraMetadataDisallowMask(mask);
             BNL.Log($"Camera photo-metadata disallow mask set to {mask}.");
             SendBackMessage(peer, $"Camera metadata policy updated (mask {mask}).");
+            PersistGlobalLockState();
+            BasisGlobalLockManager.BroadcastLockState();
+        }
+
+        private static void HandleImageMaxResolutionSet(NetPeer peer, NetPacketReader reader)
+        {
+            if (reader.AvailableBytes < 1)
+            {
+                SendBackMessage(peer, "Failed to set image resolution limit: missing value byte.");
+                return;
+            }
+
+            int applied = BasisGlobalLockManager.SetImageMaxResolutionK(reader.GetByte());
+            BNL.Log($"Shared image resolution limit set to {applied}K ({applied * 1024} px).");
+            SendBackMessage(peer, $"Shared images are now limited to {applied}K ({applied * 1024}x{applied * 1024}).");
+            PersistGlobalLockState();
+            BasisGlobalLockManager.BroadcastLockState();
+        }
+
+        private static void HandleVideoClipMaxSizeSet(NetPeer peer, NetPacketReader reader)
+        {
+            if (reader.AvailableBytes < 2)
+            {
+                SendBackMessage(peer, "Failed to set clip size limit: missing value.");
+                return;
+            }
+
+            int applied = BasisGlobalLockManager.SetVideoClipMaxMegabytes(reader.GetUShort());
+            BNL.Log($"Shared video/audio clip size limit set to {applied} MB.");
+            SendBackMessage(peer, $"Shared video and audio clips are now limited to {applied} MB.");
+            PersistGlobalLockState();
+            BasisGlobalLockManager.BroadcastLockState();
+        }
+
+        private static void HandleVideoClipMaxPerPlayerSet(NetPeer peer, NetPacketReader reader)
+        {
+            if (reader.AvailableBytes < 1)
+            {
+                SendBackMessage(peer, "Failed to set clips per player: missing value byte.");
+                return;
+            }
+
+            int applied = BasisGlobalLockManager.SetVideoClipMaxPerPlayer(reader.GetByte());
+            BNL.Log($"Shared video/audio clips per player set to {applied}.");
+            SendBackMessage(peer, $"Each player can now share up to {applied} video or audio clips at once.");
+            PersistGlobalLockState();
             BasisGlobalLockManager.BroadcastLockState();
         }
 
@@ -1207,7 +2041,7 @@ namespace BasisNetworkServer.Security
                 return false;
             }
 
-            return BannedPlayers.Values.Any(p => p.HasBannedIp && p.BannedIp == ip);
+            return BannedIps.Contains(ip);
         }
     }
 }

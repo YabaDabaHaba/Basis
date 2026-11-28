@@ -14,11 +14,17 @@ namespace Basis.MediaPipe
         public float[] FaceBlendshapes;
         public float TongueOut;
 
+        /// <summary>Mesh-measured cues for channels the blendshape model under-reports; see MediaPipeFaceGeometry.</summary>
+        public bool HasFaceGeometry;
+        public float FaceSideBalance, CheekWidth, NoseLiftLeft, NoseLiftRight;
+
         public Vector2 HeadImagePosition;
         public float FaceImageSize;
 
         public Vector2 LeftEyeGaze;
         public Vector2 RightEyeGaze;
+        public bool HasLeftGaze;
+        public bool HasRightGaze;
 
         public Vector3[] LeftHandLandmarks;
         public Vector3[] RightHandLandmarks;
@@ -37,6 +43,10 @@ namespace Basis.MediaPipe
         public float[] PoseVisibility;
 
         public bool PoseSidesSwapped;
+
+        public float ImageAspect;
+        public float LightLevel;
+        public float LightBoost;
 
         public double TimestampMs;
     }

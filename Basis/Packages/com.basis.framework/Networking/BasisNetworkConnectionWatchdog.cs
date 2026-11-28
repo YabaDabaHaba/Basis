@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Network.Core;
 using System;
@@ -6,14 +7,6 @@ using UnityEngine;
 
 namespace Basis.Scripts.Networking
 {
-    public enum BasisConnectionHealth
-    {
-        Idle,
-        Connecting,
-        Connected,
-        Stalled,
-        Reconnecting,
-    }
 
     /// <summary>
     /// Watches the live server link so the player is never left staring at a frozen world while
@@ -22,7 +15,8 @@ namespace Basis.Scripts.Networking
     /// connection automatically when the failure came from the server side rather than the user.
     /// Ticked once per frame from the event driver; every entry point is main-thread only.
     /// </summary>
-    public static class BasisNetworkConnectionWatchdog
+    [AutoStaticsCleanup]
+    public static partial class BasisNetworkConnectionWatchdog
     {
         /// <summary>
         /// Headless builds run their own reconnect loop in BasisHeadlessManagement and have no
@@ -48,7 +42,7 @@ namespace Basis.Scripts.Networking
         public const int MaxReconnectAttempts = 5;
 
         private const float DefaultDisconnectTimeoutMs = 30000f;
-        private static readonly float[] RetryDelaysSeconds = { 3f, 5f, 10f, 20f, 30f };
+        [NoAutoStaticsCleanup] private static readonly float[] RetryDelaysSeconds = { 3f, 5f, 10f, 20f, 30f };
 
         public static BasisConnectionHealth Health { get; private set; } = BasisConnectionHealth.Idle;
         public static event Action<BasisConnectionHealth> OnHealthChanged;
@@ -417,10 +411,11 @@ namespace Basis.Scripts.Networking
         {
             try
             {
-                LNLTransportConfig config = BasisTransportConfigStore.Get<LNLTransportConfig>(BasisNetworkStackRegistry.LiteNetLibId);
-                if (config != null && config.DisconnectTimeout > 0)
+                NetPeer peer = BasisNetworkConnection.LocalPlayerPeer;
+                string stackId = peer != null ? peer.StackId : BasisNetworkStackRegistry.DefaultId;
+                if (BasisTransportConfigStore.Get(stackId) is IBasisTransportTimeouts timeouts && timeouts.DisconnectTimeoutMs > 0)
                 {
-                    return config.DisconnectTimeout;
+                    return timeouts.DisconnectTimeoutMs;
                 }
             }
             catch (Exception ex)

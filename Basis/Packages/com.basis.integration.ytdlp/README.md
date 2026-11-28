@@ -43,7 +43,7 @@ the player syncs on one clock.
 ## Usage
 
 Drop a YouTube/Twitch link into the `StreamUrl` field of a `BasisMediaPlayerStreaming`
-component — or call `player.LoadUrl(pageUrl)` directly, which routes the same way.
+component — or call `player.OpenUserUrl(pageUrl)` directly, which routes the same way.
 That's it; resolution and loading are automatic.
 
 Programmatic, if you need the resolver directly:
@@ -53,14 +53,15 @@ Programmatic, if you need the resolver directly:
 BasisYtDlpResolver.ResolveAndPlay(player, "https://www.youtube.com/watch?v=…");
 
 // Or resolve without loading (e.g. to inspect / cache the result):
-BasisMediaSource source = await BasisYtDlpResolver.ResolveSourceAsync(pageUrl);
+BasisResolvedMedia media = await BasisYtDlpResolver.ResolveMediaAsync(pageUrl);
 ```
 
 ## Requirements
 
-- **`com.basis.mediaplayer`** (the player) and **`com.yewnyx.ytdlp`** (the in-process
-  yt-dlp native plugin — an embedded CPython runtime + yt-dlp). This package compiles
-  to nothing unless both are present (asmdef define constraints
+- **`com.basis.mediaplayer`** (the player) and **`town.mr.ytdlp`** (the in-process
+  yt-dlp native plugin — an embedded CPython runtime + yt-dlp; its pre-rename id
+  `com.yewnyx.ytdlp` is also recognised). This package compiles to nothing unless
+  both are present (asmdef define constraints
   `BASIS_MEDIAPLAYER_EXISTS` + `YTDLP_EXISTS`).
 - **Windows** today — the yt-dlp native plugin is Windows-first.
 - **Expect a few seconds per page-URL load.** The *first* resolution also unpacks the
@@ -78,9 +79,12 @@ that the resolver is needed, rather than failing silently. Nothing else changes.
 
 ## Trust
 
-Resolved stream URLs pass the player's host trust gate (`BasisMediaPlayerSecurity`)
-like any other URL. Interactive consent for the page URL itself is a UI-layer concern
-and is not driven from here.
+The engine vets every media URL it opens — scheme, address class, DNS pinning,
+redirect re-validation — whether it came from a resolver or was typed in, so a
+resolver is not a way around it. Subtitle tracks a resolver supplies are fetched
+by the player over `UnityWebRequest` and checked against the client's URL
+security first. Interactive consent for the page URL itself is a UI-layer
+concern and is not driven from here.
 
 ## Known gap
 

@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Scripts.Addressable_Driver.Resource;
 using Basis.Scripts.Avatar;
 using Basis.Scripts.Drivers;
@@ -25,7 +26,8 @@ namespace Basis.Scripts.BasisSdk.Players
     /// explicit: the disconnect path calls <see cref="OnDestroy"/> to release the nameplate and
     /// mouth (the avatar is unloaded separately by the avatar factory).
     /// </remarks>
-    public class BasisRemotePlayer : IBasisPlayer
+    [AutoStaticsCleanup]
+    public partial class BasisRemotePlayer : IBasisPlayer
     {
         #region IBasisPlayer shared state
 
@@ -171,7 +173,19 @@ namespace Basis.Scripts.BasisSdk.Players
 
         public void SetSafeDisplayname()
         {
-            SafeDisplayName = System.Text.RegularExpressions.Regex.Replace(DisplayName, "<.*?>", string.Empty);
+            SafeDisplayName = BuildSafeDisplayName(DisplayName);
+        }
+
+        /// <summary>
+        /// Strips rich-text tags out of a display name. Static and Unity-free so the avatar load
+        /// thread can run it during join decode instead of the main thread — the regex is the most
+        /// allocating step of <see cref="RemoteInitialize"/>.
+        /// </summary>
+        public static string BuildSafeDisplayName(string displayName)
+        {
+            return displayName == null
+                ? null
+                : System.Text.RegularExpressions.Regex.Replace(displayName, "<.*?>", string.Empty);
         }
 
         public void UpdateFaceVisibility(bool State)
@@ -201,6 +215,7 @@ namespace Basis.Scripts.BasisSdk.Players
         /// Network Face Driver that provides eye and blink support
         /// </summary>
         public BasisRemoteFaceDriver RemoteFaceDriver = new BasisRemoteFaceDriver();
+        [NonSerialized] public BasisIdleExpressionDriver IdleExpressionDriver = new BasisIdleExpressionDriver();
         #endregion
 
         #region UI / Name Plate
@@ -215,6 +230,8 @@ namespace Basis.Scripts.BasisSdk.Players
         /// Fired to display a chat message for this player. Empty string clears the message.
         /// </summary>
         public Action<string> OnChatMessageReceived;
+
+        public readonly BasisChatHistory ChatHistory = new BasisChatHistory();
 
         /// <summary>
         /// Fired when this player's transient chat typing state changes.
@@ -243,6 +260,23 @@ namespace Basis.Scripts.BasisSdk.Players
             if (TalkMode == mode) return;
             TalkMode = mode;
             OnTalkModeChanged?.Invoke();
+        }
+
+        public bool AdminShoutHeld;
+
+        public bool IsShouting => TalkMode == BasisTalkMode.Shout || AdminShoutHeld;
+
+        public void SetAdminShoutHeld(bool held)
+        {
+            AdminShoutHeld = held;
+            if (held)
+            {
+                if (TalkMode != BasisTalkMode.Announce) SetTalkMode(BasisTalkMode.Shout);
+            }
+            else if (TalkMode == BasisTalkMode.Shout)
+            {
+                SetTalkMode(BasisTalkMode.Normal);
+            }
         }
 
         /// <summary>
@@ -320,10 +354,11 @@ namespace Basis.Scripts.BasisSdk.Players
         public const float AvatarRangeDebounceSeconds = 0.5f;
 
         /// <summary>
-        /// Current mesh LOD level (0 = closest, 3 = furthest). Set by BasisTransmissionResults.
+        /// Current pose LOD level (0 = closest, 3 = furthest). Set by BasisTransmissionResults.
         /// Used to control pose update frequency — distant players update less often.
         /// </summary>
         public short CurrentLodLevel;
+        public short CurrentMeshLodLevel;
 
         /// <summary>
         /// Frame counter for LOD-based pose skip. When > 0, SetHumanPose and muscle
@@ -437,8 +472,23 @@ namespace Basis.Scripts.BasisSdk.Players
         /// <see cref="Basis.Scripts.Avatar.BasisAvatarPerformanceLimits.BypassAllLimits"/>
         /// toggle. Resets to false every launch, every reconnect, and every fresh
         /// player join, so there's no accidental "I forgot I disabled the filter for Alice".
+        /// Implies <see cref="AvatarAlwaysLoaded"/>: turning the filter off for one player
+        /// is a request to see that avatar, so it also exempts them from spatial culling.
         /// </summary>
-        public bool BypassPerformanceLimits;
+        public bool BypassPerformanceLimits
+        {
+            get => _bypassPerformanceLimits;
+            set
+            {
+                if (_bypassPerformanceLimits == value)
+                {
+                    return;
+                }
+                _bypassPerformanceLimits = value;
+                Basis.Scripts.Rendering.BasisAvatarVisibility.OnAvatarAlwaysLoadedChanged(this);
+            }
+        }
+        private bool _bypassPerformanceLimits;
 
         /// <summary>
         /// Per-player override mirrored from <see cref="BasisPlayerSettingsData.AlwaysShowAvatar"/>.
@@ -456,10 +506,19 @@ namespace Basis.Scripts.BasisSdk.Players
                     return;
                 }
                 _alwaysShowAvatar = value;
-                Basis.Scripts.Rendering.BasisAvatarVisibility.OnAlwaysShowAvatarChanged(this);
+                Basis.Scripts.Rendering.BasisAvatarVisibility.OnAvatarAlwaysLoadedChanged(this);
             }
         }
         private bool _alwaysShowAvatar;
+
+        /// <summary>
+        /// This player's real avatar is loaded no matter what the spatial optimizations say —
+        /// distance range, the max-visible-avatar cap, the view-cone filter and the shadow-LOD
+        /// cull all skip them, and nothing <see cref="Basis.Scripts.Avatar.BasisAvatarPerformanceLimits.Evaluate"/>
+        /// checks can push them to the fallback. Blocking, a failed load and an explicit Hide
+        /// still take precedence.
+        /// </summary>
+        public bool AvatarAlwaysLoaded => AlwaysShowAvatar || BypassPerformanceLimits;
 
         /// <summary>
         /// Per-player override mirrored from <see cref="BasisPlayerSettingsData.AvatarInteraction"/>.
@@ -517,12 +576,14 @@ namespace Basis.Scripts.BasisSdk.Players
         public void RemoteInitialize(
             ClientAvatarChangeMessage cACM,
             ClientMetaDataMessage PlayerMetaDataMessage,
-            string LoadableNamePlatename = "Assets/UI/Prefabs/NamePlate.prefab")
+            string LoadableNamePlatename = "Assets/UI/Prefabs/NamePlate.prefab",
+            string PreparedSafeDisplayName = null)
         {
             CACM = cACM;
             DisplayName = PlayerMetaDataMessage.playerDisplayName;
             PlayerPlatform = PlayerMetaDataMessage.playerPlatform;
-            SetSafeDisplayname();
+            // Non-null when the avatar load thread already stripped the tags off-thread.
+            SafeDisplayName = PreparedSafeDisplayName ?? BuildSafeDisplayName(DisplayName);
             UUID = PlayerMetaDataMessage.playerUUID;
             IsLocal = false;
 
@@ -558,12 +619,16 @@ namespace Basis.Scripts.BasisSdk.Players
         /// This is an async-void method intended to be fire-and-forget on the main thread.
         /// Prefer <see cref="CreateAvatar(byte, BasisLoadableBundle)"/> for awaited flows.
         /// </remarks>
-        public void LoadAvatarFromInitial(ClientAvatarChangeMessage CACM)
+        public void LoadAvatarFromInitial(ClientAvatarChangeMessage CACM, BasisLoadableBundle PreparedBundle = null)
         {
             if (BasisAvatar == null)
             {
                 this.CACM = CACM;
-                BasisLoadableBundle BasisLoadedBundle = BasisBundleConversionNetwork.ConvertNetworkBytesToBasisLoadableBundle(CACM.byteArray);
+                // The avatar load thread normally decodes this ahead of us — the blob is a
+                // DeflateStream + BinaryReader round trip per joiner, which is the single most
+                // allocating step left on the spawn path. Fall back for callers that have none.
+                BasisLoadableBundle BasisLoadedBundle = PreparedBundle
+                    ?? (NetworkReceiver != null ? BasisBundleConversionNetwork.ConvertNetworkBytesToBasisLoadableBundle(CACM.byteArray, NetworkReceiver.playerId) : BasisBundleConversionNetwork.ConvertNetworkBytesToBasisLoadableBundle(CACM.byteArray));
 
                 InAvatarRange = false;
 
@@ -596,6 +661,10 @@ namespace Basis.Scripts.BasisSdk.Players
         /// </remarks>
         public async void ReloadAvatar()
         {
+            if (IsDestroyed)
+            {
+                return;
+            }
             if (AlwaysRequestedAvatar != null)
             {
                 await CreateAvatar(AlwaysRequestedMode, AlwaysRequestedAvatar);
@@ -603,6 +672,15 @@ namespace Basis.Scripts.BasisSdk.Players
         }
         public bool IsLoadingAnAvatar = false;
         private bool _reloadQueuedDuringLoad = false;
+        private BasisAvatarPerformanceLimits.Result EvaluatePerformanceGate(BasisLoadableBundle Bundle)
+        {
+            if (BasisAvatarFactory.IsLoadingAvatar(Bundle))
+            {
+                return BasisAvatarPerformanceLimits.Result.Pass;
+            }
+            return BasisAvatarPerformanceLimits.EvaluateForPlayer(Bundle.BasisBundleConnector, AvatarAlwaysLoaded);
+        }
+
         /// <summary>
         /// Creates or replaces the current avatar using the provided load mode and bundle.
         /// Applies user visibility settings and distance gating before loading,
@@ -633,18 +711,34 @@ namespace Basis.Scripts.BasisSdk.Players
             IsLoadingAnAvatar = true;
             BasisPlayerSettingsData BasisPlayerSettingsData = default;
             bool farInstallPending = false;
+            // Queued reruns drain in a loop, NOT via `await CreateAvatar(...)` — the recursive
+            // tail linked every rerun queued during a load into one await tower, and when a
+            // churn window ended (range flap / avatar-change messages landing during slow
+            // loads, worst on DX12 where PSO creation stretches the load) the tower unwound as
+            // a single inline continuation cascade: ~1100 levels overflowed the main-thread
+            // stack (the 2026-08-31 player crash dumps).
+            while (true)
+            {
+            farInstallPending = false;
             try
             {
-                // Fetch per-player visibility settings.
-                BasisPlayerSettingsData = await BasisPlayerSettingsManager.RequestPlayerSettings(UUID);
-
-                // The await above is file I/O — the player can disconnect and be destroyed
-                // mid-await. BasisAvatarFactory.CancelPlayerLoad can't help here because the
-                // per-player cancellation token is created inside LoadAvatarRemote, after
-                // this point. Bail before touching any owned members.
-                if (IsDestroyed)
+                // Fetch per-player visibility settings. The cached probe is synchronous and is the
+                // normal case — the join decode thread warms this UUID before the player exists,
+                // and three separate steps of the spawn ask for it. Awaiting anyway allocated a
+                // Task<BasisPlayerSettingsData> plus a state machine on every range commit, and
+                // this method is called once per player per range crossing.
+                if (!BasisPlayerSettingsManager.TryGetCached(UUID, out BasisPlayerSettingsData))
                 {
-                    return;
+                    BasisPlayerSettingsData = await BasisPlayerSettingsManager.RequestPlayerSettings(UUID);
+
+                    // The await above is file I/O — the player can disconnect and be destroyed
+                    // mid-await. BasisAvatarFactory.CancelPlayerLoad can't help here because the
+                    // per-player cancellation token is created inside LoadAvatarRemote, after
+                    // this point. Bail before touching any owned members.
+                    if (IsDestroyed)
+                    {
+                        return;
+                    }
                 }
 
                 IsBlocked = BasisPlayerSettingsData.IsBlocked;
@@ -658,12 +752,9 @@ namespace Basis.Scripts.BasisSdk.Players
                 // download/instantiate avatars that exceed any enabled limit. Skipped
                 // for the fallback/loading avatar itself — otherwise a silly MaxBones=0
                 // setting would block the fallback and leave the player headless.
-                // Also skipped when this player has the per-player session bypass
-                // enabled from the individual-player menu.
-                BasisAvatarPerformanceLimits.Result perfResult =
-                    (BasisAvatarFactory.IsLoadingAvatar(BasisLoadableBundle) || BypassPerformanceLimits)
-                        ? BasisAvatarPerformanceLimits.Result.Pass
-                        : BasisAvatarPerformanceLimits.Evaluate(BasisLoadableBundle.BasisBundleConnector);
+                // Also skipped when this player has the per-player session bypass or
+                // Always Show Avatar enabled from the individual-player menu.
+                BasisAvatarPerformanceLimits.Result perfResult = EvaluatePerformanceGate(BasisLoadableBundle);
                 IsBlockedByPerformance = perfResult.Blocked;
                 PerformanceBlockReason = perfResult.Blocked ? perfResult.Reason : null;
 
@@ -678,9 +769,27 @@ namespace Basis.Scripts.BasisSdk.Players
                     BlockReason = perfResult.Reason,
                 };
 
-                if (BasisPlayerSettingsData.AvatarVisible && !effectivelyBlocked && !IsBlockedByPerformance && (InAvatarRange || AlwaysShowAvatar) && !HasFailedAvatarLoadGlobally)
+                if (BasisPlayerSettingsData.AvatarVisible && !effectivelyBlocked && !IsBlockedByPerformance && (InAvatarRange || AvatarAlwaysLoaded) && !HasFailedAvatarLoadGlobally)
                 {
                     await BasisAvatarFactory.LoadAvatarRemote(this, Mode, BasisLoadableBundle, Vector3.zero, Quaternion.identity);
+
+                    if (!IsDestroyed && !HasFailedAvatarLoadGlobally)
+                    {
+                        BasisAvatarPerformanceLimits.Result postLoadResult = EvaluatePerformanceGate(BasisLoadableBundle);
+                        if (postLoadResult.Blocked)
+                        {
+                            IsBlockedByPerformance = true;
+                            PerformanceBlockReason = postLoadResult.Reason;
+                            LastPerformanceInfo.Blocked = true;
+                            LastPerformanceInfo.BlockReason = postLoadResult.Reason;
+                            if (BasisAvatarFarLOD.HasRealConnector(BasisLoadableBundle))
+                            {
+                                BasisAvatarFarLOD.CaptureFarLodFallback(this, BasisLoadableBundle);
+                            }
+                            BasisAvatarFactory.RemoveOldAvatarAndLoadFallback(this, Vector3.zero, Quaternion.identity);
+                            BasisDebug.LogWarning($"{DisplayName} avatar blocked once its metadata arrived: {postLoadResult.Reason}", BasisDebug.LogTag.Avatar);
+                        }
+                    }
                 }
                 else
                 {
@@ -767,9 +876,15 @@ namespace Basis.Scripts.BasisSdk.Players
 
             if (_reloadQueuedDuringLoad)
             {
+                // Latest-wins: the queuing caller already ran the empty-bundle fixup and
+                // recorded its request into AlwaysRequested* before hitting the guard above.
                 _reloadQueuedDuringLoad = false;
-                await CreateAvatar(AlwaysRequestedMode, AlwaysRequestedAvatar);
-                return;
+                Mode = AlwaysRequestedMode;
+                BasisLoadableBundle = AlwaysRequestedAvatar;
+                IsLoadingAnAvatar = true;
+                continue;
+            }
+            break;
             }
 
             // Any terminal "pin to fallback" state must skip the range-based re-evaluation
@@ -777,7 +892,11 @@ namespace Basis.Scripts.BasisSdk.Players
             // correct state for these, but the check reads it as drift) and ReloadAvatar
             // recurses forever, hanging Unity. Applies to: block, global load failure,
             // performance block, and the user hiding the avatar via the per-player menu.
-            if (IsEffectivelyBlocked || HasFailedAvatarLoadGlobally || IsBlockedByPerformance || !BasisPlayerSettingsData.AvatarVisible)
+            // Destroyed is terminal too: a disconnect mid-download cancels the load
+            // (swallowed as an OCE, so no failure latch) and every later LoadAvatarRemote
+            // early-outs synchronously — the mismatch tail then mutually recursed with
+            // ReloadAvatar with no yield until the stack overflowed (2026-09-02 dump).
+            if (IsDestroyed || IsEffectivelyBlocked || HasFailedAvatarLoadGlobally || IsBlockedByPerformance || !BasisPlayerSettingsData.AvatarVisible)
             {
                 return;
             }
@@ -786,7 +905,7 @@ namespace Basis.Scripts.BasisSdk.Players
             // Otherwise set cooldown to prevent oscillation. A pending far install keeps the
             // real avatar up on purpose — the transmit tick owns that swap; re-running here
             // would churn CreateAvatar every pass until the tick wins.
-            bool effectiveInRange = InAvatarRange || AlwaysShowAvatar;
+            bool effectiveInRange = InAvatarRange || AvatarAlwaysLoaded;
             bool stateMismatch = (effectiveInRange && IsConsideredFallBackAvatar) || (!effectiveInRange && !IsConsideredFallBackAvatar);
             if (stateMismatch && !farInstallPending)
             {
@@ -825,6 +944,13 @@ namespace Basis.Scripts.BasisSdk.Players
             {
                 RemoteFaceDriver.OnDestroy();
             }
+            IdleExpressionDriver?.Clear();
+
+            // Nothing dropped this before, so every disconnect leaked whatever the grid held —
+            // a 207 KB Persistent NativeArray per player back when each one allocated its own.
+            // Owned-only: the usual case is a view of the per-model shared cells, which this must
+            // neither free nor null out while the parallel finger expansion may be sampling it.
+            RemoteAvatarDriver?.HandGrid.DisposeOwnedOnly();
 
             // The nameplate self-releases on this event; then drop the mouth marker.
             OnRemotePlayerDestroying?.Invoke();
@@ -863,6 +989,13 @@ namespace Basis.Scripts.BasisSdk.Players
         /// </param>
         public void ChangeMeshLOD(short grid)
         {
+            CurrentMeshLodLevel = grid;
+            ForceMeshLod(grid);
+            BasisAvatarSkinLOD.Apply(this, grid);
+            BasisAvatarShadowLOD.Apply(this, grid);
+        }
+        public void ForceMeshLod(short grid)
+        {
             if (BasisAvatar != null && BasisAvatar.Renders != null)
             {
                 int length = BasisAvatar.Renders.Length;
@@ -875,9 +1008,6 @@ namespace Basis.Scripts.BasisSdk.Players
                     }
                 }
             }
-
-            BasisAvatarSkinLOD.Apply(this, grid);
-            BasisAvatarShadowLOD.Apply(this, grid);
         }
 
         #endregion

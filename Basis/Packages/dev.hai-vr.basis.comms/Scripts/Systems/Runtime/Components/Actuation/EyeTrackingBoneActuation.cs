@@ -26,6 +26,7 @@ namespace HVR.Basis.Comms
         private const string AddressMaxAngleX = "HVR/EyeTracking/MaxAngleX";
         private const string AddressMaxAngleY = "HVR/EyeTracking/MaxAngleY";
         public const float MaxAngleLimitDeg = 90f;
+        private static readonly int EyeLidLeftId = HVRAddress.AddressToId("FT/v2/EyeLidLeft"), EyeLidRightId = HVRAddress.AddressToId("FT/v2/EyeLidRight");
 
         private readonly int _eyeLeftXAddress;
         private readonly int _eyeRightXAddress;
@@ -119,6 +120,8 @@ namespace HVR.Basis.Comms
                 _eyeTracking.OnEyeTrackingActiveAddressUpdated(_activityRelay != null && _activityRelay.IsTrackingActive);
                 _activityRelay.OnTrackingActivityChanged -= OnTrackingActivityUpdated;
                 _activityRelay.OnTrackingActivityChanged += OnTrackingActivityUpdated;
+                _activityRelay.OnExpressionActivityChanged -= OnExpressionActivityUpdated;
+                _activityRelay.OnExpressionActivityChanged += OnExpressionActivityUpdated;
             }
 
             comms.VariableStore.RegisterAddresses(_sourceEyeAddresses, OnAddressUpdated);
@@ -156,6 +159,7 @@ namespace HVR.Basis.Comms
                 if (BasisNetworkPlayers.AvatarToPlayer(avatar, out _, out var networkPlayer))
                 {
                     Receiver = networkPlayer as BasisNetworkReceiver;
+                    _eyeTracking?.UpdateAfterAvatarChangesApplied();
                 }
                 else
                 {
@@ -166,13 +170,11 @@ namespace HVR.Basis.Comms
 
         private void OnEnable()
         {
-            BasisNetworkTransmitter.AfterAvatarChanges += UpdateAfterAvatarChangesApplied;
             RefreshDriverRegistration();
         }
 
         private void OnDisable()
         {
-            BasisNetworkTransmitter.AfterAvatarChanges -= UpdateAfterAvatarChangesApplied;
             RefreshDriverRegistration();
         }
 
@@ -191,6 +193,7 @@ namespace HVR.Basis.Comms
             if (_activityRelay != null)
             {
                 _activityRelay.OnTrackingActivityChanged -= OnTrackingActivityUpdated;
+                _activityRelay.OnExpressionActivityChanged -= OnExpressionActivityUpdated;
             }
 
             if (comms != null)
@@ -205,7 +208,6 @@ namespace HVR.Basis.Comms
         {
             _eyeTracking?.Update();
         }
-        private void UpdateAfterAvatarChangesApplied() => _eyeTracking?.UpdateAfterAvatarChangesApplied();
 
         private void SetOverride(ref float field, float value, float defaultValue, string address)
         {
@@ -254,6 +256,7 @@ namespace HVR.Basis.Comms
             private bool _trackingActive;
             private bool _eyeTrackingActive;
             private bool _suppressStoreEcho;
+            private float _lastMirroredLid = -1f;
 
             public EyeTracking_Wearer(EyeTrackingBoneActuation our)
             {
@@ -288,13 +291,46 @@ namespace HVR.Basis.Comms
                 {
                     SubmitHmdGazeToStore(data);
                 }
+
+                if (applyGaze && !data.HasOpenness)
+                {
+                    MirrorBlinkToStore();
+                }
+                else
+                {
+                    _lastMirroredLid = -1f;
+                }
+            }
+
+            private void MirrorBlinkToStore()
+            {
+                var localPlayer = BasisLocalPlayer.Instance;
+                var blink = localPlayer != null ? localPlayer.FacialBlinkDriver : null;
+                float lid = 0.75f * (1f - Mathf.Clamp01(blink != null && blink.IsEnabled ? blink.CurrentWeight / 100f : 0f));
+                if (lid == _lastMirroredLid) return;
+                _lastMirroredLid = lid;
+                _suppressStoreEcho = true;
+                try
+                {
+                    our.comms.VariableStore.Submit(EyeLidLeftId, lid);
+                    our.comms.VariableStore.Submit(EyeLidRightId, lid);
+                }
+                finally
+                {
+                    _suppressStoreEcho = false;
+                }
             }
 
             private float2 ClampAngles(float2 angles)
             {
-                return new float2(
-                    Mathf.Clamp(angles.x, -our.EffectiveMaxAngleXRad, our.EffectiveMaxAngleXRad),
-                    Mathf.Clamp(angles.y, -our.EffectiveMaxAngleYRad, our.EffectiveMaxAngleYRad));
+                float maxX = our.EffectiveMaxAngleXRad, maxY = our.EffectiveMaxAngleYRad;
+                if (BasisLocalEyeDriverData.MaxLookAngleEnabled)
+                {
+                    float avatarMaxRad = BasisLocalEyeDriverData.MaxLookAngleDeg * Mathf.Deg2Rad;
+                    maxX = Mathf.Min(maxX, avatarMaxRad);
+                    maxY = Mathf.Min(maxY, avatarMaxRad);
+                }
+                return new float2(Mathf.Clamp(angles.x, -maxX, maxX), Mathf.Clamp(angles.y, -maxY, maxY));
             }
 
             private void SubmitHmdGazeToStore(BasisEyeTrackingData data)
@@ -430,11 +466,14 @@ namespace HVR.Basis.Comms
             private void ReevaluateActivity()
             {
                 var shouldOverride = _isTrackingActive && _isEyeTrackingActive;
+                var relay = our._activityRelay;
+                var expressionDriven = relay == null || !relay.ExpressionActivityReported || relay.IsExpressionTrackingActive;
                 if (our.Receiver != null)
                 {
                     our.Receiver.RemotePlayer.RemoteFaceDriver.OverrideEye = shouldOverride;
                     our.Receiver.RemotePlayer.RemoteFaceDriver.OverrideBlinking = shouldOverride;
-                    our.Receiver.RemotePlayer.RemoteFaceDriver.OverrideViseme = shouldOverride;
+                    our.Receiver.RemotePlayer.RemoteFaceDriver.OverrideViseme = shouldOverride && expressionDriven;
+                    if (shouldOverride) UpdateAfterAvatarChangesApplied();
                 }
             }
 
@@ -446,6 +485,7 @@ namespace HVR.Basis.Comms
                 _yClamped = -Mathf.Sin(ClampToEyeAngleLimits(Mathf.Asin(-y) * our.EffectiveMultiplyY, maxYRad));
                 _xLeftClamped = Mathf.Sin(ClampToEyeAngleLimits(Mathf.Asin(xLeft) * our.EffectiveMultiplyX, maxXRad));
                 _xRightClamped = Mathf.Sin(ClampToEyeAngleLimits(Mathf.Asin(xRight) * our.EffectiveMultiplyX, maxXRad));
+                UpdateAfterAvatarChangesApplied();
             }
 
             public void OnDestroy()
@@ -506,6 +546,11 @@ namespace HVR.Basis.Comms
         private void OnTrackingActivityUpdated(bool isTrackingActive)
         {
             _eyeTracking?.OnTrackingActivityUpdated(isTrackingActive);
+        }
+
+        private void OnExpressionActivityUpdated(bool isExpressionActive)
+        {
+            if (_activityRelay != null) _eyeTracking?.OnTrackingActivityUpdated(_activityRelay.IsTrackingActive);
         }
 
         private static float SanitizeAndClampEyeValue(float value)

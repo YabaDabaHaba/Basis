@@ -27,18 +27,23 @@ if [[ "$1" == "full" ]]; then
   # Need this for framework (But only framework)
   SUBFOLDERS+=":Packages/com.avionblock.opussharp:
               Packages/com.basis.addon.snapcontrols:
+              Packages/com.basis.authoredmotion:
               Packages/com.basis.camera:
               Packages/com.basis.common:
+              Packages/com.basis.constraints:
               Packages/com.basis.developer.exceptions:
               Packages/com.basis.developer.recorder:
+              Packages/com.basis.developer.streamingmeta:
               Packages/com.basis.eeriemovement:
               Packages/com.basis.eventdriver:
               Packages/com.basis.examples:
               Packages/com.basis.framework:
               Packages/com.basis.framework.editor:
               Packages/com.basis.gizmos:
+              Packages/com.basis.globalillumination:
               Packages/com.basis.imagepickup:
               Packages/com.basis.integration.audiolink:
+              Packages/com.basis.integration.metabodytracking:
               Packages/com.basis.integration.slimevr:
               Packages/com.basis.integration.trackerobjects:
               Packages/com.basis.integration.ytdlp:
@@ -50,8 +55,8 @@ if [[ "$1" == "full" ]]; then
               Packages/com.basis.pooltable:
               Packages/com.basis.profilerintergration:
               Packages/com.basis.provider.servers:
+              Packages/com.basis.rtao:
               Packages/com.basis.settings:
-              Packages/com.basis.setup:
               Packages/com.basis.shim:
               Packages/com.basis.soundpack:
               Packages/com.basis.textmeshpro:
@@ -73,6 +78,7 @@ if [[ "$1" == "full" ]]; then
               Packages/jp.keijiro.klak.spout:
               Packages/jp.keijiro.klak.syphon:
               Packages/nuget.meamod.dns:
+              Packages/org.basisvr.zstdsharp:
               Assets/AddressableAssetsData:
               Assets/Basis:
               Assets/Plugins:

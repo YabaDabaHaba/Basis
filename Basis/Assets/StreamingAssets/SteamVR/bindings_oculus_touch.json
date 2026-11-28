@@ -1,13 +1,6 @@
 {
   "app_key": "application.generated.unity.basisunity.exe",
   "bindings": {
-    "/actions/buggy": {
-      "chords": [],
-      "poses": [],
-      "haptics": [],
-      "sources": [],
-      "skeleton": []
-    },
     "/actions/default": {
       "chords": [],
       "poses": [
@@ -38,6 +31,12 @@
           "inputs": {
             "position": {
               "output": "/actions/default/in/joystick"
+            },
+            "click": {
+              "output": "/actions/default/in/joystickclick"
+            },
+            "touch": {
+              "output": "/actions/default/in/joysticktouch"
             }
           }
         },
@@ -48,6 +47,12 @@
           "inputs": {
             "position": {
               "output": "/actions/default/in/joystick"
+            },
+            "click": {
+              "output": "/actions/default/in/joystickclick"
+            },
+            "touch": {
+              "output": "/actions/default/in/joysticktouch"
             }
           }
         },
@@ -58,6 +63,9 @@
           "inputs": {
             "click": {
               "output": "/actions/default/in/b-button"
+            },
+            "touch": {
+              "output": "/actions/default/in/b_touch"
             }
           }
         },
@@ -66,8 +74,11 @@
           "mode": "trigger",
           "parameters": {},
           "inputs": {
-            "click": {
+            "pull": {
               "output": "/actions/default/in/trigger"
+            },
+            "touch": {
+              "output": "/actions/default/in/triggertouch"
             }
           }
         },
@@ -76,8 +87,11 @@
           "mode": "trigger",
           "parameters": {},
           "inputs": {
-            "click": {
+            "pull": {
               "output": "/actions/default/in/trigger"
+            },
+            "touch": {
+              "output": "/actions/default/in/triggertouch"
             }
           }
         },
@@ -88,6 +102,9 @@
           "inputs": {
             "click": {
               "output": "/actions/default/in/a_button"
+            },
+            "touch": {
+              "output": "/actions/default/in/a_touch"
             }
           }
         },
@@ -98,6 +115,12 @@
           "inputs": {
             "position": {
               "output": "/actions/default/in/joystick"
+            },
+            "click": {
+              "output": "/actions/default/in/joystickclick"
+            },
+            "touch": {
+              "output": "/actions/default/in/joysticktouch"
             }
           }
         },
@@ -108,6 +131,9 @@
           "inputs": {
             "click": {
               "output": "/actions/default/in/a_button"
+            },
+            "touch": {
+              "output": "/actions/default/in/a_touch"
             }
           }
         },
@@ -118,6 +144,9 @@
           "inputs": {
             "click": {
               "output": "/actions/default/in/b-button"
+            },
+            "touch": {
+              "output": "/actions/default/in/b_touch"
             }
           }
         },
@@ -128,6 +157,12 @@
           "inputs": {
             "position": {
               "output": "/actions/default/in/joystick"
+            },
+            "click": {
+              "output": "/actions/default/in/joystickclick"
+            },
+            "touch": {
+              "output": "/actions/default/in/joysticktouch"
             }
           }
         },
@@ -138,6 +173,9 @@
           "inputs": {
             "click": {
               "output": "/actions/default/in/a_button"
+            },
+            "touch": {
+              "output": "/actions/default/in/a_touch"
             }
           }
         },
@@ -148,6 +186,9 @@
           "inputs": {
             "click": {
               "output": "/actions/default/in/a_button"
+            },
+            "touch": {
+              "output": "/actions/default/in/a_touch"
             }
           }
         },
@@ -158,6 +199,9 @@
           "inputs": {
             "click": {
               "output": "/actions/default/in/b-button"
+            },
+            "touch": {
+              "output": "/actions/default/in/b_touch"
             }
           }
         },
@@ -168,6 +212,9 @@
           "inputs": {
             "click": {
               "output": "/actions/default/in/b-button"
+            },
+            "touch": {
+              "output": "/actions/default/in/b_touch"
             }
           }
         },
@@ -208,6 +255,66 @@
           "inputs": {
             "pull": {
               "output": "/actions/default/in/handtrigger"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/left/input/application_menu",
+          "mode": "button",
+          "parameters": {},
+          "inputs": {
+            "click": {
+              "output": "/actions/default/in/system"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/right/input/application_menu",
+          "mode": "button",
+          "parameters": {},
+          "inputs": {
+            "click": {
+              "output": "/actions/default/in/system"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/left/input/system",
+          "mode": "button",
+          "parameters": {},
+          "inputs": {
+            "click": {
+              "output": "/actions/default/in/system"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/right/input/system",
+          "mode": "button",
+          "parameters": {},
+          "inputs": {
+            "click": {
+              "output": "/actions/default/in/system"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/left/input/thumbrest",
+          "mode": "button",
+          "parameters": {},
+          "inputs": {
+            "touch": {
+              "output": "/actions/default/in/thumbresttouch"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/right/input/thumbrest",
+          "mode": "button",
+          "parameters": {},
+          "inputs": {
+            "touch": {
+              "output": "/actions/default/in/thumbresttouch"
             }
           }
         }
@@ -222,13 +329,6 @@
           "path": "/user/hand/right/input/skeleton/right"
         }
       ]
-    },
-    "/actions/platformer": {
-      "chords": [],
-      "poses": [],
-      "haptics": [],
-      "sources": [],
-      "skeleton": []
     }
   },
   "controller_type": "oculus_touch",

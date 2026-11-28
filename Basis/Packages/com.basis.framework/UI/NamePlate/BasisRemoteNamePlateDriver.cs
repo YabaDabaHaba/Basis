@@ -1,11 +1,14 @@
+﻿using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Scripts.BasisSdk.Players;
+using Basis.Scripts.Common;
 using Basis.Scripts.Device_Management;
 using Basis.Scripts.Networking;
 using System.Collections.Generic;
 using TMPro;
 using Unity.Burst;
 using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
 using Unity.Jobs;
 using Unity.Mathematics;
 using UnityEngine;
@@ -13,7 +16,8 @@ using UnityEngine.AddressableAssets;
 
 namespace Basis.Scripts.UI.NamePlate
 {
-    public static class BasisRemoteNamePlateDriver
+    [AutoStaticsCleanup]
+    public static partial class BasisRemoteNamePlateDriver
     {
         public const string CombinedNameplateMeshName = "CombinedNameplateMesh";
 
@@ -31,8 +35,12 @@ namespace Basis.Scripts.UI.NamePlate
         public static Color DirectTalkColor = new Color(0.49803922f, 0.92156863f, 0.6509804f, 1f);
         public static Color ThisPersonColor = new Color(1f, 0.3098039f, 0.627451f, 1f);
         public static Color ThisPersonTalkColor = new Color(1f, 0.6588235f, 0.8156863f, 1f);
-        public static Color ShoutColor = new Color(1f, 0.5490196f, 0f, 1f);
-        public static Color ShoutTalkColor = new Color(1f, 0.7215686f, 0.3764706f, 1f);
+        public static Color AnnounceColor = new Color(1f, 0.5490196f, 0f, 1f);
+        public static Color AnnounceTalkColor = new Color(1f, 0.7215686f, 0.3764706f, 1f);
+        public static Color ShoutColor = new Color(1f, 0.8117647f, 0.1607843f, 1f);
+        public static Color ShoutTalkColor = new Color(1f, 0.8901961f, 0.5254902f, 1f);
+        public static Color NoOneColor = new Color(0.3921569f, 0.5882353f, 0.7843137f, 1f);
+        public static Color NoOneTalkColor = new Color(0.6431373f, 0.7686275f, 0.8862745f, 1f);
         public static Color MutedColor = new Color(0.12f, 0.14f, 0.18f, 1f);
 
         public static float transitionDuration = 0.3f;
@@ -48,8 +56,12 @@ namespace Basis.Scripts.UI.NamePlate
         public static Color StaticDirectTalkColor;
         public static Color StaticThisPersonColor;
         public static Color StaticThisPersonTalkColor;
+        public static Color StaticAnnounceColor;
+        public static Color StaticAnnounceTalkColor;
         public static Color StaticShoutColor;
         public static Color StaticShoutTalkColor;
+        public static Color StaticNoOneColor;
+        public static Color StaticNoOneTalkColor;
         public static Color StaticMutedColor;
         public static float4 NormalColorFloat4;
 
@@ -85,6 +97,7 @@ namespace Basis.Scripts.UI.NamePlate
         public static bool NamePlateHoverMenuOnly = false;
         public static float NamePlateSize = 1f;
         public static float NamePlateTransparency = 0.45f;
+        public static float NamePlateSelectDistance = 5f;
         public static float ChatSize = 1f;
         // The chat bubble stacks on top of the name panel, so its clearance IS the panel's half
         // height — same constant, not a second copy of the number.
@@ -146,7 +159,7 @@ namespace Basis.Scripts.UI.NamePlate
 
             EnsureAssetsLoaded();
 
-            SelectedNamePlateMaterial = BasisDeviceManagement.IsMobileHardware()
+            SelectedNamePlateMaterial = BasisGpuDetection.IsMobileGpu
                 ? OpaqueNamePlateMaterial
                 : TransParentNamePlateMaterial;
 
@@ -158,6 +171,7 @@ namespace Basis.Scripts.UI.NamePlate
             NamePlateHoverMenuOnly = BasisSettingsDefaults.NPHoverMenuOnly.RawValue;
             NamePlateSize = BasisSettingsDefaults.NPSize.RawValue;
             NamePlateTransparency = BasisSettingsDefaults.NPTransparency.RawValue;
+            NamePlateSelectDistance = BasisSettingsDefaults.NPSelectDistance.RawValue;
             ChatSize = BasisSettingsDefaults.ChatSize.RawValue;
             lastMenuOpenState = BasisMainMenu.Instance != null;
 
@@ -195,6 +209,13 @@ namespace Basis.Scripts.UI.NamePlate
         /// One-time load of the prefab-replacement assets (materials + TMP baking object).
         /// Baker is parented under the BasisDeviceManagement root so it inherits the
         /// framework's lifetime instead of needing DontDestroyOnLoad.
+        /// The single activate/deactivate pair at the end is the ONLY time the baker is ever
+        /// activated: it runs TMP's Awake + OnEnable once, here, during device init. Bakes then
+        /// run through ForceMeshUpdate(ignoreActiveState: true) on the permanently inactive
+        /// object. Do not re-add a per-bake SetActive — GameObject.Activate takes the
+        /// PersistentManager lock, and a bake landing during an async bundle load (i.e. every
+        /// join, since the joining player's avatar is loading while their plate bakes) stalled
+        /// the main thread ~120ms inside TextMeshPro.OnEnable waiting on it.
         /// </summary>
         private static void EnsureAssetsLoaded()
         {
@@ -223,6 +244,9 @@ namespace Basis.Scripts.UI.NamePlate
                 Text.enableVertexGradient = false;
                 Text.textWrappingMode = TextWrappingModes.NoWrap;
                 Text.overflowMode = TextOverflowModes.Overflow;
+
+                bakingGO.SetActive(true);
+                bakingGO.SetActive(false);
             }
         }
 
@@ -383,8 +407,12 @@ namespace Basis.Scripts.UI.NamePlate
             StaticDirectTalkColor = new Color(DirectTalkColor.r, DirectTalkColor.g, DirectTalkColor.b, transparency);
             StaticThisPersonColor = new Color(ThisPersonColor.r, ThisPersonColor.g, ThisPersonColor.b, transparency);
             StaticThisPersonTalkColor = new Color(ThisPersonTalkColor.r, ThisPersonTalkColor.g, ThisPersonTalkColor.b, transparency);
+            StaticAnnounceColor = new Color(AnnounceColor.r, AnnounceColor.g, AnnounceColor.b, transparency);
+            StaticAnnounceTalkColor = new Color(AnnounceTalkColor.r, AnnounceTalkColor.g, AnnounceTalkColor.b, transparency);
             StaticShoutColor = new Color(ShoutColor.r, ShoutColor.g, ShoutColor.b, transparency);
             StaticShoutTalkColor = new Color(ShoutTalkColor.r, ShoutTalkColor.g, ShoutTalkColor.b, transparency);
+            StaticNoOneColor = new Color(NoOneColor.r, NoOneColor.g, NoOneColor.b, transparency);
+            StaticNoOneTalkColor = new Color(NoOneTalkColor.r, NoOneTalkColor.g, NoOneTalkColor.b, transparency);
             StaticMutedColor = new Color(MutedColor.r, MutedColor.g, MutedColor.b, transparency);
             NormalColorFloat4 = new float4(StaticNormalColor.r, StaticNormalColor.g, StaticNormalColor.b, StaticNormalColor.a);
         }
@@ -396,7 +424,9 @@ namespace Basis.Scripts.UI.NamePlate
                 case BasisTalkMode.Private: return StaticPrivateColor;
                 case BasisTalkMode.Direct: return StaticDirectColor;
                 case BasisTalkMode.ThisPerson: return StaticThisPersonColor;
+                case BasisTalkMode.Announce: return StaticAnnounceColor;
                 case BasisTalkMode.Shout: return StaticShoutColor;
+                case BasisTalkMode.NoOne: return StaticNoOneColor;
                 default: return StaticNormalColor;
             }
         }
@@ -408,7 +438,9 @@ namespace Basis.Scripts.UI.NamePlate
                 case BasisTalkMode.Private: return StaticPrivateTalkColor;
                 case BasisTalkMode.Direct: return StaticDirectTalkColor;
                 case BasisTalkMode.ThisPerson: return StaticThisPersonTalkColor;
+                case BasisTalkMode.Announce: return StaticAnnounceTalkColor;
                 case BasisTalkMode.Shout: return StaticShoutTalkColor;
+                case BasisTalkMode.NoOne: return StaticNoOneTalkColor;
                 default: return StaticIsTalkingColor;
             }
         }
@@ -455,17 +487,16 @@ namespace Basis.Scripts.UI.NamePlate
         }
 
         /// <summary>
-        /// Returns whether a given plate should currently be active, considering
-        /// the enabled toggle, menu-only mode, distance, and per-plate face visibility.
+        /// Returns whether a given plate should currently be active, considering distance and
+        /// per-plate face visibility, then either its name (enabled toggle, menu-only mode) or a
+        /// chat bubble it is showing.
         /// </summary>
         public static bool ShouldPlateBeActive(BasisRemoteNamePlate plate)
         {
-            if (!NamePlateEnabled) return false;
             if (!plate.IsVisible) return false;
             if (plate.BasisRemotePlayer != null && plate.BasisRemotePlayer.IsEffectivelyBlocked) return false;
             if (plate.BasisRemotePlayer != null && !plate.BasisRemotePlayer.InNamePlateRange) return false;
-            if (NamePlateMenuOnly && BasisMainMenu.Instance == null) return false;
-            return true;
+            return NamesVisible() || plate.HasActiveChatOverlay;
         }
 
         /// <summary>
@@ -501,6 +532,7 @@ namespace Basis.Scripts.UI.NamePlate
             NamePlateHoverMenuOnly = hoverMenuOnly;
             NamePlateSize = newSize;
             NamePlateTransparency = newTransparency;
+            NamePlateSelectDistance = BasisSettingsDefaults.NPSelectDistance.RawValue;
             ChatSize = BasisSettingsDefaults.ChatSize.RawValue;
 
             UpdateCachedColors(newTransparency);
@@ -519,8 +551,10 @@ namespace Basis.Scripts.UI.NamePlate
                 if (plate.Self != null)
                 {
                     plate.Self.localScale = scale;
+                    Basis.Scripts.BasisSdk.Interactions.BasisPhysicsSyncGate.MarkColliderMoved();
                 }
 
+                plate.InteractRange = NamePlateSelectDistance;
                 plate.ApplyTalkModeColors();
                 plate.RefreshChatLayout();
             }
@@ -580,6 +614,20 @@ namespace Basis.Scripts.UI.NamePlate
             }
         }
 
+        public static void RebakeNamePlate(BasisRemotePlayer remotePlayer)
+        {
+            if (remotePlayer == null) return;
+            var arr = plates;
+            int n = count;
+            for (int i = 0; i < n; i++)
+            {
+                BasisRemoteNamePlate plate = arr[i];
+                if (plate == null || plate.BasisRemotePlayer != remotePlayer) continue;
+                QueueTextBake(remotePlayer, plate);
+                return;
+            }
+        }
+
         public static void GenerateTextFactory(BasisRemotePlayer remotePlayer, BasisRemoteNamePlate namePlate)
         {
             // Both halves are required: stripping alone leaves TMP parsing what the strip missed,
@@ -594,15 +642,20 @@ namespace Basis.Scripts.UI.NamePlate
             }
             else
             {
-                BakeNameMesh(remotePlayer.DisplayName, namePlate.Filter, namePlate.Renderer);
+                // displayName, not DisplayName: the per-plate fallback must strip markup under the
+                // safe-names lock too, or a stripped-shader build renders the raw name.
+                BakeNameMesh(displayName, namePlate.Filter, namePlate.Renderer);
             }
         }
 
         /// <summary>
         /// Shared baking front-half: pushes the name through the TMP baker and computes the
         /// panel half-width plus the text submesh transform (horizontal flip, with a uniform
-        /// downscale folded in when the name exceeds MaxPlateHalfWidth). Leaves the baker active
-        /// so callers can read <see cref="TMPro.TMP_Text.textInfo"/>; callers deactivate it.
+        /// downscale folded in when the name exceeds MaxPlateHalfWidth). The baker stays inactive
+        /// throughout. TMP gates its Phase III vertex upload on IsActive(), so ForceMeshUpdate alone
+        /// lays the text out into textInfo but leaves every meshInfo Mesh empty — UpdateVertexData
+        /// performs that same upload unconditionally. Both calls are required; dropping the second
+        /// bakes empty text meshes and the merge job dies on a missing vertex attribute.
         /// </summary>
         private static bool PrepareBakedText(string displayName, out float halfWidth, out Matrix4x4 textTransform)
         {
@@ -610,10 +663,10 @@ namespace Basis.Scripts.UI.NamePlate
             textTransform = FlipX;
             if (Text == null) return false;
 
-            Text.gameObject.SetActive(true);
             Text.fontSize = BakeFontSize;
             Text.text = displayName;
-            Text.ForceMeshUpdate();
+            Text.ForceMeshUpdate(true);
+            Text.UpdateVertexData();
 
             const float horizontalPadding = 2f;
             Vector2 textSize = Text.GetRenderedValues(true);
@@ -679,7 +732,6 @@ namespace Basis.Scripts.UI.NamePlate
             textMeshes.Clear();
             textMaterials.Clear();
             BasisGlobalNamePlateRenderer.MarkDirty();
-            Text.gameObject.SetActive(false);
             return true;
         }
 
@@ -734,7 +786,6 @@ namespace Basis.Scripts.UI.NamePlate
             renderer.sharedMaterials = materials;
 
             Object.Destroy(plateMesh);
-            Text.gameObject.SetActive(false);
             return true;
         }
 
@@ -826,11 +877,11 @@ namespace Basis.Scripts.UI.NamePlate
 
             if (namePlate.ChatBubbleRenderer.sharedMaterial == null)
             {
-                namePlate.ChatBubbleRenderer.sharedMaterial = SelectedNamePlateMaterial;
+                namePlate.ChatBubbleRenderer.sharedMaterial = BasisNamePlateDepthMaterials.Surface(SelectedNamePlateMaterial);
             }
 
             float chatScale = NamePlateSize > 0.0001f ? (ChatSize / NamePlateSize) : ChatSize;
-            float localY = ChatNameClearance + ChatBubbleGap + (halfHeight * chatScale);
+            float localY = (namePlate.NameHidden ? -ChatNameClearance : ChatNameClearance + ChatBubbleGap) + (halfHeight * chatScale);
             ApplyChatObjectTransform(namePlate.ChatText.transform, chatScale, localY);
             ApplyChatObjectTransform(namePlate.ChatBubbleFilter.transform, chatScale, localY);
         }
@@ -857,13 +908,16 @@ namespace Basis.Scripts.UI.NamePlate
 
         private static readonly List<BasisRemoteNamePlate> pendingAdd = new(64);
         private static readonly List<BasisRemoteNamePlate> pendingRemove = new(64);
+        private static readonly List<BasisRemoteNamePlate> chatPlates = new(64);
+        // Plates showing the avatar-loading overlay, so the per-frame overlay ranking only visits them.
+        private static readonly List<BasisRemoteNamePlate> loadingPlates = new(64);
 
         // Job-visible mirror of each plate's pulse state, kept in lockstep with `plates`
         // (same indices, swap-back moves included). Written on state transitions via
         // SyncPlateJobState — never gathered per frame — so ScheduleSimulate is only a
         // Schedule call. Results computed by PlatePulseJob, applied in CompleteNamePlates.
-        private static NativeArray<PlateJobState> jobStates;
-        private static NativeArray<PlateOutput> results;
+        [NoAutoStaticsCleanup] private static NativeArray<PlateJobState> jobStates;
+        [NoAutoStaticsCleanup] private static NativeArray<PlateOutput> results;
         private static JobHandle pulseHandle;
         private static bool pulseScheduled;
 
@@ -883,6 +937,44 @@ namespace Basis.Scripts.UI.NamePlate
             if (UseGlobalNamePlateMesh) BasisGlobalNamePlateRenderer.MarkDirty();
         }
 
+        internal static void SetChatPlateRegistered(BasisRemoteNamePlate p, bool registered)
+        {
+            int index = p.ChatRegistryIndex;
+            if (registered)
+            {
+                if (index >= 0) return;
+                p.ChatRegistryIndex = chatPlates.Count;
+                chatPlates.Add(p);
+                return;
+            }
+            if (index < 0) return;
+            int last = chatPlates.Count - 1;
+            BasisRemoteNamePlate moved = chatPlates[last];
+            chatPlates[index] = moved;
+            moved.ChatRegistryIndex = index;
+            chatPlates.RemoveAt(last);
+            p.ChatRegistryIndex = -1;
+        }
+
+        internal static void SetLoadingPlateRegistered(BasisRemoteNamePlate p, bool registered)
+        {
+            int index = p.LoadingRegistryIndex;
+            if (registered)
+            {
+                if (index >= 0) return;
+                p.LoadingRegistryIndex = loadingPlates.Count;
+                loadingPlates.Add(p);
+                return;
+            }
+            if (index < 0) return;
+            int last = loadingPlates.Count - 1;
+            BasisRemoteNamePlate moved = loadingPlates[last];
+            loadingPlates[index] = moved;
+            moved.LoadingRegistryIndex = index;
+            loadingPlates.RemoveAt(last);
+            p.LoadingRegistryIndex = -1;
+        }
+
         public static void Dispose()
         {
             CompletePulseInFlight();
@@ -898,12 +990,23 @@ namespace Basis.Scripts.UI.NamePlate
             indexOf.Clear();
             pendingAdd.Clear();
             pendingRemove.Clear();
+            for (int i = 0; i < chatPlates.Count; i++)
+            {
+                if (chatPlates[i] != null) chatPlates[i].ChatRegistryIndex = -1;
+            }
+            chatPlates.Clear();
+            for (int i = 0; i < loadingPlates.Count; i++)
+            {
+                if (loadingPlates[i] != null) loadingPlates[i].LoadingRegistryIndex = -1;
+            }
+            loadingPlates.Clear();
             bakeQueue.Clear();
 
             if (jobStates.IsCreated) jobStates.Dispose();
             if (results.IsCreated) results.Dispose();
 
             BasisGlobalNamePlateRenderer.Dispose();
+            BasisNamePlateDepthMaterials.Dispose();
             if (PanelVertexColorMaterial != null)
             {
                 Object.Destroy(PanelVertexColorMaterial);
@@ -922,14 +1025,14 @@ namespace Basis.Scripts.UI.NamePlate
             ProcessBakeQueue();
 
             // CompleteNamePlates rebuilds the global merge from plates/count every frame even while
-            // disabled, so the registry must stay current regardless of ShouldRunJobs — otherwise
+            // disabled, so the registry must stay current regardless of NamesVisible — otherwise
             // plates that bake while nameplates are off never enter the merge and stay missing on re-enable.
             if (pendingAdd.Count > 0 || pendingRemove.Count > 0)
             {
                 ApplyPendingStructuralChanges();
             }
 
-            if (!ShouldRunJobs())
+            if (!NamesVisible())
             {
                 pulseComputed = false;
                 return;
@@ -938,7 +1041,7 @@ namespace Basis.Scripts.UI.NamePlate
             ScheduleSimulate(now, returnDelay, transitionDuration, NormalColorFloat4);
         }
 
-        private static bool ShouldRunJobs()
+        public static bool NamesVisible()
         {
             if (!NamePlateEnabled) return false;
             if (NamePlateMenuOnly && BasisMainMenu.Instance == null) return false;
@@ -987,6 +1090,7 @@ namespace Basis.Scripts.UI.NamePlate
             }
 
             float plateScale = PlateWorldScale();
+            BasisNamePlateDepthMaterials.UpdateDepthPull(plateScale);
             if (plateScale != lastPlateWorldScale)
             {
                 lastPlateWorldScale = plateScale;
@@ -999,6 +1103,7 @@ namespace Basis.Scripts.UI.NamePlate
                         var sp = scaleArr[i];
                         if (sp != null && sp.Self != null) sp.Self.localScale = scaleVec;
                     }
+                    Basis.Scripts.BasisSdk.Interactions.BasisPhysicsSyncGate.MarkColliderMoved();
                 }
             }
 
@@ -1016,36 +1121,69 @@ namespace Basis.Scripts.UI.NamePlate
             {
                 pulseComputed = false;
 
-                BasisNamePlateOverlayLimiter.BeginFrame();
-                var arr = plates;
-                for (int i = 0; i < count; i++)
+                // Only pulsing plates can have a non-zero job result (PlatePulseJob emits default
+                // for isPulsing == 0), and the job-state mirror is synced on every pulse transition,
+                // so the scan reads that native mirror and touches only the talking plates' objects.
+                unsafe
                 {
-                    var p = arr[i];
-
-                    // Mid-pulse audibility recheck lives here, not in the job — it touches Unity
-                    // audio components. If the player became inaudible (mute, block, out-of-range,
-                    // audio source unloaded, etc.) while a pulse was in flight, snap the plate back
-                    // to normal now instead of letting the hold+fade finish; overrides job output.
-                    if (p.GetIsPulsingForJob() && !p.CanCurrentlyBeHeard())
+                    PlateJobState* states = (PlateJobState*)jobStates.GetUnsafeReadOnlyPtr();
+                    PlateOutput* outputs = (PlateOutput*)results.GetUnsafeReadOnlyPtr();
+                    var arr = plates;
+                    for (int i = 0; i < count; i++)
                     {
-                        float4 rc = p.GetRestingColorFloat4ForJob();
-                        p.ApplyColorFromJob(new Color(rc.x, rc.y, rc.z, rc.w));
-                        p.StopPulseFromJob();
-                    }
-                    else
-                    {
-                        PlateOutput o = results[i];
+                        if (states[i].isPulsing == 0) continue;
+                        var p = arr[i];
 
-                        if (o.stopPulsing != 0)
-                            p.StopPulseFromJob();
-
-                        if (o.hasChange != 0)
+                        // Mid-pulse audibility recheck lives here, not in the job — it touches Unity
+                        // audio components. If the player became inaudible (mute, block, out-of-range,
+                        // audio source unloaded, etc.) while a pulse was in flight, snap the plate back
+                        // to normal now instead of letting the hold+fade finish; overrides job output.
+                        if (p.GetIsPulsingForJob() && !p.CanCurrentlyBeHeard())
                         {
-                            float4 c = o.color;
-                            p.ApplyColorFromJob(new Color(c.x, c.y, c.z, c.w));
+                            float4 rc = p.GetRestingColorFloat4ForJob();
+                            p.ApplyColorFromJob(new Color(rc.x, rc.y, rc.z, rc.w));
+                            p.StopPulseFromJob();
+                        }
+                        else
+                        {
+                            PlateOutput o = outputs[i];
+
+                            if (o.stopPulsing != 0)
+                                p.StopPulseFromJob();
+
+                            if (o.hasChange != 0)
+                            {
+                                float4 c = o.color;
+                                p.ApplyColorFromJob(new Color(c.x, c.y, c.z, c.w));
+                            }
                         }
                     }
+                }
 
+                BasisNamePlateOverlayLimiter.BeginFrame();
+                // Reverse: UpdateChatTimeout can unregister (swap-back) the current entry.
+                for (int i = chatPlates.Count - 1; i >= 0; i--)
+                {
+                    var p = chatPlates[i];
+                    if (p.RegistryIndex < 0) continue;
+                    p.UpdateChatTimeout(now);
+                    p.RefreshTypingIndicatorAnimation(now);
+                    BasisNamePlateOverlayLimiter.ConsiderChat(p);
+                }
+                for (int i = 0; i < loadingPlates.Count; i++)
+                {
+                    var p = loadingPlates[i];
+                    if (p.RegistryIndex < 0) continue;
+                    BasisNamePlateOverlayLimiter.ConsiderLoading(p);
+                }
+                BasisNamePlateOverlayLimiter.Apply(Basis.Scripts.Drivers.BasisLocalCameraDriver.Position);
+            }
+            else if (chatPlates.Count != 0)
+            {
+                BasisNamePlateOverlayLimiter.BeginFrame();
+                for (int i = chatPlates.Count - 1; i >= 0; i--)
+                {
+                    var p = chatPlates[i];
                     p.UpdateChatTimeout(now);
                     p.RefreshTypingIndicatorAnimation(now);
                     BasisNamePlateOverlayLimiter.Consider(p);

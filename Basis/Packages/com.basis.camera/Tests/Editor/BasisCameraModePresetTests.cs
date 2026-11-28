@@ -1,4 +1,5 @@
 using NUnit.Framework;
+using Basis.Cinematics;
 using UnityEngine;
 using CameraPinSpace = BasisHandHeldCameraInteractable.CameraPinSpace;
 
@@ -20,12 +21,21 @@ namespace Basis.Tests.Camera
         private GameObject _go;
         private BasisHandHeldCamera _camera;
 
+        // Every mode that can be applied, which is the whole table bar Custom. The four camera
+        // kinds are in here for the same reason the four placement modes are: they go through the
+        // same apply and the same match, and on this fixture — no capture camera, no volume profile
+        // — the only thing that tells one kind from another is the body each hands out. That is
+        // what makes them worth having here rather than only in the body's own tests.
         private static readonly BasisCameraMode[] Presets =
         {
             BasisCameraMode.Photo,
             BasisCameraMode.FlyingPuck,
             BasisCameraMode.FollowMe,
             BasisCameraMode.Cinematic,
+            BasisCameraMode.Disposable,
+            BasisCameraMode.Instant,
+            BasisCameraMode.Camcorder,
+            BasisCameraMode.Security,
         };
 
         [SetUp]
@@ -91,7 +101,7 @@ namespace Basis.Tests.Camera
         {
             _camera.ApplyCameraMode(BasisCameraMode.FollowMe);
 
-            _camera.autoFollowPlayspace = !_camera.autoFollowPlayspace;
+            _camera.subjectSettings.anchorToBody = !_camera.subjectSettings.anchorToBody;
 
             Assert.That(_camera.RefreshCameraMode(), Is.True, "The drift should have been noticed.");
             Assert.That(_camera.CameraMode, Is.EqualTo(BasisCameraMode.Custom));
@@ -102,7 +112,7 @@ namespace Basis.Tests.Camera
         {
             _camera.ApplyCameraMode(BasisCameraMode.FollowMe);
 
-            _camera.SetAutoFollowEnabled(false);
+            _camera.SetPositionModifier(BasisCameraPositionModifier.FreeFly);
             _camera.RefreshCameraMode();
 
             // Where it lands is deliberately not asserted. Switching follow off also hands the
@@ -110,7 +120,7 @@ namespace Basis.Tests.Camera
             // leftover Follow Me optics put it on Custom — but this fixture has neither, so by
             // every measure that remains it is genuinely a Photo camera and says so. Both are
             // right; what matters is that it stops claiming to be following you when it is not.
-            Assert.That(_camera.autoFollowEnabled, Is.False);
+            Assert.That(_camera.Modifiers.DrivesPosition, Is.False);
             Assert.That(_camera.CameraMode, Is.Not.EqualTo(BasisCameraMode.FollowMe),
                 "Follow being armed is what Follow Me is, so switching it off cannot still be Follow Me.");
         }
@@ -120,8 +130,8 @@ namespace Basis.Tests.Camera
         {
             _camera.ApplyCameraMode(BasisCameraMode.Photo);
 
-            // The follow aim height is not in any preset — the modes leave it to the user.
-            _camera.autoFollowLookAtHeightOffset = 0.42f;
+            // The aim height is not in any preset — the modes leave it to the user.
+            _camera.subjectSettings.aimHeightOffset = 0.42f;
 
             Assert.That(_camera.RefreshCameraMode(), Is.False);
             Assert.That(_camera.CameraMode, Is.EqualTo(BasisCameraMode.Photo),
@@ -131,23 +141,23 @@ namespace Basis.Tests.Camera
         [Test]
         public void AModeThatGreysOutFollow_LeavesTheUsersFramingAlone()
         {
-            // Photo, Flying Puck and Cinematic all colour the Follow section as doing nothing.
+            // Photo and Flying Puck colour the position section as doing nothing.
             // A mode that greys a section out must not quietly reset the values inside it, or the
             // user's framing is gone the next time they come back to Follow Me.
             _camera.ApplyCameraMode(BasisCameraMode.FollowMe);
             Vector3 framing = new Vector3(1.25f, 0.6f, 2.4f);
-            _camera.autoFollowPositionOffset = framing;
-            _camera.autoFollowLookAtHeightOffset = -0.3f;
+            _camera.Modifiers.follow.positionOffset = framing;
+            _camera.subjectSettings.aimHeightOffset = -0.3f;
 
             foreach (BasisCameraMode mode in new[]
-                     { BasisCameraMode.Photo, BasisCameraMode.FlyingPuck, BasisCameraMode.Cinematic })
+                     { BasisCameraMode.Photo, BasisCameraMode.FlyingPuck })
             {
                 _camera.ApplyCameraMode(mode);
 
-                Assert.That(_camera.autoFollowPositionOffset, Is.EqualTo(framing),
-                    $"{mode} greys out Follow but reset the follow offset.");
-                Assert.That(_camera.autoFollowLookAtHeightOffset, Is.EqualTo(-0.3f).Within(1e-4f),
-                    $"{mode} greys out Follow but reset the aim height.");
+                Assert.That(_camera.Modifiers.follow.positionOffset, Is.EqualTo(framing),
+                    $"{mode} greys out the position slot but reset the follow offset.");
+                Assert.That(_camera.subjectSettings.aimHeightOffset, Is.EqualTo(-0.3f).Within(1e-4f),
+                    $"{mode} greys out the position slot but reset the aim height.");
             }
         }
 
@@ -156,12 +166,12 @@ namespace Basis.Tests.Camera
         {
             _camera.ApplyCameraMode(BasisCameraMode.Photo);
 
-            _camera.autoFollowPlayspace = !_camera.autoFollowPlayspace;
-            _camera.autoFollowPositionOffset = new Vector3(3f, 2f, 1f);
+            _camera.subjectSettings.anchorToBody = !_camera.subjectSettings.anchorToBody;
+            _camera.Modifiers.follow.positionOffset = new Vector3(3f, 2f, 1f);
 
             Assert.That(_camera.RefreshCameraMode(), Is.False);
             Assert.That(_camera.CameraMode, Is.EqualTo(BasisCameraMode.Photo),
-                "Photo does not run follow, so follow's settings cannot take it out of Photo.");
+                "Photo fits no position modifier, so follow's settings cannot take it out of Photo.");
         }
 
         [Test]
@@ -193,6 +203,57 @@ namespace Basis.Tests.Camera
             Assert.That(_camera.CameraMode, Is.EqualTo(BasisCameraMode.Photo));
         }
 
+        // ---- What drifted, rather than that something did -------------------------------------
+
+        [Test]
+        public void TheComparison_NamesTheValueThatMovedAndNothingElse()
+        {
+            _camera.ApplyCameraMode(BasisCameraMode.FollowMe);
+            _camera.subjectSettings.anchorToBody = !_camera.subjectSettings.anchorToBody;
+
+            BasisCameraPresetDiff diff = _camera.CompareToMode(BasisCameraMode.FollowMe);
+
+            Assert.That(diff.Compared, Is.True);
+            Assert.That(diff.Differs(BasisCameraPresetField.AnchorToBody), Is.True);
+            Assert.That(diff.Differs(BasisCameraPresetField.PositionModifier), Is.False,
+                "Nothing else was touched, so nothing else may be reported as changed.");
+            Assert.That(diff.Matches, Is.False);
+        }
+
+        [Test]
+        public void ComparedMode_OutlivesTheDropToCustom()
+        {
+            // The whole point of holding it: once the label says Custom it can no longer say what
+            // the camera has left, and that is exactly when the question gets asked.
+            _camera.ApplyCameraMode(BasisCameraMode.FollowMe);
+            _camera.subjectSettings.anchorToBody = !_camera.subjectSettings.anchorToBody;
+            _camera.RefreshCameraMode();
+
+            Assert.That(_camera.CameraMode, Is.EqualTo(BasisCameraMode.Custom));
+            Assert.That(_camera.ComparedMode, Is.EqualTo(BasisCameraMode.FollowMe));
+        }
+
+        [Test]
+        public void ComparedMode_FollowsACameraBackOntoAPreset()
+        {
+            _camera.ApplyCameraMode(BasisCameraMode.FollowMe);
+            _camera.ApplyCameraMode(BasisCameraMode.Photo);
+            _camera.RefreshCameraMode();
+
+            Assert.That(_camera.ComparedMode, Is.EqualTo(BasisCameraMode.Photo));
+        }
+
+        [Test]
+        public void ComparingAgainstCustom_ReportsNeitherAMatchNorAChange()
+        {
+            BasisCameraPresetDiff diff = _camera.CompareToMode(BasisCameraMode.Custom);
+
+            Assert.That(diff.Compared, Is.False);
+            Assert.That(diff.Matches, Is.False, "There was no preset to match.");
+            Assert.That(diff.HasChanges, Is.False, "And so nothing that could have changed.");
+            Assert.That(diff.Differs(BasisCameraPresetField.Body), Is.False);
+        }
+
         // ---- Mode swapping ------------------------------------------------------------------
 
         [Test]
@@ -220,10 +281,15 @@ namespace Basis.Tests.Camera
             _camera.ApplyCameraMode(BasisCameraMode.FollowMe);
             _camera.ApplyCameraMode(BasisCameraMode.Cinematic);
 
-            Assert.That(_camera.autoFollowEnabled, Is.False, "The rig cannot share the camera with follow.");
-            Assert.That(_camera.cinematicEnabled, Is.True);
+            // Following and composing are no longer rival modes: Cinematic is Follow Subject in
+            // the position slot with Compose in the rotation slot, which is the coupling the
+            // modifier slots were introduced to remove.
+            Assert.That(_camera.Modifiers.positionModifier,
+                Is.EqualTo(BasisCameraPositionModifier.FollowSubject));
+            Assert.That(_camera.Modifiers.rotationModifier,
+                Is.EqualTo(BasisCameraRotationModifier.Compose));
             Assert.That(_camera.PinSpace, Is.EqualTo(CameraPinSpace.WorldSpace),
-                "Disarming follow must not drag the camera back to the hand the rig just took it from.");
+                "Swapping modes must not drag the camera back to the hand.");
         }
 
         [Test]
@@ -232,8 +298,7 @@ namespace Basis.Tests.Camera
             _camera.ApplyCameraMode(BasisCameraMode.Cinematic);
             _camera.ApplyCameraMode(BasisCameraMode.Photo);
 
-            Assert.That(_camera.cinematicEnabled, Is.False);
-            Assert.That(_camera.autoFollowEnabled, Is.False);
+            Assert.That(_camera.Modifiers.DrivesAnything, Is.False);
             Assert.That(_camera.PinSpace, Is.EqualTo(CameraPinSpace.HandHeld));
         }
 
@@ -256,15 +321,15 @@ namespace Basis.Tests.Camera
         public void ApplyingCustom_ChangesNothingButTheLabel()
         {
             _camera.ApplyCameraMode(BasisCameraMode.FollowMe);
-            bool followBefore = _camera.autoFollowEnabled;
-            Vector3 offsetBefore = _camera.autoFollowPositionOffset;
+            bool followBefore = _camera.Modifiers.DrivesPosition;
+            Vector3 offsetBefore = _camera.Modifiers.follow.positionOffset;
 
             _camera.ApplyCameraMode(BasisCameraMode.Custom);
 
             Assert.That(_camera.CameraMode, Is.EqualTo(BasisCameraMode.Custom));
-            Assert.That(_camera.autoFollowEnabled, Is.EqualTo(followBefore),
+            Assert.That(_camera.Modifiers.DrivesPosition, Is.EqualTo(followBefore),
                 "Custom has no preset to apply, so it must not disturb the camera.");
-            Assert.That(_camera.autoFollowPositionOffset, Is.EqualTo(offsetBefore));
+            Assert.That(_camera.Modifiers.follow.positionOffset, Is.EqualTo(offsetBefore));
         }
 
         [Test]
@@ -278,23 +343,28 @@ namespace Basis.Tests.Camera
         // ---- Restoring a saved mode ---------------------------------------------------------
 
         [Test]
-        public void RestoringAMode_ReArmsFlightWithoutOverwritingLoadedSettings()
+        public void RestoringAMode_ReArmsOnlyThePin()
         {
-            // A settings file carries every value a preset writes EXCEPT whether follow and the
-            // rig are armed and where the camera is pinned. Restore therefore has to re-arm those
-            // three and touch nothing else — re-applying the whole preset would overwrite the
-            // values the load had just finished restoring with the preset's own.
-            _camera.autoFollowPositionOffset = new Vector3(1.25f, 0.6f, 2.4f);
+            // Where the camera is pinned is the one thing a settings file still cannot carry, so it
+            // is the whole of what a restore re-arms. The modifier stack IS saved, so re-running
+            // the preset here would overwrite the values the load had only just finished restoring.
+            _camera.Modifiers.positionModifier = BasisCameraPositionModifier.Orbit;
+            _camera.Modifiers.rotationModifier = BasisCameraRotationModifier.Compose;
+            _camera.Modifiers.follow.positionOffset = new Vector3(1.25f, 0.6f, 2.4f);
             _camera.autoFocusFollowSubject = true;
             _camera.useAutoLeveling = true;
             _camera.capture360Enabled = true;
 
             _camera.RestoreCameraModeForTest(BasisCameraMode.FollowMe);
 
-            Assert.That(_camera.autoFollowEnabled, Is.True, "Flight must come back, per the saved mode.");
-            Assert.That(_camera.PinSpace, Is.EqualTo(CameraPinSpace.WorldSpace));
+            Assert.That(_camera.PinSpace, Is.EqualTo(CameraPinSpace.WorldSpace),
+                "The pin is the one thing the file could not carry, so it has to come back.");
 
-            Assert.That(_camera.autoFollowPositionOffset, Is.EqualTo(new Vector3(1.25f, 0.6f, 2.4f)),
+            Assert.That(_camera.Modifiers.positionModifier, Is.EqualTo(BasisCameraPositionModifier.Orbit),
+                "The loaded position modifier was overwritten by the preset's.");
+            Assert.That(_camera.Modifiers.rotationModifier, Is.EqualTo(BasisCameraRotationModifier.Compose),
+                "The loaded rotation modifier was overwritten by the preset's.");
+            Assert.That(_camera.Modifiers.follow.positionOffset, Is.EqualTo(new Vector3(1.25f, 0.6f, 2.4f)),
                 "The loaded follow offset was overwritten by the preset's.");
             Assert.That(_camera.useAutoLeveling, Is.True, "The loaded auto-level was overwritten.");
             Assert.That(_camera.capture360Enabled, Is.True, "The loaded 360 toggle was overwritten.");
@@ -340,7 +410,7 @@ namespace Basis.Tests.Camera
         }
 
         [Test]
-        public void EveryModeDescribesEverySection()
+        public void EveryModeHasADescriptor()
         {
             foreach (BasisCameraMode mode in System.Enum.GetValues(typeof(BasisCameraMode)))
             {
@@ -348,142 +418,19 @@ namespace Basis.Tests.Camera
                 Assert.That(descriptor.Mode, Is.EqualTo(mode), $"Get({mode}) returned the wrong descriptor.");
                 Assert.That(descriptor.TitleKey, Is.Not.Null.And.Not.Empty);
                 Assert.That(descriptor.DescriptionKey, Is.Not.Null.And.Not.Empty);
-
-                foreach (BasisCameraPanelSection section in System.Enum.GetValues(typeof(BasisCameraPanelSection)))
-                {
-                    // Reading a role must never throw or fall off the end of the table — a section
-                    // added later has to arrive as Available rather than as an exception.
-                    Assert.That(System.Enum.IsDefined(typeof(BasisCameraSectionRole), descriptor.RoleOf(section)),
-                        Is.True, $"{mode}/{section} has no valid role.");
-                }
             }
         }
 
         [Test]
-        public void CustomClaimsNothing()
+        public void AModeThatFilmsSomebodyBringsASubjectWithIt()
         {
-            BasisCameraModeDescriptor custom = BasisCameraModes.Get(BasisCameraMode.Custom);
+            _camera.SetSubjectModifier(BasisCameraSubjectModifier.None);
 
-            foreach (BasisCameraPanelSection section in System.Enum.GetValues(typeof(BasisCameraPanelSection)))
-            {
-                Assert.That(custom.RoleOf(section), Is.EqualTo(BasisCameraSectionRole.Available),
-                    $"Custom drives nothing and disables nothing, but claims {section}.");
-            }
+            _camera.ApplyCameraMode(BasisCameraMode.FollowMe);
+
+            Assert.That(_camera.Modifiers.subject.modifier, Is.EqualTo(BasisCameraSubjectModifier.FollowPlayer),
+                "Follow Me with nobody selected would otherwise sanitize itself back to a free camera.");
+            Assert.That(_camera.Modifiers.DrivesPosition, Is.True);
         }
-
-        [Test]
-        public void EveryPresetDrivesAndDisablesSomething()
-        {
-            // A mode that colours nothing tells the user nothing, which defeats the point.
-            foreach (BasisCameraMode mode in Presets)
-            {
-                BasisCameraModeDescriptor descriptor = BasisCameraModes.Get(mode);
-                int driven = 0;
-                int inactive = 0;
-
-                foreach (BasisCameraPanelSection section in System.Enum.GetValues(typeof(BasisCameraPanelSection)))
-                {
-                    if (descriptor.RoleOf(section) == BasisCameraSectionRole.Driven) driven++;
-                    if (descriptor.RoleOf(section) == BasisCameraSectionRole.Inactive) inactive++;
-                }
-
-                Assert.That(driven, Is.GreaterThan(0), $"{mode} drives no section.");
-                Assert.That(inactive, Is.GreaterThan(0), $"{mode} switches nothing off.");
-            }
-        }
-
-        // ---- Tinting ------------------------------------------------------------------------
-
-        [Test]
-        public void TintsForTheThreeRolesAreVisiblyDifferent()
-        {
-            Color baseline = new Color(0.15f, 0.15f, 0.18f, 0.85f);
-            const BasisCameraMode mode = BasisCameraMode.Cinematic;
-
-            // Cinematic drives the shot rig, leaves colour alone, and switches follow off.
-            Color driven = BasisCameraModes.TintFor(mode, BasisCameraPanelSection.Cinematic, baseline);
-            Color available = BasisCameraModes.TintFor(mode, BasisCameraPanelSection.Colour, baseline);
-            Color inactive = BasisCameraModes.TintFor(mode, BasisCameraPanelSection.Follow, baseline);
-
-            Assert.That(Distance(driven, available), Is.GreaterThan(0.05f), "Driven is not distinct from available.");
-            Assert.That(Distance(driven, inactive), Is.GreaterThan(0.05f), "Driven is not distinct from inactive.");
-            Assert.That(Distance(available, inactive), Is.GreaterThan(0.02f), "Available is not distinct from inactive.");
-        }
-
-        [Test]
-        public void TintingPreservesTheCardsOwnTranslucency()
-        {
-            // The alpha is the palette's, not the mode's: overwriting it would make a tinted panel
-            // sit differently against the menu behind it than an untinted one.
-            Color baseline = new Color(0.15f, 0.15f, 0.18f, 0.85f);
-
-            foreach (BasisCameraMode mode in System.Enum.GetValues(typeof(BasisCameraMode)))
-            {
-                foreach (BasisCameraPanelSection section in System.Enum.GetValues(typeof(BasisCameraPanelSection)))
-                {
-                    Color tinted = BasisCameraModes.TintFor(mode, section, baseline);
-                    bool inactive = BasisCameraModes.RoleOf(mode, section) == BasisCameraSectionRole.Inactive;
-
-                    // Inactive deliberately fades as well as darkens; everything else keeps alpha.
-                    if (inactive)
-                    {
-                        Assert.That(tinted.a, Is.LessThan(baseline.a), $"{mode}/{section} should fade.");
-                        Assert.That(tinted.a, Is.GreaterThan(0f), $"{mode}/{section} faded to nothing.");
-                    }
-                    else
-                    {
-                        Assert.That(tinted.a, Is.EqualTo(baseline.a).Within(0.0001f),
-                            $"{mode}/{section} changed the card's alpha.");
-                    }
-                }
-            }
-        }
-
-        [Test]
-        public void InactiveSectionsGoDarkerRatherThanMoreColourful()
-        {
-            Color baseline = new Color(0.30f, 0.30f, 0.34f, 0.85f);
-            Color inactive = BasisCameraModes.TintFor(
-                BasisCameraMode.FlyingPuck, BasisCameraPanelSection.Dolly, baseline);
-
-            Assert.That(Luminance(inactive), Is.LessThan(Luminance(baseline)),
-                "'Does nothing here' has to read as switched off, which more colour cannot say.");
-        }
-
-        [Test]
-        public void TintingIsStableUnderRepetition()
-        {
-            // The panel re-asserts tints every tick against the palette's colour, so the same
-            // input must always produce the same output — otherwise a section would creep.
-            Color baseline = new Color(0.15f, 0.15f, 0.18f, 0.85f);
-            Color first = BasisCameraModes.TintFor(BasisCameraMode.Photo, BasisCameraPanelSection.Lens, baseline);
-
-            for (int Index = 0; Index < 5; Index++)
-            {
-                Color again = BasisCameraModes.TintFor(BasisCameraMode.Photo, BasisCameraPanelSection.Lens, baseline);
-                Assert.That(Distance(again, first), Is.LessThan(0.0001f));
-            }
-        }
-
-        [Test]
-        public void EveryModeHasItsOwnColour()
-        {
-            BasisCameraMode[] all = BasisCameraModes.Ordered;
-            for (int a = 0; a < all.Length; a++)
-            {
-                for (int b = a + 1; b < all.Length; b++)
-                {
-                    Color first = BasisCameraModes.Get(all[a]).Tint;
-                    Color second = BasisCameraModes.Get(all[b]).Tint;
-                    Assert.That(Distance(first, second), Is.GreaterThan(0.1f),
-                        $"{all[a]} and {all[b]} are too close to tell apart.");
-                }
-            }
-        }
-
-        private static float Distance(Color a, Color b) =>
-            Mathf.Abs(a.r - b.r) + Mathf.Abs(a.g - b.g) + Mathf.Abs(a.b - b.b);
-
-        private static float Luminance(Color c) => (0.2126f * c.r) + (0.7152f * c.g) + (0.0722f * c.b);
     }
 }

@@ -11,6 +11,7 @@ namespace HVR.Basis.Comms
         private bool _active;
 
         public BasisEyeSource Source => BasisEyeSource.Osc;
+        public string DisplayName => "OSC";
         public bool IsActive => _active;
 
         public void SetActive(bool active) => _active = active;
@@ -36,9 +37,12 @@ namespace HVR.Basis.Comms
             data.RightAngles = _rightAngles;
             data.HasPerEyeAngles = true;
 
-            data.LeftOpenness = 1f;
-            data.RightOpenness = 1f;
-            data.HasOpenness = true;
+            if (OSCAcquisitionServer.OscEyeLidsValid)
+            {
+                data.LeftOpenness = 1f;
+                data.RightOpenness = 1f;
+                data.HasOpenness = true;
+            }
 
             return true;
         }

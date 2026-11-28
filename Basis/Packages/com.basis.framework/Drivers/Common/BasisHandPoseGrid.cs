@@ -1,7 +1,9 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Scripts.Common;
 using Basis.Scripts.Player;
 using System;
 using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
 using Unity.Mathematics;
 using UnityEngine;
 
@@ -65,6 +67,7 @@ namespace Basis.Scripts.Drivers
     /// The grid is a property of the AVATAR ASSET, not of the player wearing it, so it is interned
     /// through BasisAvatarModelCache: a crowd in matching avatars bakes once.
     /// </summary>
+    [NoAutoStaticsCleanup]
     public sealed class BasisHandPoseGrid : IDisposable
     {
         public const int FingerCount = 10;
@@ -80,6 +83,18 @@ namespace Basis.Scripts.Drivers
         public float Increment = DefaultIncrement;
 
         /// <summary>
+        /// False while <see cref="Cells"/> is a VIEW of the shared array owned by
+        /// <see cref="BasisAvatarModelCache"/>, which is the normal state for everyone but the
+        /// first wearer of an avatar. Only a grid that baked its own cells and never published
+        /// them frees anything.
+        /// <para>Each restore used to allocate a fresh 207 KB Persistent array and rebuild all
+        /// 13,230 quaternions element by element out of a float[] — per remote player, per avatar
+        /// swap, for bytes identical across everyone in the same avatar. Nothing writes cells
+        /// after the bake (every consumer only samples), so the copy bought nothing.</para>
+        /// </summary>
+        public bool OwnsCells { get; private set; }
+
+        /// <summary>
         /// True only for a grid that is actually samplable. The array being allocated is not enough:
         /// a zero-length or single-column grid reports IsCreated on the NativeArray while every
         /// sample indexes out of bounds, and the sampler's clamp range (0 .. gridWidth - 2) inverts
@@ -91,10 +106,42 @@ namespace Basis.Scripts.Drivers
 
         public void Dispose()
         {
-            if (Cells.IsCreated) Cells.Dispose();
+            if (OwnsCells && Cells.IsCreated)
+            {
+                Cells.Dispose();
+            }
+            // Cleared even for a view: the shared array outlives us, and leaving the handle
+            // behind would let a torn-down driver keep sampling a grid it no longer holds.
+            Cells = default;
+            OwnsCells = false;
             GridWidth = 0;
             GridHeight = 0;
             FingerStride = 0;
+        }
+
+        /// <summary>
+        /// Teardown for a driver that is going away: frees cells this grid OWNS and leaves a
+        /// shared view completely alone.
+        /// </summary>
+        /// <remarks>
+        /// Deliberately does NOT clear a view the way <see cref="Dispose"/> does. The parallel
+        /// network compute samples this grid from worker threads and is only guaranteed joined at
+        /// a few points in the frame; nulling <see cref="Cells"/> from a teardown that can run
+        /// outside those windows is a torn read. Leaving the view costs nothing — the shared
+        /// buffer outlives the cache entry by design, and a destroyed player is off the receiver
+        /// snapshot so nothing samples it again.
+        /// </remarks>
+        public void DisposeOwnedOnly()
+        {
+            if (OwnsCells && Cells.IsCreated)
+            {
+                Cells.Dispose();
+                Cells = default;
+                OwnsCells = false;
+                GridWidth = 0;
+                GridHeight = 0;
+                FingerStride = 0;
+            }
         }
 
         public quaternion SampleJoint(int fingerIndex, int jointIndex, float2 percentage)
@@ -145,16 +192,18 @@ namespace Basis.Scripts.Drivers
 
             if (key != EntityId.None)
             {
-                var entry = BasisAvatarModelCache.GetOrCreate(key);
-                entry.HandPoseGrid = new BasisAvatarModelCache.HandPoseGridData
+                var entry = BasisAvatarModelCache.GetOrCreate(key, animator.avatar);
+                if (entry.HandPoseGrid != null)
                 {
-                    NativeGridSnapshot = target.ToSnapshot(),
-                    GridWidth = target.GridWidth,
-                    GridHeight = target.GridHeight,
-                    FingerStride = target.FingerStride,
-                    TotalElements = target.Cells.Length,
-                    Increment = target.Increment,
-
+                    // Someone else baked this same avatar while we were in TryBake. Publishing over
+                    // them would orphan their array with our view still pointing at it, so drop the
+                    // duplicate bake and share what is already there.
+                    target.Dispose();
+                    target.RestoreFrom(entry.HandPoseGrid);
+                    return target.IsCreated;
+                }
+                var data = new BasisAvatarModelCache.HandPoseGridData
+                {
                     LeftThumb = bake.LeftThumb,
                     LeftIndex = bake.LeftIndex,
                     LeftMiddle = bake.LeftMiddle,
@@ -168,6 +217,8 @@ namespace Basis.Scripts.Drivers
 
                     InitialPose = bake.RestPose,
                 };
+                target.PublishCellsTo(data);
+                entry.HandPoseGrid = data;
             }
             return target.IsCreated;
         }
@@ -204,6 +255,10 @@ namespace Basis.Scripts.Drivers
         //  Cache round-trip
         // ────────────────────────────────────────────────────────────
 
+        /// <summary>
+        /// Points this grid at the cache entry's shared cells. No allocation and no copy — see
+        /// <see cref="OwnsCells"/>.
+        /// </summary>
         public void RestoreFrom(BasisAvatarModelCache.HandPoseGridData cached)
         {
             Dispose();
@@ -213,29 +268,23 @@ namespace Basis.Scripts.Drivers
             FingerStride = cached.FingerStride;
             Increment = cached.Increment > 0f ? cached.Increment : DefaultIncrement;
 
-            Cells = new NativeArray<quaternion>(cached.TotalElements, Allocator.Persistent);
-            float[] snapshot = cached.NativeGridSnapshot;
-            for (int i = 0; i < cached.TotalElements; i++)
-            {
-                int b = i * 4;
-                Cells[i] = new quaternion(snapshot[b], snapshot[b + 1], snapshot[b + 2], snapshot[b + 3]);
-            }
+            Cells = cached.SharedCells;
         }
 
-        public float[] ToSnapshot()
+        /// <summary>
+        /// Hands the freshly baked cells to <paramref name="destination"/> and demotes this grid to
+        /// a view of them. Call only with a destination that is about to be stored in
+        /// <see cref="BasisAvatarModelCache"/>, which takes over freeing them.
+        /// </summary>
+        public void PublishCellsTo(BasisAvatarModelCache.HandPoseGridData destination)
         {
-            int total = Cells.Length;
-            float[] snapshot = new float[total * 4];
-            for (int i = 0; i < total; i++)
-            {
-                quaternion q = Cells[i];
-                int b = i * 4;
-                snapshot[b] = q.value.x;
-                snapshot[b + 1] = q.value.y;
-                snapshot[b + 2] = q.value.z;
-                snapshot[b + 3] = q.value.w;
-            }
-            return snapshot;
+            destination.SharedCells = Cells;
+            destination.GridWidth = GridWidth;
+            destination.GridHeight = GridHeight;
+            destination.FingerStride = FingerStride;
+            destination.TotalElements = Cells.IsCreated ? Cells.Length : 0;
+            destination.Increment = Increment;
+            OwnsCells = false;
         }
 
         // ────────────────────────────────────────────────────────────
@@ -256,10 +305,38 @@ namespace Basis.Scripts.Drivers
         const int MuscleLeftThumb = 55;
 
         /// <summary>
+        /// The thirty finger bones in the order the grid indexes them — finger*3 + joint, left
+        /// thumb through right little, proximal/intermediate/distal.
+        /// </summary>
+        static readonly HumanBodyBones[] FingerBones =
+        {
+            HumanBodyBones.LeftThumbProximal, HumanBodyBones.LeftThumbIntermediate, HumanBodyBones.LeftThumbDistal,
+            HumanBodyBones.LeftIndexProximal, HumanBodyBones.LeftIndexIntermediate, HumanBodyBones.LeftIndexDistal,
+            HumanBodyBones.LeftMiddleProximal, HumanBodyBones.LeftMiddleIntermediate, HumanBodyBones.LeftMiddleDistal,
+            HumanBodyBones.LeftRingProximal, HumanBodyBones.LeftRingIntermediate, HumanBodyBones.LeftRingDistal,
+            HumanBodyBones.LeftLittleProximal, HumanBodyBones.LeftLittleIntermediate, HumanBodyBones.LeftLittleDistal,
+            HumanBodyBones.RightThumbProximal, HumanBodyBones.RightThumbIntermediate, HumanBodyBones.RightThumbDistal,
+            HumanBodyBones.RightIndexProximal, HumanBodyBones.RightIndexIntermediate, HumanBodyBones.RightIndexDistal,
+            HumanBodyBones.RightMiddleProximal, HumanBodyBones.RightMiddleIntermediate, HumanBodyBones.RightMiddleDistal,
+            HumanBodyBones.RightRingProximal, HumanBodyBones.RightRingIntermediate, HumanBodyBones.RightRingDistal,
+            HumanBodyBones.RightLittleProximal, HumanBodyBones.RightLittleIntermediate, HumanBodyBones.RightLittleDistal,
+        };
+
+        /// <summary>
+        /// Bake scratch, reused across every bake in the process. The sweep used to allocate a
+        /// BasisPoseData plus its ten Quaternion[3] arrays PER GRID CELL — 442 * 11 objects for one
+        /// avatar model, on the main thread, inside the calibration spike. A bake is main thread
+        /// only and cannot nest, so one set of buffers serves all of them.
+        /// </summary>
+        static readonly Transform[] sBakeJoints = new Transform[JointCount];
+        static readonly bool[] sBakePresent = new bool[JointCount];
+        static readonly Quaternion[] sBakeRotations = new Quaternion[JointCount];
+
+        /// <summary>
         /// Bakes the grid off a hidden duplicate of <paramref name="source"/>. The duplicate is
         /// destroyed before returning; the source animator is never posed.
         /// </summary>
-        public bool TryBake(Animator source, float increment, out BakeResult result)
+        public unsafe bool TryBake(Animator source, float increment, out BakeResult result)
         {
             result = default;
             if (source == null) return false;
@@ -273,20 +350,32 @@ namespace Basis.Scripts.Drivers
             GridWidth = Mathf.RoundToInt(2f / Increment) + 1;
             GridHeight = GridWidth;
 
-            GameObject copy = UnityEngine.Object.Instantiate(source.gameObject);
+            // Instantiated under an inactive parent so the copy is never active: no Awake/OnEnable on
+            // the avatar's components and no renderer or collider registration, all of which the
+            // bake never reads. Every read below already ran on an inactive copy.
+            GameObject holder = new GameObject("HandPoseBake");
+            holder.SetActive(false);
+            GameObject copy = UnityEngine.Object.Instantiate(source.gameObject, holder.transform, false);
             copy.SetActive(false);
             try
             {
                 if (!copy.TryGetComponent(out Animator animator)) return false;
-
-                BasisTransformMapping mapping = new BasisTransformMapping();
-                if (!BasisTransformMapping.AutoDetectReferences(animator, animator.transform, ref mapping, detectArmTwist: false))
+                if (!animator.isHuman)
                 {
+                    BasisDebug.LogError("We need a Humanoid Animator");
                     return false;
                 }
 
-                Transform[] joints = AggregateFingerTransforms(mapping);
-                bool[] present = AggregateHasProximal(mapping);
+                Transform[] joints = sBakeJoints;
+                bool[] present = sBakePresent;
+                bool anyFinger = false;
+                for (int index = 0; index < JointCount; index++)
+                {
+                    Transform bone = animator.GetBoneTransform(FingerBones[index]);
+                    joints[index] = bone;
+                    present[index] = bone != null;
+                    anyFinger |= bone != null;
+                }
 
                 PutIntoTPose(animator);
 
@@ -316,23 +405,55 @@ namespace Basis.Scripts.Drivers
                     // here would clear the FingerStride computed one line up — allocating 10 * 0
                     // cells and leaving a grid that reports IsCreated while every sample indexes
                     // out of bounds inside Burst.
-                    if (Cells.IsCreated) Cells.Dispose();
+                    if (OwnsCells && Cells.IsCreated) Cells.Dispose();
                     Cells = new NativeArray<quaternion>(FingerCount * FingerStride, Allocator.Persistent);
+                    OwnsCells = true;
 
-                    var muscles = new[]
-                    {
-                        result.LeftThumb, result.LeftIndex, result.LeftMiddle, result.LeftRing, result.LeftLittle,
-                        result.RightThumb, result.RightIndex, result.RightMiddle, result.RightRing, result.RightLittle,
-                    };
+                    // The sweep writes the finger muscles straight into the pose and the resulting
+                    // local rotations straight into the cells. It used to round-trip both through
+                    // per-finger float[4] slices and a freshly allocated BasisPoseData per cell.
+                    float[] muscles = tpose.muscles;
+                    Quaternion[] rotations = sBakeRotations;
+                    quaternion* cells = (quaternion*)Cells.GetUnsafePtr();
 
-                    for (int xi = 0; xi < GridWidth; xi++)
+                    // A rig with no finger bones records identity in every cell whatever the sweep
+                    // poses it to, so the 441 SetHumanPose calls buy nothing. The far LOD skeleton
+                    // is exactly this — twenty core bones, no hands — and every far LOD version was
+                    // paying a full sweep for a grid of identities. Write them directly; the
+                    // allocation zero-inits to (0,0,0,0), which is not a rotation and would come out
+                    // of the sampler's slerp as NaN.
+                    if (!anyFinger)
                     {
-                        for (int yi = 0; yi < GridHeight; yi++)
+                        for (int cell = 0; cell < Cells.Length; cell++) cells[cell] = quaternion.identity;
+                    }
+                    else
+                    {
+                        for (int xi = 0; xi < GridWidth; xi++)
                         {
                             float curl = -1f + xi * Increment;
-                            float splay = -1f + yi * Increment;
-                            BasisPoseData pose = SetAndRecord(curl, splay, poseHandler, ref tpose, joints, present, muscles);
-                            WriteGridCell(xi * GridHeight + yi, pose);
+                            for (int yi = 0; yi < GridHeight; yi++)
+                            {
+                                float splay = -1f + yi * Increment;
+                                for (int finger = 0; finger < FingerCount; finger++)
+                                {
+                                    int muscle = MuscleLeftThumb + finger * 4;
+                                    muscles[muscle] = curl;
+                                    muscles[muscle + 1] = splay;
+                                    muscles[muscle + 2] = curl;
+                                    muscles[muscle + 3] = curl;
+                                }
+                                poseHandler.SetHumanPose(ref tpose);
+                                RecordPoseInto(joints, present, rotations);
+
+                                int cellBase = (xi * GridHeight + yi) * JointsPerFinger;
+                                for (int finger = 0; finger < FingerCount; finger++)
+                                {
+                                    int cell = finger * FingerStride + cellBase, joint = finger * JointsPerFinger;
+                                    cells[cell] = rotations[joint];
+                                    cells[cell + 1] = rotations[joint + 1];
+                                    cells[cell + 2] = rotations[joint + 2];
+                                }
+                            }
                         }
                     }
                 }
@@ -343,7 +464,7 @@ namespace Basis.Scripts.Drivers
             }
             finally
             {
-                DestroyCopy(copy);
+                DestroyCopy(holder);
             }
 
             return true;
@@ -367,41 +488,13 @@ namespace Basis.Scripts.Drivers
             return muscles;
         }
 
-        BasisPoseData SetAndRecord(float curl, float splay, HumanPoseHandler poseHandler, ref HumanPose pose,
-            Transform[] joints, bool[] present, float[][] muscles)
+        /// <summary>Reads the thirty finger local rotations into a flat finger*3 + joint buffer.</summary>
+        static void RecordPoseInto(Transform[] joints, bool[] present, Quaternion[] destination)
         {
-            for (int finger = 0; finger < FingerCount; finger++)
+            for (int index = 0; index < JointCount; index++)
             {
-                float[] slice = muscles[finger];
-                Array.Fill(slice, curl);
-                slice[1] = splay;
-                Array.Copy(slice, 0, pose.muscles, MuscleLeftThumb + finger * 4, 4);
+                destination[index] = present[index] ? joints[index].localRotation : Quaternion.identity;
             }
-
-            poseHandler.SetHumanPose(ref pose);
-            return RecordPose(joints, present);
-        }
-
-        void WriteGridCell(int gridIdx, BasisPoseData pose)
-        {
-            WriteFinger(0, gridIdx, pose.LeftThumb);
-            WriteFinger(1, gridIdx, pose.LeftIndex);
-            WriteFinger(2, gridIdx, pose.LeftMiddle);
-            WriteFinger(3, gridIdx, pose.LeftRing);
-            WriteFinger(4, gridIdx, pose.LeftLittle);
-            WriteFinger(5, gridIdx, pose.RightThumb);
-            WriteFinger(6, gridIdx, pose.RightIndex);
-            WriteFinger(7, gridIdx, pose.RightMiddle);
-            WriteFinger(8, gridIdx, pose.RightRing);
-            WriteFinger(9, gridIdx, pose.RightLittle);
-        }
-
-        void WriteFinger(int fingerIdx, int gridIdx, Quaternion[] finger)
-        {
-            int idx = fingerIdx * FingerStride + gridIdx * JointsPerFinger;
-            Cells[idx] = finger[0];
-            Cells[idx + 1] = finger[1];
-            Cells[idx + 2] = finger[2];
         }
 
         static BasisPoseData RecordPose(Transform[] joints, bool[] present)
@@ -428,36 +521,6 @@ namespace Basis.Scripts.Drivers
             Assign(ref pose.RightLittle);
 
             return pose;
-        }
-
-        static Transform[] AggregateFingerTransforms(BasisTransformMapping m)
-        {
-            var all = new Transform[JointCount];
-            var fingers = new[]
-            {
-                m.LeftThumb, m.LeftIndex, m.LeftMiddle, m.LeftRing, m.LeftLittle,
-                m.RightThumb, m.RightIndex, m.RightMiddle, m.RightRing, m.RightLittle,
-            };
-            for (int f = 0; f < FingerCount; f++)
-            {
-                for (int j = 0; j < JointsPerFinger; j++) all[f * JointsPerFinger + j] = fingers[f][j];
-            }
-            return all;
-        }
-
-        static bool[] AggregateHasProximal(BasisTransformMapping m)
-        {
-            var all = new bool[JointCount];
-            var has = new[]
-            {
-                m.HasLeftThumb, m.HasLeftIndex, m.HasLeftMiddle, m.HasLeftRing, m.HasLeftLittle,
-                m.HasRightThumb, m.HasRightIndex, m.HasRightMiddle, m.HasRightRing, m.HasRightLittle,
-            };
-            for (int f = 0; f < FingerCount; f++)
-            {
-                for (int j = 0; j < JointsPerFinger; j++) all[f * JointsPerFinger + j] = has[f][j];
-            }
-            return all;
         }
 
         /// <summary>

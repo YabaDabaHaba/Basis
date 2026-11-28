@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Scripts.BasisSdk.Helpers;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Common;
@@ -13,12 +14,14 @@ namespace Basis.Scripts.Device_Management.Devices.Headless
     /// Generates gentle movement/look input with mode-based behavior and periodic respawns.
     /// Includes controls to stop and resume movement at runtime.
     /// </summary>
-    public class BasisHeadlessInput : BasisInput
+    [AutoStaticsCleanup]
+    public partial class BasisHeadlessInput : BasisInput
     {
         public Camera Camera;
         public BasisLocalAvatarDriver AvatarDriver;
         public static BasisHeadlessInput Instance;
         public bool HasEyeEvents = false;
+        private readonly BasisLocks.LockContext CrouchingLock = BasisLocks.GetContext(BasisLocks.Crouching);
 
         // --- Tunables (exposed) ------------------------------------------------
 
@@ -291,11 +294,9 @@ namespace Basis.Scripts.Device_Management.Devices.Headless
                 float baseHeightLocked = GetBaseUnscaledHeight();
                 Vector3 posLocked = new Vector3(0, baseHeightLocked, 0);
 
-                if (!BasisLocks.GetContext(BasisLocks.Crouching))
+                if (!CrouchingLock)
                 {
-                    float crouchMin = charDriverLocked.MinimumCrouchPercent;
-                    float crouchBlend = charDriverLocked.CrouchBlend;
-                    float heightAdjust = (1f - crouchMin) * crouchBlend + crouchMin;
+                    float heightAdjust = charDriverLocked.GetStanceHeightPercent();
                     float headHeightUnscaled = GetUnscaledHeadHeightForCrouch();
                     posLocked.y -= headHeightUnscaled * (1f - heightAdjust);
                 }
@@ -393,11 +394,9 @@ namespace Basis.Scripts.Device_Management.Devices.Headless
             float baseHeight = GetBaseUnscaledHeight();
             Vector3 pos = new Vector3(0, baseHeight, 0);
 
-            if (!BasisLocks.GetContext(BasisLocks.Crouching))
+            if (!CrouchingLock)
             {
-                float crouchMin = charDriver.MinimumCrouchPercent;
-                float crouchBlend = charDriver.CrouchBlend;
-                float heightAdjust = (1f - crouchMin) * crouchBlend + crouchMin;
+                float heightAdjust = charDriver.GetStanceHeightPercent();
                 float headHeightUnscaled = GetUnscaledHeadHeightForCrouch();
                 pos.y -= headHeightUnscaled * (1f - heightAdjust);
             }
@@ -641,7 +640,7 @@ namespace Basis.Scripts.Device_Management.Devices.Headless
             while (true)
             {
                 yield return new WaitForSeconds(respawnInterval);
-                BasisSceneFactory.SpawnPlayer(BasisLocalPlayer.Instance);
+                BasisSceneFactory.RespawnPlayer(BasisLocalPlayer.Instance);
             }
         }
     }

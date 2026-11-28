@@ -1,9 +1,12 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Scripts.BasisSdk.Helpers;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Device_Management;
 using Basis.Scripts.TransformBinders;
+#if STEAMAUDIO_ENABLED && !UNITY_WEBGL
 using SteamAudio;
+#endif
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
@@ -17,7 +20,8 @@ namespace Basis.Scripts.Drivers
     /// manages render-time head scaling, positions UI relative to the camera,
     /// and wires microphone visual feedback into the camera lifecycle.
     /// </summary>
-    public class BasisLocalCameraDriver : MonoBehaviour
+    [AutoStaticsCleanup]
+    public partial class BasisLocalCameraDriver : MonoBehaviour
     {
         /// <summary>True when an instance is alive and assigned to <see cref="Instance"/>.</summary>
         public static bool HasInstance;
@@ -31,7 +35,7 @@ namespace Basis.Scripts.Drivers
 
         public Transform ListenerTransform;
         public AudioListener Listener;
-#if STEAMAUDIO_ENABLED
+#if STEAMAUDIO_ENABLED && !UNITY_WEBGL
         public SteamAudioListener SteamListener;
 #endif
 
@@ -66,16 +70,24 @@ namespace Basis.Scripts.Drivers
         /// short. Does not fire on a headless client, which never renders.
         /// </summary>
         public static event Action BeforeRender;
+        private static Action beforeRenderSnapshot;
+        private static Delegate[] beforeRenderHandlers;
 
         public static void RaiseBeforeRender()
         {
             // Subscribers are independent, and one of them is the sandbox bridge — a throwing
             // handler must not take the rest of the frame's late-latch work down with it.
-            Delegate[] handlers = BeforeRender?.GetInvocationList();
-            if (handlers == null)
+            Action current = BeforeRender;
+            if (current == null)
             {
                 return;
             }
+            if (!ReferenceEquals(current, beforeRenderSnapshot))
+            {
+                beforeRenderSnapshot = current;
+                beforeRenderHandlers = current.GetInvocationList();
+            }
+            Delegate[] handlers = beforeRenderHandlers;
             for (int Index = 0; Index < handlers.Length; Index++)
             {
                 try
@@ -190,16 +202,20 @@ namespace Basis.Scripts.Drivers
         private float _micLayoutFov, _micLayoutAspect, _micLayoutDistance;
         private Vector2 _micLayoutOffset;
         private bool _micLayoutMobile;
+        // Cached VR mic-icon offset: only the icon offset feeds it, so the ParentOfUI write (which
+        // re-dirties every UI child under the camera) happens on a change, not every frame.
+        private bool _micVrLayoutValid;
+        private Vector3 _micVrLayoutOffset;
 
         /// <summary>The desired far clipping plane from scene settings before avatar overriding.</summary>
         private float DesiredClipFar = 1000.0f;
         /// <summary>The desired near clipping plane from scene settings before avatar overriding.</summary>
         private float DesiredClipNear = 0.001f;
 
-        /// <summary>World-space position of the left eye (XR). In desktop mode this equals camera position.</summary>
+        /// <summary>Raw left-eye position from the active XR backend: tracking space on OpenXR, head-relative on OpenVR. Not world space; not written in desktop mode.</summary>
         public static Vector3 LeftEye;
 
-        /// <summary>World-space position of the right eye (XR). In desktop mode this equals camera position.</summary>
+        /// <summary>Raw right-eye position from the active XR backend: tracking space on OpenXR, head-relative on OpenVR. Not world space; not written in desktop mode.</summary>
         public static Vector3 RightEye;
 
         /// <summary>
@@ -314,9 +330,11 @@ namespace Basis.Scripts.Drivers
         }
 
         /// <summary>
-        /// Returns the left-eye position for XR, or the camera position for desktop mode.
+        /// Raw backend eye position: <see cref="LeftEye"/> in XR (tracking space on OpenXR, head-relative
+        /// on OpenVR — not world space), or the world-space camera position in desktop mode.
+        /// Use <see cref="LeftEyeWorldPosition"/> for the world-space render-camera eye.
         /// </summary>
-        public static Vector3 LeftEyePosition()
+        public static Vector3 LeftEyeRawPosition()
         {
             if (BasisDeviceManagement.IsUserInDesktop())
             {
@@ -329,9 +347,11 @@ namespace Basis.Scripts.Drivers
         }
 
         /// <summary>
-        /// Returns the right-eye position for XR, or the camera position for desktop mode.
+        /// Raw backend eye position: <see cref="RightEye"/> in XR (tracking space on OpenXR, head-relative
+        /// on OpenVR — not world space), or the world-space camera position in desktop mode.
+        /// Use <see cref="RightEyeWorldPosition"/> for the world-space render-camera eye.
         /// </summary>
-        public static Vector3 RightEyePosition()
+        public static Vector3 RightEyeRawPosition()
         {
             if (BasisDeviceManagement.IsUserInDesktop())
             {
@@ -341,6 +361,45 @@ namespace Basis.Scripts.Drivers
             {
                 return RightEye;
             }
+        }
+
+        /// <summary>
+        /// World-space position of the stereo render camera's left eye, recovered from the camera's
+        /// stereo view matrix. Falls back to the camera position when stereo rendering is inactive
+        /// (desktop mode), or zero when no camera instance exists.
+        /// </summary>
+        public static Vector3 LeftEyeWorldPosition()
+        {
+            return EyeWorldPosition(Camera.StereoscopicEye.Left);
+        }
+
+        /// <summary>
+        /// World-space position of the stereo render camera's right eye, recovered from the camera's
+        /// stereo view matrix. Falls back to the camera position when stereo rendering is inactive
+        /// (desktop mode), or zero when no camera instance exists.
+        /// </summary>
+        public static Vector3 RightEyeWorldPosition()
+        {
+            return EyeWorldPosition(Camera.StereoscopicEye.Right);
+        }
+
+        private static Vector3 EyeWorldPosition(Camera.StereoscopicEye eye)
+        {
+            if (!HasInstance || CameraInstance == null)
+            {
+                return Vector3.zero;
+            }
+            if (CameraInstance.stereoEnabled)
+            {
+                if (HasEyeLocalOffsets)
+                {
+                    CameraInstance.transform.GetPositionAndRotation(out Vector3 position, out Quaternion rotation);
+                    TryGetEyeWorldPosition(eye, position, rotation, out Vector3 eyePosition);
+                    return eyePosition;
+                }
+                return CameraInstance.GetStereoViewMatrix(eye).inverse.MultiplyPoint(Vector3.zero);
+            }
+            return SelfTransform.position;
         }
 
         /// <summary>
@@ -355,6 +414,9 @@ namespace Basis.Scripts.Drivers
                 HasInstance = true;
             }
             CameraInstance = Camera;
+#if !UNITY_ANDROID && !UNITY_IOS && !UNITY_WEBGL
+            Camera.opaqueSortMode = UnityEngine.Rendering.OpaqueSortMode.NoDistanceSort;
+#endif
             SelfTransform = Instance.transform;
             // Set initial scale from player height and set the clip planes.
             UpdateCameraScale();
@@ -366,8 +428,11 @@ namespace Basis.Scripts.Drivers
                 BasisLocalMicrophoneDriver.OnPausedAction += microphoneIconDriver.OnPausedEvent;
                 BasisLocalMicrophoneDriver.MainThreadOnHasAudio += microphoneIconDriver.MicrophoneTransmitting;
                 BasisLocalMicrophoneDriver.MainThreadOnHasSilence += microphoneIconDriver.MicrophoneNotTransmitting;
-                BasisNetworkModeration.OnShoutModeChanged += OnShoutModeChangedForIcon;
+                BasisNetworkModeration.OnAnnounceModeChanged += OnAnnounceModeChangedForIcon;
                 Basis.Scripts.Networking.BasisTalkModeManager.OnLocalTalkModeChanged += microphoneIconDriver.OnTalkModeChanged;
+                BasisNetworkModeration.OnLocalVoiceMutedByModeratorChanged += OnServerVoiceMuteChangedForIcon;
+                BasisNetworkModeration.OnGlobalVoiceChatLockedChanged += OnServerVoiceMuteChangedForIcon;
+                Basis.Scripts.Networking.BasisNetworkManagement.OnlocalPermissionsChanged += microphoneIconDriver.OnServerMuteChanged;
                 BasisLocalMicrophoneDriver.OnInitializedAction += OnMicrophoneDriverInitialized;
 #endif
 
@@ -399,7 +464,7 @@ namespace Basis.Scripts.Drivers
 
             avatarPreviewDriver.Initialize(this);
 
-#if STEAMAUDIO_ENABLED
+#if STEAMAUDIO_ENABLED && !UNITY_WEBGL
             if (SteamListener != null)
             {
                 SteamAudioManager.NotifyAudioListenerChanged();
@@ -417,7 +482,7 @@ namespace Basis.Scripts.Drivers
 
             ListenerTransform = null;
             Listener = null;
-#if STEAMAUDIO_ENABLED
+#if STEAMAUDIO_ENABLED && !UNITY_WEBGL
             SteamListener = null;
 #endif
 
@@ -434,8 +499,12 @@ namespace Basis.Scripts.Drivers
 #if !BASIS_DISABLE_MICROPHONE
             BasisLocalMicrophoneDriver.OnPausedAction -= microphoneIconDriver.OnPausedEvent;
             BasisLocalMicrophoneDriver.OnInitializedAction -= OnMicrophoneDriverInitialized;
-            BasisNetworkModeration.OnShoutModeChanged -= OnShoutModeChangedForIcon;
+            BasisNetworkModeration.OnAnnounceModeChanged -= OnAnnounceModeChangedForIcon;
             Basis.Scripts.Networking.BasisTalkModeManager.OnLocalTalkModeChanged -= microphoneIconDriver.OnTalkModeChanged;
+            BasisNetworkModeration.OnLocalVoiceMutedByModeratorChanged -= OnServerVoiceMuteChangedForIcon;
+            BasisNetworkModeration.OnGlobalVoiceChatLockedChanged -= OnServerVoiceMuteChangedForIcon;
+            Basis.Scripts.Networking.BasisNetworkManagement.OnlocalPermissionsChanged -= microphoneIconDriver.OnServerMuteChanged;
+            microphoneIconDriver.Dispose();
 #endif
             HasEvents = false;
             HasInstance = false;
@@ -458,8 +527,11 @@ namespace Basis.Scripts.Drivers
 #if !BASIS_DISABLE_MICROPHONE
                 BasisLocalMicrophoneDriver.MainThreadOnHasAudio -= microphoneIconDriver.MicrophoneTransmitting;
                 BasisLocalMicrophoneDriver.MainThreadOnHasSilence -= microphoneIconDriver.MicrophoneNotTransmitting;
-                BasisNetworkModeration.OnShoutModeChanged -= OnShoutModeChangedForIcon;
+                BasisNetworkModeration.OnAnnounceModeChanged -= OnAnnounceModeChangedForIcon;
                 Basis.Scripts.Networking.BasisTalkModeManager.OnLocalTalkModeChanged -= microphoneIconDriver.OnTalkModeChanged;
+                BasisNetworkModeration.OnLocalVoiceMutedByModeratorChanged -= OnServerVoiceMuteChangedForIcon;
+                BasisNetworkModeration.OnGlobalVoiceChatLockedChanged -= OnServerVoiceMuteChangedForIcon;
+                Basis.Scripts.Networking.BasisNetworkManagement.OnlocalPermissionsChanged -= microphoneIconDriver.OnServerMuteChanged;
 #endif
                 HasEvents = false;
             }
@@ -474,7 +546,7 @@ namespace Basis.Scripts.Drivers
         {
             if (mode == BasisConstants.Desktop)
             {
-                Camera.fieldOfView = DefaultCameraFov;
+                Camera.fieldOfView = BasisSettingsDefaults.FieldOfView.RawValue;
             }
             else
             {
@@ -499,12 +571,17 @@ namespace Basis.Scripts.Drivers
             microphoneIconDriver.HardEnableVisuals(initialized);
         }
 
-        private void OnShoutModeChangedForIcon(ushort playerId, bool enabled)
+        private void OnAnnounceModeChangedForIcon(ushort playerId, bool enabled)
         {
-            // The icon color is derived purely from local state (BasisAudioTransmission.IsInShoutMode,
-            // which is only ever set for the local player, plus the local talk mode), so any shout-mode
+            // The icon color is derived purely from local state (BasisAudioTransmission.IsInAnnounceMode,
+            // which is only ever set for the local player, plus the local talk mode), so any announce-mode
             // signal just re-derives the local color. No need to look up the network player to filter.
-            microphoneIconDriver.OnShoutModeChanged();
+            microphoneIconDriver.OnAnnounceModeChanged();
+        }
+
+        private void OnServerVoiceMuteChangedForIcon(bool blocked)
+        {
+            microphoneIconDriver.OnServerMuteChanged();
         }
 #endif
 
@@ -554,7 +631,7 @@ namespace Basis.Scripts.Drivers
             // Ensure that the near clip plane is never far enough away that the avatar body clips through it.
             // Critically we need to avoid small player heights causing the UI to become unusable due to clipping.
             // At the same time, we need to pull in the far clip plane on mobile platforms to avoid depth buffer precision issues.
-            float eyeHeightMeters = Mathf.Max(BasisHeightDriver.SelectedScaledPlayerHeight, 1e-4f);
+            float eyeHeightMeters = Mathf.Max(BasisHeightDriver.ScaledAvatarEyeHeight, 1e-4f);
             if (BasisDeviceManagement.IsMobileHardware())
             {
                 Camera.nearClipPlane = Mathf.Clamp(DesiredClipNear, eyeHeightMeters / 32.0f, eyeHeightMeters / 16.0f);
@@ -695,12 +772,18 @@ namespace Basis.Scripts.Drivers
                     ListenerTransform.SetLocalPose(Vector3.zero, Quaternion.identity);
                     _listenerDetachedFromCamera = false;
                 }
+#if !BASIS_DISABLE_MICROPHONE
                 if (CameraData.allowXRRendering)
                 {
                     Vector3 offset = VRMicrophoneLocalOffset;
                     offset.x += microphoneIconDriver.IconPositionOffset.x;
                     offset.y += microphoneIconDriver.IconPositionOffset.y;
-                    ParentOfUI.SetLocalPosition(offset);
+                    if (!_micVrLayoutValid || offset != _micVrLayoutOffset)
+                    {
+                        ParentOfUI.SetLocalPosition(offset);
+                        _micVrLayoutOffset = offset;
+                        _micVrLayoutValid = true;
+                    }
                     _micLayoutValid = false;
                 }
                 else
@@ -726,6 +809,7 @@ namespace Basis.Scripts.Drivers
                         Vector3 localPos = SelfTransform.ToLocalPoint(worldPoint);
                         ParentOfUI.SetLocalPosition(localPos.normalized * MicrophoneAnchorDistance);
 
+                        _micVrLayoutValid = false;
                         _micLayoutValid = true;
                         _micLayoutFov = fov;
                         _micLayoutAspect = aspect;
@@ -734,6 +818,7 @@ namespace Basis.Scripts.Drivers
                         _micLayoutDistance = MicrophoneAnchorDistance;
                     }
                 }
+#endif
                 avatarPreviewDriver.Simulate();
             }
 
@@ -742,7 +827,7 @@ namespace Basis.Scripts.Drivers
                 if (_wasThirdPerson)
                 {
                     SelfTransform.SetLocalPose(Vector3.zero, Quaternion.identity);
-                    CameraInstance.fieldOfView = DefaultCameraFov;
+                    CameraInstance.fieldOfView = BasisSettingsDefaults.FieldOfView.RawValue;
                     _wasThirdPerson = false;
                 }
                 return;
@@ -833,10 +918,60 @@ namespace Basis.Scripts.Drivers
         /// </summary>
         private void EndCameraRendering(ScriptableRenderContext context, Camera renderingCamera)
         {
-            if (ReferenceEquals(renderingCamera, CameraInstance) && BasisLocalAvatarDriver.Mapping.Hashead)
+            if (!ReferenceEquals(renderingCamera, CameraInstance)) return;
+            CaptureEyeLocalOffsets();
+            if (BasisLocalAvatarDriver.Mapping.Hashead)
             {
                 BasisLocalAvatarDriver.ScaleHeadToNormal();
             }
+        }
+
+        private static bool HasEyeLocalOffsets;
+        private static Vector3 LeftEyeLocalOffset;
+        private static Vector3 RightEyeLocalOffset;
+
+        /// <summary>
+        /// URP writes the stereo view matrices only inside the main camera render, so reading them before
+        /// the render (onBeforeRender, mirrors, gaze) returns LAST frame's eyes. Storing them relative to the
+        /// camera pose (rotation only, no scale) lets <see cref="EyeWorldPosition"/> rebuild them from this frame's pose.
+        /// </summary>
+        private static void CaptureEyeLocalOffsets()
+        {
+            Camera camera = CameraInstance;
+            if (camera == null || !camera.stereoEnabled) return;
+            if (camera.GetStereoProjectionMatrix(Camera.StereoscopicEye.Left).m33 != 0f) return;
+            camera.transform.GetPositionAndRotation(out Vector3 position, out Quaternion rotation);
+            Quaternion inverse = Quaternion.Inverse(rotation);
+            Vector3 left = inverse * (RigidViewOrigin(camera.GetStereoViewMatrix(Camera.StereoscopicEye.Left)) - position);
+            Vector3 right = inverse * (RigidViewOrigin(camera.GetStereoViewMatrix(Camera.StereoscopicEye.Right)) - position);
+            if (!float.IsFinite(left.x + left.y + left.z + right.x + right.y + right.z)) return;
+            LeftEyeLocalOffset = left;
+            RightEyeLocalOffset = right;
+            HasEyeLocalOffsets = true;
+        }
+
+        /// <summary>World origin of a rigid view matrix (-R^T t), without a general 4x4 inverse.</summary>
+        private static Vector3 RigidViewOrigin(in UnityEngine.Matrix4x4 v)
+        {
+            return new Vector3(
+                -(v.m00 * v.m03 + v.m10 * v.m13 + v.m20 * v.m23),
+                -(v.m01 * v.m03 + v.m11 * v.m13 + v.m21 * v.m23),
+                -(v.m02 * v.m03 + v.m12 * v.m13 + v.m22 * v.m23));
+        }
+
+        /// <summary>
+        /// Current-frame eye position for a camera pose the caller already read, so per-eye users (mirrors)
+        /// pay no extra transform or matrix reads. False until the first stereo render has been captured.
+        /// </summary>
+        public static bool TryGetEyeWorldPosition(Camera.StereoscopicEye eye, Vector3 cameraPosition, Quaternion cameraRotation, out Vector3 eyePosition)
+        {
+            if (!HasEyeLocalOffsets)
+            {
+                eyePosition = cameraPosition;
+                return false;
+            }
+            eyePosition = cameraPosition + cameraRotation * (eye == Camera.StereoscopicEye.Left ? LeftEyeLocalOffset : RightEyeLocalOffset);
+            return true;
         }
         /// <summary>
         /// URP callback before camera render: sets the local head's visibility for the main
@@ -868,6 +1003,15 @@ namespace Basis.Scripts.Drivers
             if (Instance != null)
             {
                 Instance.CameraData.allowXRRendering = AllowXRRendering;
+                StereoTargetEyeMask targetEye = AllowXRRendering ? StereoTargetEyeMask.Both : StereoTargetEyeMask.None;
+                if (Instance.Camera.stereoTargetEye != targetEye)
+                {
+                    Instance.Camera.stereoTargetEye = targetEye;
+                    if (!AllowXRRendering)
+                    {
+                        Instance.Camera.ResetAspect();
+                    }
+                }
             }
             else
             {

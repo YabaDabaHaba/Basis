@@ -11,6 +11,16 @@ namespace Basis.BasisUI
         public static void AddToMenu()
         {
             BasisMenuBase<BasisMainMenu>.AddProvider(new MuteProvider());
+            BasisLocalMicrophoneDriver.OnPausedAction -= OnFavouriteChanged;
+            BasisLocalMicrophoneDriver.OnPausedAction += OnFavouriteChanged;
+        }
+        private static void OnFavouriteChanged(bool isMuted) => BasisSettingFavourites.MenuChanged();
+        public override string FavouriteTitle => BasisLocalization.Get("menu.provider.mute");
+        public override bool FavouriteIsToggle => true;
+        public override bool FavouriteOn => BasisLocalMicrophoneDriver.isPaused;
+        public override void SetFavouriteOn(bool on)
+        {
+            if (BasisLocalMicrophoneDriver.isPaused != on) BasisLocalMicrophoneDriver.ToggleIsPaused();
         }
 
         public override string Title => BasisLocalization.Get(BasisLocalMicrophoneDriver.isPaused ? "menu.provider.unmute" : "menu.provider.mute");
@@ -36,8 +46,8 @@ namespace Basis.BasisUI
             UpdateButtonVisuals(button, BasisLocalMicrophoneDriver.isPaused);
 
             // Half the normal hotbar button width — a compact mute button (like Exit).
-            Vector2 size = button.rectTransform.sizeDelta;
-            if (size.x > 0f) button.SetSize(new Vector2(size.x * 0.5f, size.y));
+            float width = button.rectTransform.sizeDelta.x;
+            if (width > 0f) button.SetWidth(width * 0.5f);
         }
 
         private void OnMuteChanged(bool isMuted)

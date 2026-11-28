@@ -36,6 +36,7 @@ __pycache__/
 CLAUDE.md
 .claude
 .wolf
+/Basis Server/benchmark-results
 
 # --- VXRC host additions -------------------------------------------------
 # Independent repositories cloned inside this project (see the VXRC repo's

@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 #if UNITY_EDITOR
 using System.Collections.Generic;
 
@@ -54,13 +55,14 @@ namespace Basis.Shims.Editor
     }
 
     /// <summary>
-    /// The hand-written half of the window: what a cilboxed script can actually do, in the order
+    /// The Cilbox API Reference section of the Creator Guide window: what a cilboxed script can actually do, in the order
     /// someone writing one needs it.
     ///
     /// <para>Only the prose is written here. Whether an entry is available in a given box is asked
     /// of that box at draw time through <see cref="CilboxApiEntry.AvailableIn"/>, so an entry cannot
     /// keep claiming a capability after the whitelist behind it is edited away.</para>
     /// </summary>
+    [NoAutoStaticsCleanup]
     internal static class BasisCilboxApiCatalog
     {
         public const string GroupLifecycle = "sdk.cilbox.group.lifecycle";
@@ -198,11 +200,12 @@ foreach (IBasisPlayer player in BasisPlayersShim.Within(transform.position, 5f))
 bool isLocal = player.IsLocal;
 string name = player.DisplayName;
 string safe = player.SafeDisplayName;
+string uuid = player.UUID; // the same on every visit and server
 bool fallback = player.IsConsideredFallBackAvatar;
+IBasisPlayer again = BasisPlayersShim.GetByUUID(uuid);
 
-// Blocked on purpose: get_AvatarTransform, get_GameObject, get_UUID and every
-// setter. A Transform is an unrestricted write handle once handed over, and UUID
-// is stable across visits, so it would let a world correlate people between them.
+// Blocked on purpose: get_AvatarTransform, get_GameObject and every setter.
+// A Transform is an unrestricted write handle once handed over.
 // Poses come from BasisPlayersShim as copied vectors instead.",
             },
             new CilboxApiEntry
@@ -220,7 +223,127 @@ local.Teleport(spawnPoint.position, spawnPoint.rotation, BasisTeleportMode.Insta
 
 local.SetDefaultMovementSpeed(3.5f);
 local.SetJumpHeight(1.2f);
-local.Immobilize(true);",
+local.Immobilize(true);
+
+// Overrides layer over those baselines under your own key, so removing the key
+// restores whatever was underneath instead of guessing at the original value.
+// Mode: 0 = Walk, 1 = Fly, 2 = NoClip.
+local.SetWalkSpeedOverride(""LowGravityZone"", 1.2f);
+local.SetJumpHeightOverride(""LowGravityZone"", 2.5f);
+local.SetMovementModeOverride(""LowGravityZone"", 1);
+local.ClearLocomotionOverride(""LowGravityZone"");",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupPlayers,
+                TitleKey = "sdk.cilbox.api.velocity.title",
+                SummaryKey = "sdk.cilbox.api.velocity.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisVelocityShim", "SetVelocity") },
+                Example =
+@"using Basis.Shims;
+
+// Worlds only. World space metres per second, on top of the player's own
+// movement. Gravity takes the vertical part; the rest carries through the air
+// and fades out once they are on the ground. Capped at 100 m/s.
+BasisVelocityShim.SetVelocity(transform.up * 12f);
+
+// Adds to what they already have, for boosts and knockback.
+BasisVelocityShim.AddVelocity(transform.forward * 6f);
+
+// How fast they are actually moving. Props can read this too.
+Vector3 velocity = BasisVelocityShim.Velocity;
+
+// A trampoline: keep the run, replace the fall.
+BasisVelocityShim.SetVelocity(new Vector3(velocity.x, 9f, velocity.z));
+
+// Teleporting, sitting down or changing movement mode clears it.",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupPlayers,
+                TitleKey = "sdk.cilbox.api.poseOverride.title",
+                SummaryKey = "sdk.cilbox.api.poseOverride.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisPoseOverrideShim", "Claim"), new CilboxApiRequirement("Basis.Shims.BasisPoseOverrideShim", "TryGetUnoverridden") },
+                Example =
+@"using Basis.Shims;
+
+// Worlds, the local player's own avatar, and props the local player spawned.
+// Poses the local player's body on top of their tracking. Only the hips take a
+// position; every other bone takes a rotation.
+public Transform grip;
+float blend;
+bool holding;
+
+public void Grab()
+{
+    holding = BasisPoseOverrideShim.Claim(this, HumanBodyBones.RightHand);
+}
+
+void Update()
+{
+    if (!BasisPoseOverrideShim.IsClaimed(this, HumanBodyBones.RightHand)) return;
+    BasisPoseOverrideShim.SetRotation(this, HumanBodyBones.RightHand, grip.rotation);
+
+    // What their tracking would have done without the override, last frame.
+    if (holding && BasisPoseOverrideShim.TryGetUnoverridden(this, HumanBodyBones.RightHand, out Vector3 wrist, out Quaternion realHand)
+        && Quaternion.Angle(realHand, grip.rotation) > 45f) holding = false;
+
+    blend = Mathf.MoveTowards(blend, holding ? 1f : 0f, Time.deltaTime * 5f);
+    BasisPoseOverrideShim.SetBlend(this, HumanBodyBones.RightHand, blend);
+    if (!holding && blend == 0f) BasisPoseOverrideShim.Release(this, HumanBodyBones.RightHand);
+}
+
+// To move a hand or foot instead, claim it as an effector. IK bends the whole
+// arm to reach it in place of the controller, desktop included.
+public Transform handle;
+
+void Start() { BasisPoseOverrideShim.ClaimEffector(this, HumanBodyBones.LeftHand); }
+
+void LateUpdate()
+{
+    BasisPoseOverrideShim.SetEffector(this, HumanBodyBones.LeftHand, handle.position, handle.rotation);
+    // Where the real controller is, to let go when they pull away.
+    if (BasisPoseOverrideShim.TryGetTracked(this, HumanBodyBones.LeftHand, out Vector3 controller, out _)
+        && Vector3.Distance(controller, handle.position) > 0.4f)
+        BasisPoseOverrideShim.ReleaseEffector(this, HumanBodyBones.LeftHand);
+}
+
+void OnDestroy() { BasisPoseOverrideShim.ReleaseAll(this); }",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupPlayers,
+                TitleKey = "sdk.cilbox.api.remotePose.title",
+                SummaryKey = "sdk.cilbox.api.remotePose.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisRemotePoseShim", "SolveLimb") },
+                Example =
+@"using Basis.Shims;
+
+// Your own IK on other players, on this client only. It runs every frame
+// right after their networked pose lands. An avatar poses the player wearing
+// it and a prop poses the player who spawned it, both without tracking.
+// Worlds pose whoever they track.
+BasisRemotePoseShim pose;
+public Transform rail;
+
+void Start()
+{
+    pose = GetComponent<BasisRemotePoseShim>();
+    pose.TrackAll(true);
+}
+
+void OnRemotePose(int playerId)
+{
+    if (!pose.TryGetBone(playerId, HumanBodyBones.RightHand, out Vector3 hand, out Quaternion handRotation)) return;
+    if (!pose.TryGetBone(playerId, HumanBodyBones.RightLowerArm, out Vector3 elbow, out _)) return;
+    Vector3 onRail = rail.position + Vector3.Project(hand - rail.position, rail.forward);
+    float weight = Mathf.InverseLerp(0.3f, 0.1f, Vector3.Distance(hand, onRail));
+    pose.SolveLimb(playerId, HumanBodyBones.RightHand, onRail, handRotation, elbow + Vector3.down * 0.2f, weight);
+
+    // Single bones too. World rotation, or local with SetBoneLocalRotation.
+    if (pose.TryGetBone(playerId, HumanBodyBones.Head, out _, out Quaternion head))
+        pose.SetBoneRotation(playerId, HumanBodyBones.Head, Quaternion.Slerp(head, rail.rotation, 0.2f));
+}",
             },
             new CilboxApiEntry
             {
@@ -239,6 +362,43 @@ input.SetLocomotion(BasisPlayerInputBlend.Additive,
 
 input.SetVerticalDelta(BasisPlayerInputBlend.Additive, 0.25f);
 input.Clear();",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupPlayers,
+                TitleKey = "sdk.cilbox.api.platform.title",
+                SummaryKey = "sdk.cilbox.api.platform.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisPlatformShim", "IsDetected"), new CilboxApiRequirement("Basis.Shims.BasisPlatformEventShim", "Rebind"), new CilboxApiRequirement("BasisPlatformSwitch", "Apply") },
+                Example =
+@"using Basis.Shims;
+using Basis.Scripts.Device_Management;
+
+bool vr = BasisPlatformShim.IsVR;
+bool mobile = BasisPlatformShim.IsMobileGpu;
+bool quest = vr && BasisPlatformShim.IsDetected(""Android"");
+string mode = BasisPlatformShim.CurrentMode;
+
+// BasisPlatformSwitch (com.basis.examples) does the same without code: each rule
+// names a condition and the objects and components to enable or disable while it
+// holds. A script can read or rewrite the rules and re-apply them.
+public BasisPlatformSwitch platformSwitch;
+
+// Adding the event component is the opt-in. The callback is found by name on
+// your own script, fires once on opt-in and again whenever the player swaps
+// between VR and desktop or takes the headset off.
+void Start()
+{
+    BasisPlatformSwitchRule rule = platformSwitch.Rules[0];
+    rule.When = BasisPlatformCondition.VR;
+    platformSwitch.Apply();
+    GetComponent<BasisPlatformEventShim>();
+}
+
+void OnPlatformChanged(string mode, bool vr, bool headsetWorn)
+{
+    vrOnlyControls.SetActive(vr);
+    desktopHud.SetActive(!vr);
+}",
             },
 
             // ---------------------------------------------------------- avatar
@@ -395,6 +555,25 @@ sync.Channels = BasisTransformSyncShim.ChannelPose;
 sync.Space = BasisTransformSyncShim.SpaceWorld;
 sync.Enabled = true;",
             },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupNetworking,
+                TitleKey = "sdk.cilbox.api.compression.title",
+                SummaryKey = "sdk.cilbox.api.compression.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisCompressionShim", "Compress"), new CilboxApiRequirement("Basis.Shims.BasisCompressionShim", "Decompress") },
+                Example =
+@"using Basis.Shims;
+
+// LZ4 on the host. Data that does not shrink is sent as is, plus one byte.
+net.SendCustomNetworkEvent(BasisCompressionShim.Compress(state), DeliveryMethod.ReliableOrdered);
+
+void OnMessage(ushort sender, byte[] buffer, DeliveryMethod method)
+{
+    // Anything malformed, or bigger than MaxLength (1 MB) once unpacked, is null.
+    byte[] state = BasisCompressionShim.Decompress(buffer);
+    if (state == null) return;
+}",
+            },
 
             // ---------------------------------------------------------- objects
             new CilboxApiEntry
@@ -508,6 +687,33 @@ void OnCollisionEnter(Collision collision)
             new CilboxApiEntry
             {
                 GroupKey = GroupRendering,
+                TitleKey = "sdk.cilbox.api.models.title",
+                SummaryKey = "sdk.cilbox.api.models.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisModelShim", "Load") },
+                Example =
+@"using Basis.Shims;
+
+// GLB, glTF, OBJ, STL or PLY, read from the file's contents. Worlds and props only.
+// A glTF must embed its buffers and images: nothing is fetched on its behalf.
+BasisWebRequestShim.Get(this, ""https://example.com/chair.glb"", (web, status, bytes) =>
+{
+    if (web != BasisWebResult.Ok) return;
+    BasisModelShim.Load(this, bytes, transform, (result, model) =>
+    {
+        if (result == BasisModelResult.Ok) chair = model;
+    });
+});
+
+// Just the Mesh, for your own MeshFilter or MeshCollider. OBJ, STL and PLY.
+BasisModelShim.LoadMesh(this, objBytes, (result, mesh) => filter.sharedMesh = mesh);
+
+// Models stay until you unload them, destroy them or the content unloads.
+BasisModelShim.Unload(this, chair);
+long left = BasisModelShim.RemainingTriangles(this);",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupRendering,
                 TitleKey = "sdk.cilbox.api.material.title",
                 SummaryKey = "sdk.cilbox.api.material.summary",
                 Requires = new[] { new CilboxApiRequirement("UnityEngine.Material") },
@@ -552,6 +758,43 @@ AsyncGPUReadback.Request(renderTexture, 0, request =>
             new CilboxApiEntry
             {
                 GroupKey = GroupRendering,
+                TitleKey = "sdk.cilbox.api.compute.title",
+                SummaryKey = "sdk.cilbox.api.compute.summary",
+                Requires = new[] { new CilboxApiRequirement("UnityEngine.ComputeShader", "Dispatch"), new CilboxApiRequirement("UnityEngine.ComputeBuffer", ".ctor") },
+                Example =
+@"using Basis.Shims;
+
+public ComputeShader shader;
+ComputeBuffer heights;
+int kernel;
+
+void Start()
+{
+    if (!BasisComputeShim.IsSupported) return;
+    kernel = shader.FindKernel(""Step"");
+    heights = new ComputeBuffer(256 * 256, 4);
+    shader.SetBuffer(kernel, ""Heights"", heights);
+    material.SetBuffer(""Heights"", heights);
+}
+
+void Update()
+{
+    shader.SetFloat(""Time"", Time.time);
+    shader.Dispatch(kernel, 256 / 8, 256 / 8, 1); // [numthreads(8,8,1)]
+}
+
+// Each world, prop and avatar has a memory and a per-frame thread budget:
+// BasisComputeShim.RemainingBytes(this) and RemainingThreads(this). A buffer over
+// the memory budget throws; a Dispatch over this frame's budget is skipped with a
+// warning. Basis frees every buffer when the content unloads.
+// To read results back, poll BasisComputeShim.TryGetDataAsync(heights, values): it returns
+// true when newer data was copied into values and never waits. buffer.GetData stops the
+// whole game until the GPU catches up, so avoid it in anything that runs every frame.
+// Not available: DispatchIndirect, SetTextureFromGlobal, Shader.SetGlobalBuffer.",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupRendering,
                 TitleKey = "sdk.cilbox.api.light.title",
                 SummaryKey = "sdk.cilbox.api.light.summary",
                 Requires = new[] { new CilboxApiRequirement("UnityEngine.Light", "set_intensity") },
@@ -578,6 +821,65 @@ float fov = main.fieldOfView;
 
 // Queries and property accessors only. Render(), CopyFrom(), SetTargetBuffers()
 // and the command-buffer methods are blocked.",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupRendering,
+                TitleKey = "sdk.cilbox.api.graphicssettings.title",
+                SummaryKey = "sdk.cilbox.api.graphicssettings.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisGraphicsSettingsShim", "Get") },
+                Example =
+@"using Basis.Shims;
+
+// Tiers are ordinals over BasisGraphicsSettingsShim.Tiers, cheapest first, so a
+// world compares numbers instead of spelling ""Very Low"" correctly.
+bool cheap = BasisGraphicsSettingsShim.QualityTier <= BasisGraphicsSettingsShim.TierLow;
+backgroundDonut.SetActive(!cheap);
+RenderSettings.skybox = cheap ? flatSky : cloudSky;
+
+// Anything else on ReadableKeys, by key.
+float scale = BasisGraphicsSettingsShim.RenderResolution;
+bool gi = BasisGraphicsSettingsShim.GetFlag(""useglobalillumination"", false);
+
+// Adding the event component is the opt-in. The callback is found by name on
+// your own script, fires once on opt-in as well as on every later change, and
+// is coalesced to one call per frame so a Performance Mode batch is one event.
+void Start() { GetComponent<BasisGraphicsSettingsEventShim>(); }
+
+void OnGraphicsSettingsChanged(string qualityLevel, int qualityTier) { }",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupRendering,
+                TitleKey = "sdk.cilbox.api.stats.title",
+                SummaryKey = "sdk.cilbox.api.stats.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisStatsShim", "get_FramesPerSecond") },
+                Example =
+@"using Basis.Shims;
+
+// The frame rate the player's own menu shows. Basis measures only while a
+// script keeps reading, and stops a few seconds after the last read, so poll
+// it from Update or a timer rather than once in Start.
+float fps = BasisStatsShim.FramesPerSecond;
+float ms = BasisStatsShim.FrameTimeMs;
+
+// The refresh rate or frame cap the client is paced to, 0 when uncapped.
+float target = BasisStatsShim.TargetFramesPerSecond;
+bool struggling = target > 0f && fps < target * 0.8f;
+
+// Which side is holding the frame back, so a world cuts the right thing.
+int bottleneck = BasisStatsShim.Bottleneck;
+if (bottleneck == BasisStatsShim.BottleneckGpu) mirror.SetActive(false);
+if (bottleneck == BasisStatsShim.BottleneckCpu) crowd.SetActive(false);
+float cpuMs = BasisStatsShim.CpuFrameTimeMs;
+float gpuMs = BasisStatsShim.GpuFrameTimeMs;
+
+// The connection. Round trip and packet age are -1 while not connected,
+// the player limit is 0 when the server sets none.
+bool online = BasisStatsShim.IsConnected;
+int rtt = BasisStatsShim.RoundTripTimeMs;
+bool stalled = BasisStatsShim.SecondsSinceLastPacket > 2f;
+int limit = BasisStatsShim.PlayerLimit;",
             },
             new CilboxApiEntry
             {
@@ -661,7 +963,384 @@ void OnDestroy()
 
 if (seat.IsAvailable) seat.TrySeatLocalPlayer();
 if (seat.IsLocalPlayerSeated) seat.SetOccupantYaw(90f);
+seat.HipsLock = BasisSeatLockMode.UnlessTracked;
+seat.LeftFootLock = BasisSeatLockMode.UnlessTracked;
+seat.RightFootLock = BasisSeatLockMode.Free;
+seat.OccupantOffsetLimit = 0.5f;
+seat.SetOccupantOffset(new Vector3(0f, 0.1f, 0f));
+seat.Pose = BasisSeatPose.KneesApart;
+seat.SetHandTargets(leftGrip, rightGrip);
+seat.LeftHandLock = BasisSeatLockMode.Locked;
+seat.SetFootTargets(leftPedal, rightPedal);
+seat.ClearLimbTargets();
 seat.EjectLocalPlayer();",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupInteraction,
+                TitleKey = "sdk.cilbox.api.haptics.title",
+                SummaryKey = "sdk.cilbox.api.haptics.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisHapticsShim", "Play") },
+                Example =
+@"using Basis.Shims;
+
+// Buzzes the local player's controllers only. Strength 0..1, at most 1 s,
+// 10 pulses a second per content. Avatars only reach the player wearing them.
+// Returns false when nothing played, including when the player has UI Haptics off.
+BasisHapticsShim.Play(this, BasisHapticHand.Right);
+BasisHapticsShim.Play(this, BasisHapticHand.Both, 0.8f, 0.2f);",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupInteraction,
+                TitleKey = "sdk.cilbox.api.controllerInput.title",
+                SummaryKey = "sdk.cilbox.api.controllerInput.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisControllerInputShim", "GetButtonDown") },
+                Example =
+@"using Basis.Shims;
+
+// Worlds only. Reads the same hand state that drives the player, so device overrides
+// apply. Everything reads released while the menu is open or a pointer is over UI.
+void Update()
+{
+    if (!BasisControllerInputShim.IsAvailable(BasisControllerHand.Right)) return; // desktop
+
+    if (BasisControllerInputShim.GetButtonDown(BasisControllerHand.Right, BasisControllerButton.Trigger))
+        Fire();
+
+    float squeeze = BasisControllerInputShim.GetTrigger(BasisControllerHand.Left);
+    Vector2 stick = BasisControllerInputShim.GetStick(BasisControllerHand.Left);
+    bool gripping = BasisControllerInputShim.GetButton(BasisControllerHand.Left, BasisControllerButton.Grip);
+
+    // The runtime's name for the button on the controller in use (""A Button"", ""Trigger"", ""Menu"").
+    string fireLabel = BasisControllerInputShim.GetButtonName(BasisControllerHand.Right, BasisControllerButton.Trigger);
+}",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupInteraction,
+                TitleKey = "sdk.cilbox.api.localInput.title",
+                SummaryKey = "sdk.cilbox.api.localInput.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisLocalInputShim", "GetButtonDown") },
+                Example =
+@"using Basis.Shims;
+
+// Props and avatars. Pass this: only the player who spawned the prop or wears the avatar
+// is read, every other copy reads nothing. Same reads as the world controller and desktop
+// shims, released while the menu is open or a pointer is over UI.
+void Update()
+{
+    bool fire = BasisLocalInputShim.IsAvailable(this, BasisControllerHand.Right)
+        ? BasisLocalInputShim.GetButtonDown(this, BasisControllerHand.Right, BasisControllerButton.Trigger)
+        : BasisLocalInputShim.GetMouseButtonDown(this, 0);
+    if (fire) Fire();
+
+    Vector2 stick = BasisLocalInputShim.GetStick(this, BasisControllerHand.Left);
+    Vector2 look = BasisLocalInputShim.GetMouseDelta(this);
+}",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupInteraction,
+                TitleKey = "sdk.cilbox.api.inputRequest.title",
+                SummaryKey = "sdk.cilbox.api.inputRequest.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisInputShim", "Request"), new CilboxApiRequirement("Basis.Shims.BasisInputRequest", "Target") },
+                Example =
+@"using Basis.Shims;
+using UnityEngine.InputSystem;
+
+// Ask once for the inputs you need. Basis polls each one once a frame for every script
+// and only calls this script when one of them changed, so no Update is needed. In props
+// and avatars only the player who spawned the prop or wears the avatar is read; everyone
+// else gets a request that reads nothing.
+BasisInputRequest input;
+float[] values = new float[BasisInputShim.MaxSlots];
+int jump, fire, stickX, stickY;
+
+void Start()
+{
+    input = BasisInputShim.Request(this);
+    jump = input.AddKey(Key.Space);
+    fire = input.AddController(BasisControllerHand.Right, BasisControllerButton.Trigger);
+    stickX = input.AddGamepad(BasisInputGamepadControl.LeftStickX);
+    stickY = input.AddGamepad(BasisInputGamepadControl.LeftStickY);
+    input.Target(values);
+}
+
+void OnInputChanged(int down, int up)
+{
+    if ((down & (1 << jump)) != 0) Jump();
+    if ((down & (1 << fire)) != 0) Fire();
+    Steer(values[stickX], values[stickY]);
+}
+
+void OnDestroy() { input.Release(); }",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupInteraction,
+                TitleKey = "sdk.cilbox.api.settingsTab.title",
+                SummaryKey = "sdk.cilbox.api.settingsTab.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisMenuShim", "AddSettingsTab"), new CilboxApiRequirement("Basis.Shims.BasisMenuPage", "AddToggle") },
+                Example =
+@"using Basis.Shims;
+
+// Worlds, props the local player spawned, and the local player's own avatar.
+// Null when refused. Removed with the script; keep values with BasisSaveShim.
+// On an avatar, call it from BasisAvatarShim.OnAvatarReady when isOwner is true.
+BasisMenuPage page;
+BasisMenuItem laps;
+
+void Start()
+{
+    page = BasisMenuShim.AddSettingsTab(this, ""Race Track"");
+    if (page == null) return;
+    page.AddHeader(""Race"");
+    page.AddToggle(""Ghost car"", true, OnGhost);
+    laps = page.AddSlider(""Laps"", 1, 10, 3, true, OnLaps);
+    page.AddDropdown(""Weather"", new[] { ""Sun"", ""Rain"" }, 0, OnWeather);
+    page.AddButton(""Reset race"", OnReset);
+}
+
+void OnGhost(bool on) { }
+void OnLaps(float value) { }
+void OnWeather(int index) { }
+void OnReset() { laps.SetValue(3); }",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupInteraction,
+                TitleKey = "sdk.cilbox.api.menuPanel.title",
+                SummaryKey = "sdk.cilbox.api.menuPanel.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisMenuShim", "AddPanel"), new CilboxApiRequirement("Basis.Shims.BasisMenuPage", "AddTab") },
+                Example =
+@"using Basis.Shims;
+
+// One menu button per content; AddTab adds another tab to the same panel.
+// Open() only works within 5 s of the player pressing something in this content.
+BasisMenuPage game;
+BasisMenuItem score;
+
+void Start()
+{
+    game = BasisMenuShim.AddPanel(this, ""Arcade"");
+    if (game == null) return;
+    score = game.AddLabel(""Score: 0"");
+    game.AddButton(""New game"", OnNewGame);
+    BasisMenuPage rules = game.AddTab(""Rules"");
+    rules.AddLabel(""Hit every target before the timer runs out."");
+}
+
+void OnNewGame() { score.SetText(""Score: 0""); }
+public void OnKioskPressed() { game.Open(); }",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupInteraction,
+                TitleKey = "sdk.cilbox.api.scriptBus.title",
+                SummaryKey = "sdk.cilbox.api.scriptBus.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisScriptBus", "Send"), new CilboxApiRequirement("Basis.Shims.BasisScriptBus", "Listen"), new CilboxApiRequirement("Basis.Shims.BasisScriptBus", "Tag"), new CilboxApiRequirement("Basis.Shims.BasisScriptTarget", "HasTag") },
+                Example =
+@"using Basis.Shims;
+
+// Everything stays on this machine and arrives next frame. Sender is filled in
+// by Basis, so it cannot be faked. Use BasisNetworkShim to reach other players.
+
+// World: tags itself so props can tell what game it runs.
+int blue;
+
+void Start()
+{
+    BasisScriptBus.Tag(this, ""sport.football"");
+    BasisScriptBus.Describe(this, ""goal"", ""Props send this when they score. Text is the team."");
+    BasisScriptBus.Listen(this, ""goal"", BasisScriptBus.FromProps, OnGoal);
+}
+
+void OnGoal(BasisScriptMessage message)
+{
+    if (!message.Sender.HasTag(""ball"")) return;
+    if (message.Text == ""blue"") blue++;
+    Vector3 where = message.GetVector3(Vector3.zero);
+    message.Reply(""counted"");
+}
+
+// Ball prop: values can be numbers, bools, vectors, colours, byte[] and arrays.
+void Start()
+{
+    BasisScriptBus.Tag(this, ""ball"");
+    BasisScriptBus.Describe(this, ""A football. Kick it into a goal."");
+    BasisScriptBus.Publish(this, ""trail"", new byte[] { 1, 2, 3 });
+    BasisScriptBus.Listen(this, ""goal"", BasisScriptBus.FromWorld, OnAnswer);
+}
+
+void Score(Vector3 where)
+{
+    BasisScriptTarget world = BasisScriptBus.World;
+    if (world != null && world.HasTag(""sport.football"")) BasisScriptBus.Send(this, world, ""goal"", ""blue"", where);
+}
+
+void OnAnswer(BasisScriptMessage message) { }",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupAudio,
+                TitleKey = "sdk.cilbox.api.audioRouting.title",
+                SummaryKey = "sdk.cilbox.api.audioRouting.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisAudioRoutingShim", "Route") },
+                Example =
+@"using Basis.Shims;
+
+// Sources present at load are already routed. Call this for ones you add or
+// instantiate later, so the player's World / Props / Avatars volume applies.
+AudioSource source = gameObject.AddComponent<AudioSource>();
+BasisAudioRoutingShim.Route(this, source);
+
+// Or route every source in this content at once.
+int routed = BasisAudioRoutingShim.RouteAll(this);",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupAudio,
+                TitleKey = "sdk.cilbox.api.steamAudio.title",
+                SummaryKey = "sdk.cilbox.api.steamAudio.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisSteamAudioShim", "SetOcclusion") },
+                Example =
+@"using Basis.Shims;
+
+// Works on audio sources in this content. Add spatializes one that has no Steam Audio yet.
+AudioSource source = GetComponent<AudioSource>();
+BasisSteamAudioShim.Add(this, source);
+BasisSteamAudioShim.SetHrtf(this, source, true, true);
+BasisSteamAudioShim.SetAirAbsorption(this, source, true);
+
+// Occlusion and reflections need geometry. Worlds add it from readable meshes.
+BasisSteamAudioShim.AddGeometry(this, wallMesh, 0.1f, 0.2f, 0.3f, 0.5f, 0.05f, 0.04f, 0.03f);
+BasisSteamAudioShim.SetOcclusion(this, source, true);
+BasisSteamAudioShim.SetTransmission(this, source, true, true, 2);
+
+// False when this content has used its reflection sources.
+BasisSteamAudioShim.SetReflections(this, source, true, 1f, false);
+
+// 1 is clear, 0 is fully blocked.
+float clear = BasisSteamAudioShim.GetOcclusion(this, source);",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupAudio,
+                TitleKey = "sdk.cilbox.api.remotePlayerAudio.title",
+                SummaryKey = "sdk.cilbox.api.remotePlayerAudio.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisRemotePlayerAudioShim", "SetOcclusion") },
+                Example =
+@"using Basis.Shims;
+
+// World scripts only. Changes how this client hears that player. Volume and mutes stay with the listener.
+BasisRemotePlayerAudioShim.SetOcclusion(this, player, false);
+BasisRemotePlayerAudioShim.SetReflections(this, player, true, 0.5f);
+
+// Back to this listener's own Remote Audio settings. Also happens when the world unloads.
+BasisRemotePlayerAudioShim.Clear(this, player);",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupPlayers,
+                TitleKey = "sdk.cilbox.api.languageEvent.title",
+                SummaryKey = "sdk.cilbox.api.languageEvent.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisLanguageEventShim", "Rebind") },
+                Example =
+@"using Basis.Shims;
+
+// Adding the event component is the opt-in. The callback is found by name on your
+// own script, fires once on opt-in and again whenever the player changes language.
+void Start()
+{
+    GetComponent<BasisLanguageEventShim>();
+}
+
+void OnLanguageChanged(string code)
+{
+    sign.text = code == ""ja"" ? ""ようこそ"" : ""Welcome"";
+}",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupNetworking,
+                TitleKey = "sdk.cilbox.api.sharedRandom.title",
+                SummaryKey = "sdk.cilbox.api.sharedRandom.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisSharedRandomShim", "Value") },
+                Example =
+@"using Basis.Shims;
+
+// Same seed and index give the same number on every client, no message needed.
+float roll = BasisSharedRandomShim.Value(42, round);
+int card = BasisSharedRandomShim.RangeInt(42, round, 0, 52);
+
+// Or let the server clock pick the index: everyone gets the same weather
+// for each 5 minute window.
+int weather = BasisSharedRandomShim.NowRangeInt(7, 300d, 0, 4);",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupInteraction,
+                TitleKey = "sdk.cilbox.api.externalLink.title",
+                SummaryKey = "sdk.cilbox.api.externalLink.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisExternalLinkShim", "Open") },
+                Example =
+@"using Basis.Shims;
+
+// Call it from the player's own press, grab or click on this world or prop.
+void OnWebsiteButtonPressed()
+{
+    BasisExternalLinkShim.Open(this, ""https://example.com/community"", result =>
+    {
+        if (result != BasisExternalLinkResult.Opened) addressLabel.text = ""example.com/community"";
+    });
+}",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupNetworking,
+                TitleKey = "sdk.cilbox.api.connection.title",
+                SummaryKey = "sdk.cilbox.api.connection.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisConnectionShim", "RequestConnect") },
+                Example =
+@"using Basis.Shims;
+
+// Call these from the player's own press, grab or click on this world or prop.
+// The player sees the request, and the address when moving, and has to accept.
+void OnPortalPressed()
+{
+    BasisConnectionShim.RequestConnect(this, ""play.example.com"", 4296, null, result =>
+    {
+        if (result == BasisConnectionResult.Declined) sign.text = ""Maybe next time"";
+    });
+}
+
+void OnLeavePressed()
+{
+    BasisConnectionShim.RequestDisconnect(this);
+}
+
+// Reading the connection needs no request: BasisStatsShim.IsConnected, or
+// BasisNetworkConnection.LocalPlayerIsConnected and TryGetLocalPlayerID.",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupInteraction,
+                TitleKey = "sdk.cilbox.api.permissionevents.title",
+                SummaryKey = "sdk.cilbox.api.permissionevents.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisPermissionEventShim", "Rebind") },
+                Example =
+@"using Basis.Shims;
+
+// Adding the component is the opt-in. The callback is found by name on your own
+// script, and fires once on opt-in as well as on every later change, so there is
+// nothing to subscribe to and nothing to poll.
+void Start() { GetComponent<BasisPermissionEventShim>(); }
+
+void OnLocalPermissionsChanged(bool isAdmin, bool isModerator)
+{
+    staffDoor.SetActive(isAdmin || isModerator);
+}",
             },
             new CilboxApiEntry
             {
@@ -682,6 +1361,28 @@ void Start()
 
 void OnJiggleGrabStart(int rigIndex) { }
 void OnJiggleGrabEnd(int rigIndex) { }",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupInteraction,
+                TitleKey = "sdk.cilbox.api.contacts.title",
+                SummaryKey = "sdk.cilbox.api.contacts.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisContactEventShim", "FindReceiver") },
+                Example =
+@"using Basis.Shims;
+
+// Put Basis Contact Receivers on this object or its children. Adding the
+// component is the opt-in; the callbacks are found by name on your script.
+int boop;
+
+void Start()
+{
+    var contacts = GetComponent<BasisContactEventShim>();
+    boop = contacts.FindReceiver(""Nose"");
+}
+
+void OnContactEnter(int receiverIndex, int playerId) { }
+void OnContactExit(int receiverIndex, int playerId) { }",
             },
             new CilboxApiEntry
             {
@@ -776,6 +1477,118 @@ downloader.DownloadImage(""https://example.com/sign.png"", result =>
 });",
             },
 
+            new CilboxApiEntry
+            {
+                GroupKey = GroupData,
+                TitleKey = "sdk.cilbox.api.stringDownload.title",
+                SummaryKey = "sdk.cilbox.api.stringDownload.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.BasisStringDownloader", "DownloadString") },
+                Example =
+@"using Basis;
+
+// Same address checks as the image downloader, plus the URL trust prompt for
+// hosts the player has not approved yet (declined => Error is ""User declined URL"").
+var downloader = new BasisStringDownloader();
+downloader.DownloadString(""https://example.github.io/questions.json"", result =>
+{
+    if (result.Success) LoadQuestions(result.Result);
+    else Debug.LogWarning(result.Error);
+});",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupData,
+                TitleKey = "sdk.cilbox.api.webRequests.title",
+                SummaryKey = "sdk.cilbox.api.webRequests.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisWebRequestShim", "Get"), new CilboxApiRequirement("Basis.Shims.BasisWebRequestShim", "Post") },
+                Example =
+@"using Basis.Shims;
+
+// Pass this so Basis knows which content is asking. The player approves the
+// script, then each site on first contact; until then you get NotAllowed or
+// Declined and the rest of the script runs. Worlds and props only.
+BasisWebRequestShim.GetText(this, ""https://api.example.com/scores"", (result, status, text) =>
+{
+    if (result == BasisWebResult.Ok) ShowScores(text);
+});
+
+string json = ""{\""score\"":42}"";
+BasisWebRequestShim.PostText(this, ""https://api.example.com/scores"", json, BasisWebRequestShim.Json, (result, status, reply) => { });
+
+// https on the default port, host names only, nothing on the local network.
+// Redirects may only stay on the same host. 256 KB up, 4 MB down, 15 s,
+// 4 at a time and 30 a minute per content. No cookies are kept.",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupData,
+                TitleKey = "sdk.cilbox.api.json.title",
+                SummaryKey = "sdk.cilbox.api.json.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisJson", "Parse") },
+                Example =
+@"using Basis.Shims;
+
+// Parsed on the host; the script only ever sees nodes and primitives.
+BasisJsonNode root = BasisJson.Parse(text);
+if (root == null) return;
+string title = root.GetString(""title"", ""Untitled"");
+BasisJsonNode questions = root.Get(""questions"");
+int count = questions != null ? questions.Count : 0;
+for (int i = 0; i < count; i++)
+{
+    BasisJsonNode question = questions.Get(i);
+    string prompt = question.GetString(""q"", """");
+    string[] answers = question.GetStringArray(""a"");
+    int correct = question.GetInt(""correct"", 0);
+}",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupData,
+                TitleKey = "sdk.cilbox.api.saves.title",
+                SummaryKey = "sdk.cilbox.api.saves.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisSaveShim", "Save"), new CilboxApiRequirement("Basis.Shims.BasisSaveShim", "Load") },
+                Example =
+@"using Basis.Shims;
+
+// Pass this so Basis knows which content is asking. Until the player agrees,
+// Save returns false and Load returns null, and the rest of the script runs.
+bool saved = BasisSaveShim.Save(this, ""progress"", bytes);
+byte[] loaded = BasisSaveShim.Load(this, ""progress"");
+BasisSaveShim.Delete(this, ""progress"");
+
+// Saves are filed under the Content ID. Name a store to share them, for
+// example between a world and its props.
+BasisSaveShim.Save(this, ""my-game"", ""progress"", bytes);
+
+// 256 KB per slot, 32 slots and 1 MB per store, 8 writes a second.",
+            },
+            new CilboxApiEntry
+            {
+                GroupKey = GroupData,
+                TitleKey = "sdk.cilbox.api.saveScopes.title",
+                SummaryKey = "sdk.cilbox.api.saveScopes.summary",
+                Requires = new[] { new CilboxApiRequirement("Basis.Shims.BasisSaveShim", "Save"), new CilboxApiRequirement("Basis.Shims.BasisSaveShim", "LoadReadOnly"), new CilboxApiRequirement("Basis.Shims.BasisSaveScope") },
+                Example =
+@"using Basis.Shims;
+
+// Protected: only this content can read or change it. A null store is the
+// default store that BasisSaveShim.Save(this, slot, bytes) uses.
+BasisSaveShim.Save(this, BasisSaveScope.Protected, ""settings"", ""volume"", bytes);
+byte[] volume = BasisSaveShim.Load(this, BasisSaveScope.Protected, ""settings"", ""volume"");
+
+// ReadOnly: any content can read it, only this content can change it.
+BasisSaveShim.Save(this, BasisSaveScope.ReadOnly, null, ""badge"", bytes);
+
+// Other content reads it with the Content ID you publish.
+byte[] badge = BasisSaveShim.LoadReadOnly(this, partnerContentId, null, ""badge"");
+
+// Shared: any content that names the store can read and change it.
+BasisSaveShim.Save(this, BasisSaveScope.Shared, ""my-game"", ""progress"", bytes);
+
+// Same limits as above. Reading another content's ReadOnly data does not
+// count against this script's 4 stores; it may read 16 of them.",
+            },
             // ---------------------------------------------------------- media
             new CilboxApiEntry
             {
@@ -795,7 +1608,7 @@ void Update()
     }
 }
 
-// LoadUrl, Play, Stop, Seek and CaptureScreenshot are blocked, so a scene cannot
+// Open, LoadUrl, Play, Pause, Seek and Stop are blocked, so a scene cannot
 // step around the video URL trust prompt.",
             },
             new CilboxApiEntry

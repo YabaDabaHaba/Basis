@@ -21,16 +21,19 @@ MonoBehaviour:
   BasisMetaEncryptedExtension: .BEM
   BasisEncryptedExtension: .BEE
   ProtectedPasswordFileName: dontuploadmepassword
-  UserSelectedPassword: 
-  UseCustomPassword: 0
   useCompression: 1
   GenerateImage: 1
   OpenFolderOnDisc: 1
   RebakeOcclusionCulling: 1
   GenerateGenericGLTF: 1
+  StripLodCrossFadeVariants: 1
+  StripBakeOnlyShaderPasses: 1
+  StripSpaceWarpPassOffQuest: 1
+  StripDotsInstancingVariants: 0
+  WriteShaderVariantReport: 1
   BuildTarget: 19
   BuildAssetBundleOptions: 256
   AssetBundleDirectory: ./AssetBundles
   AssetBundleUnCombined: ./AssetCache
-  selectedTargets: 1300000018000000020000000d00000009000000
-  RebakeOcclusionCullingInThese: 14000000090000000d000000
+  selectedTargets: 1300000018000000020000000d00000009000000i
+  RebakeOcclusionCullingInThese: 14000000090000000d000000i

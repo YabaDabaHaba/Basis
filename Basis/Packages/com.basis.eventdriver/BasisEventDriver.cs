@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BTween;
 using Basis.Scripts.BasisSdk.Interactions;
 using Basis.Scripts.BasisSdk.Players;
@@ -14,7 +15,9 @@ using Basis.Scripts.UI;
 using Basis.Scripts.UI.NamePlate;
 using GatorDragonGames.JigglePhysics;
 using HVR.Basis.Comms;
+#if STEAMAUDIO_ENABLED && !UNITY_WEBGL
 using SteamAudio;
+#endif
 using System;
 using System.Collections.Generic;
 using Unity.Jobs;
@@ -28,6 +31,7 @@ namespace Basis.EventDriver
     /// Central per-frame driver that coordinates device actions, networking compute/apply,
     /// physics scheduling for JigglePhysics, and various local simulation hooks.
     /// </summary>
+    [AutoStaticsCleanup]
     [DefaultExecutionOrder(-31950)]
     public partial class BasisEventDriver : MonoBehaviour
     {
@@ -36,7 +40,7 @@ namespace Basis.EventDriver
 #if UNITY_SERVER
         true;
 #else
-            false;
+        false;
 #endif
         private static readonly List<Camera> JiggleCullCameras = new List<Camera>(8);
         // Profiler section IDs live in BasisEventDriverProfileSections (pulled in via `using static`).
@@ -170,12 +174,15 @@ namespace Basis.EventDriver
         {
             try
             {
+                BasisOpenLipSyncContext.StopWorker();
                 BasisOpenLipSyncDriver.Shutdown();
                 Basis.Scripts.Networking.Sync.BasisSyncDriver.OnDestroy();
                 Application.onBeforeRender -= OnBeforeRender;
                 RemoteBoneJobSystem.Dispose();
                 BasisAuthoredMotionSystem.Dispose();
                 BasisConstraintSystem.Dispose();
+                Basis.Scripts.Rendering.BasisVisibilitySystem.Dispose();
+                Basis.Scripts.Contacts.BasisContactSystem.Dispose();
                 BasisAvatarBufferPool.Deinitialize();
             }
             finally
@@ -197,6 +204,7 @@ namespace Basis.EventDriver
             {
                 Application.onBeforeRender -= OnBeforeRender;
             }
+            BasisSceneFactory.DeInitialize();
         }
         /// <summary>
         /// Unity update loop. Drains main-thread actions, advances network simulation (compute),
@@ -212,7 +220,7 @@ namespace Basis.EventDriver
         {
             using var updateScope = Prof.Update.Auto();
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || UNITY_INCLUDE_INSTRUMENTATION
             BasisFiniteWatchdog.Checkpoint("UpdateStart (render / physics / previous frame tail)");
             BasisFiniteWatchdog.CheckpointRemote("UpdateStart (render / physics / previous frame tail)");
 #endif
@@ -259,6 +267,10 @@ namespace Basis.EventDriver
                     BasisOpenLipSyncContext.ProcessAllPending();
                 }
             }
+            using (Prof.NetworkTransportTick.Auto())
+            {
+                BasisNetworkManagement.TickTransports();
+            }
             // Drain everything that arrived from worker threads
             using (Prof.MainThreadActions.Auto())
             {
@@ -293,6 +305,13 @@ namespace Basis.EventDriver
                 using (Prof.InputSystemUpdate.Auto())
                 {
                     BasisInputSystemPump.Pump(realtimeSinceStartupAsDouble);
+                }
+            }
+            if (BasisDeviceManagement.HasEvents)
+            {
+                using (Prof.DeviceManagementKick.Auto())
+                {
+                    BasisDeviceManagement.Instance.SimulateKick();
                 }
             }
 
@@ -332,14 +351,25 @@ namespace Basis.EventDriver
                 {
                     BasisDesktopFileDrop.Dispatch();
                 }
+                // Reads the paste chord and, when it fires, the clipboard itself. Unlike the drop
+                // above there is no window message to collect this on: Windows sends a game window
+                // no paste notification, so the chord is sampled here on the frame it happens.
+                using (Prof.DesktopClipboard.Auto())
+                {
+                    BasisDesktopClipboard.Dispatch();
+                }
             }
             using (Prof.OnUpdateCallbacks.Auto())
             {
                 InvokeEventCallbacks(OnUpdate, nameof(OnUpdate), ref _onUpdateCachedDelegate, ref _onUpdateInvocationList);
             }
+            using (Prof.ContentSphereSchedule.Auto())
+            {
+                BasisContentSphereBillboardDriver.ScheduleBob(DeltaTime);
+            }
             timeSinceLastUpdate += DeltaTime;
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || UNITY_INCLUDE_INSTRUMENTATION
             BasisFiniteWatchdog.Checkpoint("UpdateTail (pre-animator)");
             BasisFiniteWatchdog.CheckpointRemote("UpdateTail (pre-animator)");
 #endif
@@ -360,6 +390,8 @@ namespace Basis.EventDriver
 
             fixedDeltaTime = Time.fixedDeltaTime;
             fixedTimeAsDouble = Time.fixedTimeAsDouble;
+            try { BasisPickupJointInteractable.OnFixedSimulate?.Invoke(fixedTimeAsDouble); }
+            catch (Exception ex) { BasisDebug.LogErrorOnce($"OnFixedSimulate failed: {ex}", BasisDebug.LogTag.Event); }
             if (BasisLocalPlayer.PlayerReady)
             {
                 using (Prof.SceneFactorySimulate.Auto())
@@ -472,18 +504,6 @@ namespace Basis.EventDriver
                 Basis.Scripts.Device_Management.EyeTracking.BasisEyeTrackingManager.Simulate();
             }
 
-            // Kick the SteamVR input update onto its worker thread. Placed after the eye block
-            // (the last main-thread reader of action state) so it overlaps the comms/network-apply
-            // work below; the DeviceManagement.Simulate block joins it before the local player
-            // polls input.
-            if (BasisDeviceManagement.HasEvents)
-            {
-                using (Prof.DeviceManagementKick.Auto())
-                {
-                    BasisDeviceManagement.Instance.SimulateKick();
-                }
-            }
-
             using (Prof.CommsActuators.Auto())
             {
                 HVRCommsUpdateDriver.SimulateActuators();
@@ -491,7 +511,7 @@ namespace Basis.EventDriver
 
             using (Prof.NetworkApply.Auto())
             {
-                RemoteBoneJobSystem.ScheduleGathers();
+                RemoteBoneJobSystem.BeginFrame();
                 ProfileBegin(PROF_NETWORK_APPLY);
                 ProfileBegin2();
                 using (Prof.NetFireBeforeApply.Auto())
@@ -530,6 +550,11 @@ namespace Basis.EventDriver
             ProfileBegin(PROF_DEVICE_MANAGEMENT);
             if (BasisDeviceManagement.HasEvents)
             {
+                // The SteamVR input worker kicked in Update is joined here, not at the top of LateUpdate:
+                // the eye, comms and network apply stages above never read SteamVR action state (eye
+                // providers hand back gaze cached by the previous device poll), so they overlap the
+                // worker. The device loop and event pump below are the first that may touch it.
+                BasisDeviceManagement.Instance.SimulateJoin();
                 using (Prof.DeviceManagement.Auto())
                 {
                     BasisDeviceManagement.Instance.Simulate();
@@ -566,27 +591,28 @@ namespace Basis.EventDriver
             ProfileEnd(PROF_LOCAL_PLAYER);
             BasisFiniteWatchdog.Checkpoint("PostLocalPlayerSimulate (FBIK solve in flight)");
 
-            // Blink and viseme write local blendshape weights only — no pose reads, no jobs — so
-            // they run inside the solve window as overlap rather than ahead of Simulate. They stay
-            // ahead of the head blendshape read scheduled further down.
+            using (Prof.RemoteBoneComplete.Auto())
+            {
+                BasisNetworkManagement.CompleteRemoteBoneJobSystemJobs();
+            }
+            BasisFiniteWatchdog.CheckpointRemote("PostRemoteBoneJobs (skeleton / hips / mouth / nameplate write)");
+
+            // Blink, idle expression and viseme write local blendshape weights only. They sit after the
+            // remote bone join because idle expression reads remote mouth positions that job writes,
+            // and they stay ahead of the head blendshape read scheduled further down.
             if (BasisLocalPlayer.PlayerReady)
             {
                 BasisLocalPlayer localplayer = BasisLocalPlayer.Instance;
                 using (Prof.FacialBlink.Auto())
                 {
                     localplayer.FacialBlinkDriver.Simulate(TimeAsDouble);
+                    localplayer.IdleExpressionDriver.Simulate(TimeAsDouble, DeltaTime, localplayer.FaceIsVisible, localplayer.LocalVisemeDriver.VoiceLevel01);
                 }
                 using (Prof.VisemeApply.Auto())
                 {
                     localplayer.LocalVisemeDriver.Apply(DeltaTime);
                 }
             }
-
-            using (Prof.RemoteBoneComplete.Auto())
-            {
-                BasisNetworkManagement.CompleteRemoteBoneJobSystemJobs();
-            }
-            BasisFiniteWatchdog.CheckpointRemote("PostRemoteBoneJobs (skeleton / hips / mouth / nameplate write)");
 
             // The beacon reads a remote MouthTransform's world position on the main thread, so it
             // has to sit in the one window where that hierarchy carries no in-flight job: the mouth
@@ -646,6 +672,7 @@ namespace Basis.EventDriver
             using (Prof.RemoteFaceSimulate.Auto())
             {
                 BasisRemoteFaceManagement.Simulate(TimeAsDouble, DeltaTime);
+                BasisIdleExpressionDriver.SimulateRemotes(TimeAsDouble, DeltaTime);
             }
             ProfileEnd(PROF_REMOTE_FACE_SIMULATE);
 
@@ -714,7 +741,7 @@ namespace Basis.EventDriver
                 catch (Exception ex) { BasisDebug.LogErrorOnce($"ScheduleTransmitJobs failed: {ex}", BasisDebug.LogTag.Event); }
             }
 
-#if STEAMAUDIO_ENABLED
+#if STEAMAUDIO_ENABLED && !UNITY_WEBGL
             // Stays after the local eye apply: the listener/source gather TAA can share the local
             // player hierarchy with the eye-write job, and the two have never been in flight
             // together — the gather also wants the final camera-side poses for this frame.
@@ -888,6 +915,7 @@ namespace Basis.EventDriver
             // Touch reporting reads the same posed bones. Returns on a count check when no content
             // has asked for jiggle events, which is the usual case.
             Basis.Scripts.BasisSdk.Interactions.BasisJiggleInteractionEvents.FrameTick();
+            Basis.Scripts.Contacts.BasisContactSystem.FrameTick();
             // Avatar visibility schedules here and is joined at the LateUpdate tail. Bounds come off
             // the avatar roots through a TransformAccessArray job, so the main thread only packs the
             // camera frusta; this is the earliest that transform job can go — it needs the same
@@ -929,7 +957,7 @@ namespace Basis.EventDriver
             ProfileEnd(PROF_NAMEPLATE_COMPLETE);
             BasisFiniteWatchdog.CheckpointRemote("PostNamePlates");
 
-#if STEAMAUDIO_ENABLED
+#if STEAMAUDIO_ENABLED && !UNITY_WEBGL
             // ── SteamAudio apply ──
             // After the jiggle pose schedule, not in OnBeforeRender: its reap/push/snapshot
             // main-thread cost overlaps the in-flight pose jobs. Nothing it reads is fresher
@@ -939,6 +967,10 @@ namespace Basis.EventDriver
             {
                 SteamAudioManager.Apply();
             }
+#endif
+#if UNITY_WEBGL && !UNITY_EDITOR
+            Basis.Scripts.Platform.BasisWebVoiceOutput.Tick(unscaledDeltaTime);
+            if (Basis.Scripts.Platform.BasisWebAddressables.IsReady) BasisOpenLipSyncDriver.WebTick(Basis.Scripts.Platform.BasisWebVoiceOutput.SampleRate, unscaledDeltaTime);
 #endif
 
             using (Prof.ContentSphereComplete.Auto())
@@ -1016,11 +1048,12 @@ namespace Basis.EventDriver
             // nearest-K label ranking). Sits at the very end of LateUpdate so every producer this
             // frame — the Update-tick consumers, IK/bone drivers, OnLateUpdate subscribers — is
             // captured before the draw; early-outs to nothing while no gizmos exist. The tracker
-            // marker balls tick immediately ahead of the submission so they carry this frame's
-            // latched device poses.
+            // marker balls and the play-space visualiser tick immediately ahead of the submission so
+            // they carry this frame's latched device poses.
             using (Prof.GizmoRender.Auto())
             {
                 BasisTrackerMarkerGizmos.Tick();
+                BasisPlayspaceGizmos.Tick();
                 BasisGizmoManager.Render(BasisLocalCameraDriver.Position);
             }
             // Join the avatar cull scheduled back at the frame-sync window and write the changed
@@ -1030,6 +1063,7 @@ namespace Basis.EventDriver
             {
                 Basis.Scripts.Rendering.BasisVisibilitySystem.CompleteAndApply();
             }
+            Basis.Scripts.Contacts.BasisContactSystem.CompleteTransformRead();
 
             // One-shot NaN hunter for the Invalid AABB / IsFinite(distanceForSort) spam: names
             // the first non-finite camera/renderer and disarms. Armed from Basis/Debug/Finite

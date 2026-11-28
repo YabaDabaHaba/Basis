@@ -1,4 +1,6 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
+using Basis.Scripts.Audio;
 using Basis.Scripts.BasisSdk.Helpers;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Device_Management;
@@ -15,8 +17,9 @@ namespace Basis.Scripts.Networking.Receivers
     /// Receives, decodes, buffers, and plays remote voice audio for a networked player.
     /// Uses a single <see cref="BasisVoiceBuffer"/> for packet reordering and PCM playback.
     /// </summary>
+    [AutoStaticsCleanup]
     [Serializable]
-    public class BasisAudioReceiver
+    public partial class BasisAudioReceiver
     {
         [SerializeReference] public BasisRemoteAudioDriver BasisRemoteVisemeAudioDriver = null;
         public AudioSource audioSource;
@@ -34,6 +37,32 @@ namespace Basis.Scripts.Networking.Receivers
         public float[] resampledSegment;
         public volatile bool HasAudioSource = false;
         public volatile float DirectionalDampeningMultiplier = 1f;
+
+        /// <summary>
+        /// Boost for a player in <see cref="BasisTalkMode.Shout"/> — the "louder" half of shout,
+        /// the wider rolloff being the other. Not a constant: it is
+        /// <see cref="BasisVoiceAcoustics.ShoutBoost"/> at this listener's distance, so it is 1
+        /// point blank and grows out to <see cref="BasisShout.Gain"/>. Written by the transmit
+        /// tick on the main thread, consumed on the audio thread, and ramped there like every
+        /// other gain term, so entering or leaving shout does not step the waveform. It also
+        /// raises the <see cref="SoftLimit"/> ceiling, without which the limiter takes the boost
+        /// straight back off a signal the talker's own AGC already left near full scale.
+        /// </summary>
+        public volatile float ShoutGain = 1f;
+
+        /// <summary>
+        /// Last value handed to <see cref="ApplyRangeData"/>. A shouting player's source is given
+        /// <see cref="BasisShout.RangeMultiplier"/> times the hearing distance, so the range is no
+        /// longer the same for every remote and the transmit tick needs to know whose is stale.
+        /// </summary>
+        public float AppliedRange = -1f;
+
+        /// <summary>
+        /// The custom rolloff last handed to the AudioSource, kept so <see cref="RolloffAt"/> can
+        /// read it without GetCustomCurve, which returns a fresh AnimationCurve every call. Null
+        /// while the rolloff mode is one of the two with a closed form.
+        /// </summary>
+        public AnimationCurve RolloffCurve;
 
         /// <summary>
         /// High-shelf depth in dB from the listener cone-of-influence — the part of
@@ -65,6 +94,22 @@ namespace Basis.Scripts.Networking.Receivers
         // and a stale frame is harmless for an overlay, so no sync beyond volatile.
         public volatile float SourcePeak;
         private const float MeterReleaseFactor = 0.90f;
+
+        /// <summary>
+        /// Smoothed RMS of the decoded voice, tracked beside <see cref="SourcePeak"/> off the same
+        /// pre-attenuation signal. This is what <see cref="VoiceLevel01"/> reports, and RMS rather
+        /// than peak because a peak follower spikes on plosives and reads far hotter than the voice
+        /// sounds. Audio-thread writer, main-thread reader.
+        /// </summary>
+        public volatile float SourceRms;
+
+        /// <summary>
+        /// How loudly this player is talking, on <see cref="BasisVoiceLevel"/>'s shared 0..1 scale,
+        /// independent of everything attenuating them on the way to this listener. 0 whenever the
+        /// source is idle: a disabled AudioSource stops running OnAudioFilterRead, so the envelope
+        /// would otherwise freeze on whatever the last utterance ended at.
+        /// </summary>
+        public float VoiceLevel01 => IsAudioActive ? BasisVoiceLevel.RmsToUnit(SourceRms) : 0f;
 
         [System.NonSerialized] public BasisNetworkReceiver BasisNetworkReceiver;
 
@@ -199,6 +244,7 @@ namespace Basis.Scripts.Networking.Receivers
         // instead of stepping per callback (kills zippering on head movement /
         // DirectionalDampeningMultiplier changes).
         private float _lastGain;
+        private float _lastCeiling = 1f;
         private bool _gainPrimed;
 
         // Silence<->audio envelope: short ramp on underrun entry/exit to avoid
@@ -261,7 +307,7 @@ namespace Basis.Scripts.Networking.Receivers
 #if UNITY_SERVER
             return;
 #else
-            if (HasAudioSource)
+            if (HasAudioSource && decoder != null)
             {
                 // Pass MaxFrameSize (the buffer's true capacity) as available space so a
                 // 40 ms packet still decodes during in-flight transitions where this
@@ -292,7 +338,7 @@ namespace Basis.Scripts.Networking.Receivers
 #if UNITY_SERVER
             return;
 #else
-            if (!HasAudioSource) return;
+            if (!HasAudioSource || decoder == null) return;
             try
             {
                 pcmLength = decoder.Decode(data, length, pcmBuffer, RemoteOpusSettings.MaxFrameSize, false);
@@ -366,7 +412,7 @@ namespace Basis.Scripts.Networking.Receivers
 #if UNITY_SERVER
             return;
 #else
-            if (HasAudioSource)
+            if (HasAudioSource && decoder != null)
             {
                 try
                 {
@@ -393,7 +439,7 @@ namespace Basis.Scripts.Networking.Receivers
 #if UNITY_SERVER
             return;
 #else
-            if (!HasAudioSource) return;
+            if (!HasAudioSource || decoder == null) return;
             try
             {
                 pcmLength = decoder.Decode(data, length, pcmBuffer, RemoteOpusSettings.FrameSize, true);
@@ -428,6 +474,7 @@ namespace Basis.Scripts.Networking.Receivers
         private void DrainAndDecodeLocked()
         {
             _lastDrainDecoded = false;
+            if (_idleResetDone && !_catchupActive && (!VoiceBuffer.Started || (_starveEpisode && _starvePlcBudget == 0)) && VoiceBuffer.IsIdleRelaxed) return;
 
             // Mute creates a gap that Opus's own loss handling won't catch:
             // sender stops advancing sequence numbers, so the jitter buffer never
@@ -753,8 +800,30 @@ namespace Basis.Scripts.Networking.Receivers
             }
         }
 
+        /// <summary>
+        /// Attenuation this source applies at <paramref name="distance"/>, 0..1, matching whichever
+        /// rolloff mode the remote-audio settings put on it. Main thread; this is the headroom the
+        /// shout boost is allowed to spend, since the rolloff runs after the filter that applies it.
+        /// </summary>
+        public float RolloffAt(float distance)
+        {
+            if (audioSource == null) return 1f;
+            float max = Mathf.Max(0.01f, audioSource.maxDistance);
+            float min = Mathf.Max(0.01f, audioSource.minDistance);
+            switch (audioSource.rolloffMode)
+            {
+                case AudioRolloffMode.Custom:
+                    return RolloffCurve == null ? 1f : Mathf.Max(0f, RolloffCurve.Evaluate(Mathf.Clamp01(distance / max)));
+                case AudioRolloffMode.Linear:
+                    return Mathf.Clamp01(1f - (distance - min) / Mathf.Max(1e-4f, max - min));
+                default:
+                    return min / Mathf.Max(distance, min);
+            }
+        }
+
         public void ApplyRangeData(float Distance)
         {
+            AppliedRange = Distance;
             if (!HasAudioSource) return;
             audioSource.maxDistance = Distance;
             // Unity evaluates a custom rolloff at distance/maxDistance, so the curve
@@ -781,13 +850,17 @@ namespace Basis.Scripts.Networking.Receivers
                 audioSource.spatializePostEffects = true;
                 audioSource.enabled = true;
                 audioSource.Play();
-                audioSource.maxDistance = MaxDistance;
             }
             else if (!audioSource.enabled)
             {
                 audioSource.enabled = true;
                 audioSource.Play();
             }
+            // Outside the branch: a pooled source coming back for a second utterance keeps
+            // whatever range it was last given, which is the wrong one the moment ranges stopped
+            // being identical for every remote (a shouter carries BasisShout.RangeMultiplier×).
+            audioSource.maxDistance = MaxDistance;
+            AppliedRange = MaxDistance;
             _audioEnabled = true;
             _audioPlaying = true;
             HasAudioSource = true;
@@ -810,31 +883,6 @@ namespace Basis.Scripts.Networking.Receivers
             {
                 BasisDebug.LogError($"{ex}", BasisDebug.LogTag.Remote);
             }
-        }
-
-        /// <summary>
-        /// Swap the AudioSource's clip for a freshly-pooled one, in-place. The
-        /// existing clip is destroyed (not pooled) so a stale-sized clip can't
-        /// re-enter circulation when the pool's <see cref="BasisAudioClipPool.ClipBufferScalar"/>
-        /// has just changed. AudioSource, transform, viseme driver, and Steam Audio
-        /// component are all preserved — only the underlying clip is replaced.
-        /// </summary>
-        public void ReloadClip()
-        {
-            if (audioSource == null || BasisNetworkReceiver == null) return;
-
-            audioSource.Stop();
-
-            AudioClip oldClip = audioSource.clip;
-            audioSource.clip = null;
-            if (oldClip != null) AudioClip.Destroy(oldClip);
-
-            audioSource.clip = BasisAudioClipPool.Get(BasisNetworkReceiver.playerId);
-            audioSource.loop = true;
-            audioSource.Play();
-            _audioPlaying = true;
-            _audioEnabled = audioSource.enabled;
-            visemeDriver.AudioSourceInactive = !_audioEnabled;
         }
 
         public void UnloadAudioSource()
@@ -898,8 +946,9 @@ namespace Basis.Scripts.Networking.Receivers
             silentData ??= new float[RemoteOpusSettings.MaxFrameSize];
             BasisNetworkReceiver = networkedPlayer;
             LogOutputRateOnce();
+            BasisResamplerKernel.EnsureInstalled();
 
-#if UNITY_IOS && !UNITY_EDITOR
+#if (UNITY_IOS || UNITY_WEBGL) && !UNITY_EDITOR
             // iOS requires statically linked Opus library
             decoder = new OpusSharp.Core.Static.OpusDecoder(RemoteOpusSettings.NetworkSampleRate, RemoteOpusSettings.Channels);
 #else
@@ -974,6 +1023,12 @@ namespace Basis.Scripts.Networking.Receivers
 
         public void StartAudio(float MaxDistance)
         {
+#if UNITY_SERVER
+            // Headless never decodes (OnDecode* all early-return) and never owns an AudioSource,
+            // so the resample scratch pair is 8 KB per remote player that nothing ever reads.
+            // The guard used to sit below these allocations.
+            return;
+#else
             const int BufferSize = 1024;
             if (_inputScratch == null || _inputScratch.Length != BufferSize)
                 _inputScratch = new float[BufferSize];
@@ -989,9 +1044,6 @@ namespace Basis.Scripts.Networking.Receivers
             _resampleRatio = (float)RemoteOpusSettings.NetworkSampleRate / _cachedOutputRate;
             WarmResampler();
             ResetAudioThreadState();
-#if UNITY_SERVER
-            return;
-#endif
             if (BasisNetworkReceiver == null)
             {
                 BasisDebug.LogError("Missing Network Receiver Audio Receiver!", BasisDebug.LogTag.Remote);
@@ -1008,6 +1060,7 @@ namespace Basis.Scripts.Networking.Receivers
                 return;
             }
             LoadAudioSource(MaxDistance);
+#endif
         }
 
         public async void LoadAudioSource(float MaxDistance)
@@ -1044,10 +1097,13 @@ namespace Basis.Scripts.Networking.Receivers
             // its delay line must not be mutated from the main thread mid-callback.
             _sincResetRequested = true;
             _lastGain = 0f;
+            _lastCeiling = 1f;
             _gainPrimed = false;
             _fadeEnvelope = 0f;
             _lastOutputSample = 0f;
             _toneShaper.Reset();
+            SourcePeak = 0f;
+            SourceRms = 0f;
         }
 
         /// <summary>
@@ -1103,6 +1159,7 @@ namespace Basis.Scripts.Networking.Receivers
             {
                 // No signal this callback — bleed the level meter toward silence.
                 SourcePeak *= MeterReleaseFactor;
+                SourceRms = BasisVoiceLevel.Follow(SourceRms, 0f, (float)(msThisCallback * 0.001));
 
                 if (_fadeEnvelope > 0f)
                 {
@@ -1115,16 +1172,7 @@ namespace Basis.Scripts.Networking.Receivers
                 if (_fadeEnvelope > 0f)
                 {
                     float env = _fadeEnvelope;
-                    float last = _lastOutputSample;
-                    int idx = 0;
-                    for (int f = 0; f < frames; f++)
-                    {
-                        env -= FadeRampPerSample;
-                        if (env < 0f) env = 0f;
-                        float sample = last * env;
-                        for (int c = 0; c < channels; c++)
-                            output[idx++] = sample;
-                    }
+                    unsafe { fixed (float* dst = output) BasisVoiceOutputKernel.FadeOut(dst, frames, channels, &env, _lastOutputSample, FadeRampPerSample); }
                     _fadeEnvelope = env;
                     if (env <= 0f) _lastOutputSample = 0f;
                 }
@@ -1198,20 +1246,27 @@ namespace Basis.Scripts.Networking.Receivers
         }
 
         /// <summary>
-        /// Soft peak limiter: transparent below ±0.8, then a smooth knee that
-        /// asymptotically approaches ±1 instead of hard-clamping. Per-player volume can
-        /// boost up to 1.5×, which pushes loud syllables past full scale; a hard clamp
+        /// Soft peak limiter: transparent below ±0.8 of <paramref name="ceiling"/>, then a smooth
+        /// knee that asymptotically approaches ±ceiling instead of hard-clamping. Per-player volume
+        /// can boost up to 1.5×, which pushes loud syllables past full scale; a hard clamp
         /// there is audible buzz/crackle, so round the peaks instead. C1-continuous at the
-        /// knee (slope 1) and never exceeds ±1, so it can't overshoot the output buffer.
+        /// knee (slope 1) and never exceeds ±ceiling.
+        ///
+        /// The ceiling is 1 for everyone except a shouter. Theirs is <see cref="ShoutGain"/>,
+        /// which is bounded by the distance attenuation Unity applies after this filter — this
+        /// runs in OnAudioFilterRead, the 3D rolloff comes later — so peaks allowed past full
+        /// scale here are still under it by the time they reach the output buffer. Without that
+        /// the knee simply took the shout boost back off, since the talker's own AGC and limiter
+        /// deliver speech already sitting near full scale.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static float SoftLimit(float x)
+        internal static float SoftLimit(float x, float ceiling)
         {
-            const float t = 0.8f;        // linear region
-            const float range = 1f - t;  // headroom to the ±1 ceiling
+            float t = 0.8f * ceiling;      // linear region
+            float range = ceiling - t;     // headroom to the ±ceiling asymptote
             float ax = x < 0f ? -x : x;
             if (ax <= t) return x;
-            if (ax >= 8f) return x < 0f ? -1f : 1f; // guard Inf/huge -> NaN in the ratio
+            if (ax >= 8f * ceiling) return x < 0f ? -ceiling : ceiling; // guard Inf/huge -> NaN in the ratio
             float over = ax - t;
             float comp = t + range * (over / (over + range));
             return x < 0f ? -comp : comp;
@@ -1405,42 +1460,36 @@ namespace Basis.Scripts.Networking.Receivers
         /// <see cref="_lastOutputSample"/> so a subsequent underrun callback
         /// can fade out from the last real sample instead of stepping to zero.
         /// </summary>
-        private void ApplyGainAndWrite(ReadOnlySpan<float> source, Span<float> data, int frames, int channels)
+        private unsafe void ApplyGainAndWrite(ReadOnlySpan<float> source, Span<float> data, int frames, int channels)
         {
-            float targetGain = DirectionalDampeningMultiplier * SMModuleAudio.ActiveMainVolume * _perPlayerVolume;
+            float shoutGain = ShoutGain;
+            float targetGain = DirectionalDampeningMultiplier * SMModuleAudio.ActiveMainVolume * _perPlayerVolume * shoutGain;
+            float targetCeiling = shoutGain > 1f ? shoutGain : 1f;
             if (!_gainPrimed)
             {
                 _lastGain = targetGain;
+                _lastCeiling = targetCeiling;
                 _gainPrimed = true;
             }
             float gainStep = (targetGain - _lastGain) / Mathf.Max(1, frames);
+            float ceilingStep = (targetCeiling - _lastCeiling) / Mathf.Max(1, frames);
             float gain = _lastGain;
+            float ceiling = _lastCeiling;
             float env = _fadeEnvelope;
+            if (frames > source.Length) frames = source.Length;
+            if ((long)frames * channels > data.Length) frames = data.Length / channels;
 
-            float normStart = _normalizerAmp;
-            float normEnd = StepNormalizer(source, frames);
-            float normStep = (normEnd - normStart) / Mathf.Max(1, frames);
-            float norm = normStart;
-
-            int idx = 0;
-            float lastWritten = 0f;
             float blockPeak = 0f;
-            for (int f = 0; f < frames; f++)
+            double sumSq = 0.0;
+            float lastWritten = 0f;
+            float normStart = _normalizerAmp;
+            fixed (float* src = source, dst = data)
             {
-                if (env < 1f)
-                {
-                    env += FadeRampPerSample;
-                    if (env > 1f) env = 1f;
-                }
-                float raw = source[f];
-                float absRaw = raw < 0f ? -raw : raw;
-                if (absRaw > blockPeak) blockPeak = absRaw;
-                float sample = SoftLimit(raw * norm * gain * env);
-                for (int c = 0; c < channels; c++)
-                    data[idx++] = sample;
-                lastWritten = sample;
-                gain += gainStep;
-                norm += normStep;
+                BasisVoiceOutputKernel.Stats(src, frames, &sumSq, &blockPeak);
+                float normEnd = StepNormalizer(sumSq, blockPeak, frames);
+                float normStep = (normEnd - normStart) / Mathf.Max(1, frames);
+                BasisVoiceOutputKernel.GainWrite(src, dst, frames, channels, gain, gainStep, ceiling, ceilingStep, normStart, normStep, &env, FadeRampPerSample, &lastWritten);
+                _normalizerAmp = normEnd;
             }
 
             // Peak meter: instant attack to this callback's loudest sample, otherwise
@@ -1448,8 +1497,14 @@ namespace Basis.Scripts.Networking.Receivers
             // loud the speaker is independent of the attenuation applied to them.
             SourcePeak = blockPeak > SourcePeak ? blockPeak : SourcePeak * MeterReleaseFactor;
 
+            if (frames > 0)
+            {
+                int meterRate = outputSampleRate > 0 ? outputSampleRate : RemoteOpusSettings.NetworkSampleRate;
+                SourceRms = BasisVoiceLevel.Follow(SourceRms, Mathf.Sqrt((float)(sumSq / frames)), frames / (float)meterRate);
+            }
+
             _lastGain = targetGain;
-            _normalizerAmp = normEnd;
+            _lastCeiling = targetCeiling;
             _fadeEnvelope = env;
             _lastOutputSample = lastWritten;
         }
@@ -1460,7 +1515,7 @@ namespace Basis.Scripts.Networking.Receivers
         /// volume and distance dampening, so the estimate tracks how loud the talker
         /// actually is rather than how loud they are to you right now.
         /// </summary>
-        private float StepNormalizer(ReadOnlySpan<float> source, int frames)
+        private float StepNormalizer(double sumSq, float peak, int frames)
         {
             if (_normalizerResetRequested)
             {
@@ -1472,16 +1527,6 @@ namespace Basis.Scripts.Networking.Receivers
             if (!_normalizeLoudness || frames <= 0)
             {
                 return 1f;
-            }
-
-            double sumSq = 0.0;
-            float peak = 0f;
-            for (int f = 0; f < frames; f++)
-            {
-                float v = source[f];
-                sumSq += (double)v * v;
-                float magnitude = v < 0f ? -v : v;
-                if (magnitude > peak) peak = magnitude;
             }
 
             float frameRms = Mathf.Sqrt((float)(sumSq / frames));

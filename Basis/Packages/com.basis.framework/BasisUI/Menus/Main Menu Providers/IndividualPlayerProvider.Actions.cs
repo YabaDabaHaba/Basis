@@ -28,6 +28,7 @@ namespace Basis.BasisUI
             public Action Highlight;
             public Action TalkModes;
             public Action DirectConnection;
+            public Action Announce;
             public Action Shout;
             public Action EyeHeight;
         }
@@ -42,7 +43,7 @@ namespace Basis.BasisUI
         }
 
         /// <summary>
-        /// Whether the direct-connection button should refuse outright. A lock applied after the
+        /// Whether the direct-connection toggle should refuse outright. A lock applied after the
         /// fact doesn't tear down a session that is already up, so a live link still reports
         /// itself and can still be cancelled.
         /// </summary>
@@ -56,8 +57,16 @@ namespace Basis.BasisUI
                 (BasisNetworkModeration.GlobalDirectConnectLocked && !BasisNetworkModeration.LocalPlayerHasGlobalLockBypass());
         }
 
+        private static bool DirectConnectionLive(P2PState state) => state != P2PState.Idle && state != P2PState.Failed;
+
+        private static void SetDirectConnection(BasisRemotePlayer player, bool on)
+        {
+            if (player == null || !BasisNetworkPlayers.PlayerToNetworkedPlayer(player, out BasisNetworkPlayer net)) return;
+            if (DirectConnectionLive(BasisP2PManager.GetSessionState(net.playerId)) != on) ToggleDirectConnection(player);
+        }
+
         /// <summary>
-        /// Runs the direct-connection button's decision tree: cancel an in-flight or live session,
+        /// Runs the direct-connection toggle's decision tree: cancel an in-flight or live session,
         /// refuse with an explanation when the feature is locked locally or server-side, and
         /// otherwise confirm before handing both sides each other's IP address. Shared so the
         /// Actions tab and the Network tab cannot drift apart on the gating.
@@ -84,7 +93,8 @@ namespace Basis.BasisUI
                     BasisLocalization.Get("menu.individualPlayer.directConnection.serverLockedDialog.body"),
                     BasisLocalization.Get("ui.ok"),
                     _ => { },
-                    severity: BasisPanelSeverity.Caution);
+                    severity: BasisPanelSeverity.Caution,
+                    category: BasisNotificationCategory.Player);
                 return;
             }
 
@@ -95,7 +105,8 @@ namespace Basis.BasisUI
                     BasisLocalization.Get("menu.individualPlayer.directConnection.disabledDialog.body"),
                     BasisLocalization.Get("ui.ok"),
                     _ => { },
-                    severity: BasisPanelSeverity.Caution);
+                    severity: BasisPanelSeverity.Caution,
+                    category: BasisNotificationCategory.Player);
                 return;
             }
 
@@ -110,7 +121,8 @@ namespace Basis.BasisUI
                     if (!confirmed) return;
                     BasisP2PManager.SendRequest(playerId);
                 },
-                severity: BasisPanelSeverity.Hot);
+                severity: BasisPanelSeverity.Hot,
+                category: BasisNotificationCategory.Player);
         }
 
         /// <summary>
@@ -158,6 +170,75 @@ namespace Basis.BasisUI
             return settings;
         }
 
+        private static async System.Threading.Tasks.Task<BasisPlayerSettingsData> SetAvatarVisible(BasisRemotePlayer player, bool visible)
+        {
+            var settings = await BasisPlayerSettingsManager.RequestPlayerSettings(player.UUID);
+            return settings.AvatarVisible == visible ? settings : await ToggleAvatarVisible(player);
+        }
+
+        private static async System.Threading.Tasks.Task<BasisPlayerSettingsData> SetBlocked(BasisRemotePlayer player, bool blocked)
+        {
+            var settings = await BasisPlayerSettingsManager.RequestPlayerSettings(player.UUID);
+            if (settings.IsBlocked == blocked) return settings;
+            await ToggleBlockWithConfirmation(player);
+            return await BasisPlayerSettingsManager.RequestPlayerSettings(player.UUID);
+        }
+
+        private static async System.Threading.Tasks.Task<BasisPlayerSettingsData> SetMuted(BasisRemotePlayer player, bool muted)
+        {
+            var settings = await BasisPlayerSettingsManager.RequestPlayerSettings(player.UUID);
+            if ((settings.VolumeLevel <= 0f) == muted) return settings;
+            await ToggleMute(player);
+            return await BasisPlayerSettingsManager.RequestPlayerSettings(player.UUID);
+        }
+
+        private static void SetPinned(string uuid, bool pinned)
+        {
+            if (PinnedPlayers.IsPinned(uuid) != pinned) PinnedPlayers.Toggle(uuid);
+        }
+
+        private static void SetHighlighted(BasisRemotePlayer player, bool highlighted)
+        {
+            if (IsHighlighted(player) == highlighted) return;
+            if (!highlighted) ClearHighlight();
+            else if (BasisNetworkPlayers.PlayerToNetworkedPlayer(player, out BasisNetworkPlayer net)) SetHighlight(net);
+        }
+
+        private static void SetPrivateMember(ushort playerId, bool member)
+        {
+            if (BasisTalkModeManager.IsPrivateMember(playerId) != member) BasisTalkModeManager.TogglePrivateMember(playerId);
+        }
+
+        private static void SetTalkingOnlyTo(ushort playerId, bool only)
+        {
+            if (BasisTalkModeManager.IsTalkingOnlyTo(playerId) == only) return;
+            if (only) BasisTalkModeManager.SetThisPersonTarget(playerId);
+            else BasisTalkModeManager.StopThisPerson();
+        }
+
+        private static void SetAnnounceMode(ushort playerId, bool on)
+        {
+            if (BasisAnnounceAudioDriver.IsInAnnounceMode(playerId) == on) return;
+            if (on) BasisNetworkModeration.EnableAnnounceMode(playerId);
+            else BasisNetworkModeration.DisableAnnounceMode(playerId);
+        }
+
+        private static void SetShoutMode(ushort playerId, bool on)
+        {
+            if (BasisNetworkModeration.IsInShoutMode(playerId) == on) return;
+            if (on) BasisNetworkModeration.EnableShoutMode(playerId);
+            else BasisNetworkModeration.DisableShoutMode(playerId);
+        }
+
+        private static PanelToggle CreatePlayerToggle(RectTransform parent, string titleKey, string tooltipKey)
+        {
+            PanelToggle toggle = PanelToggle.CreateNewEntry(parent);
+            toggle.Descriptor.SetTitle(BasisLocalization.Get(titleKey));
+            toggle.Descriptor.SetDescription(string.Empty);
+            toggle.Descriptor.SetTooltip(BasisLocalization.Get(tooltipKey));
+            return toggle;
+        }
+
         /// <summary>
         /// Applies this player's eye height to the local avatar. Custom scale has to be on first
         /// or the applied height is ignored, so the toggle is flipped for the user rather than
@@ -182,8 +263,8 @@ namespace Basis.BasisUI
         }
 
         // Tiles are title-only, so they need width for the longest label ("Remove from Private
-        // Chat", "Request Direct Connection") rather than height. Flexible constraint means the
-        // grid reflows to one column on a narrow panel instead of clipping.
+        // Chat") rather than height. Flexible constraint means the grid reflows to one column on
+        // a narrow panel instead of clipping.
         private static readonly Vector2 ActionTileSize = new Vector2(320f, 64f);
 
         /// <summary>
@@ -273,35 +354,8 @@ namespace Basis.BasisUI
                 sync.Volume?.Invoke(await BasisPlayerSettingsManager.RequestPlayerSettings(player.UUID));
             };
 
-            // ---- Direct connection ----
             bool hasNetTarget = BasisNetworkPlayers.PlayerToNetworkedPlayer(player, out BasisNetworkPlayer netTarget);
             ushort netPlayerId = hasNetTarget ? netTarget.playerId : (ushort)0;
-
-            PanelButton directConnBtn = NewAction("menu.individualPlayer.directConnection.description");
-            void PaintDirectConn()
-            {
-                if (directConnBtn == null || directConnBtn.Descriptor == null) return;
-                P2PState state = BasisP2PManager.GetSessionState(netPlayerId);
-                string key;
-                if (DirectConnectionBlocked(state))
-                {
-                    key = "menu.individualPlayer.directConnection.disabled";
-                }
-                else
-                {
-                    key = state == P2PState.Idle || state == P2PState.Failed
-                        ? "menu.individualPlayer.directConnection.request"
-                        : "menu.individualPlayer.directConnection.cancel";
-                }
-                directConnBtn.Descriptor.SetTitle(BasisLocalization.Get(key));
-            }
-            PaintDirectConn();
-            sync.DirectConnection += PaintDirectConn;
-            directConnBtn.OnClicked += () =>
-            {
-                ToggleDirectConnection(player);
-                sync.DirectConnection?.Invoke();
-            };
 
             // ---- Pin ----
             string uuid = player.UUID;
@@ -410,8 +464,88 @@ namespace Basis.BasisUI
                 sync.AvatarVisible?.Invoke(await ToggleAvatarVisible(player));
             };
 
+            // ---- Announce mode (admin only, same gate the Admin tab uses) ----
+            if (hasNetTarget && BasisTalkModeManager.LocalCanAnnounce())
+            {
+                PanelButton announceBtn = NewAction("menu.individualPlayer.announce.description");
+                void PaintAnnounce()
+                {
+                    if (announceBtn == null || announceBtn.Descriptor == null) return;
+                    announceBtn.Descriptor.SetTitle(BasisLocalization.Get(
+                        BasisAnnounceAudioDriver.IsInAnnounceMode(netPlayerId)
+                            ? "menu.individualPlayer.announce.disable"
+                            : "menu.individualPlayer.announce.enable"));
+                }
+                PaintAnnounce();
+                sync.Announce += PaintAnnounce;
+                // No repaint here — announce is a server round trip, so RunAction repaints from
+                // BasisNetworkModeration.OnAnnounceModeChanged once the change actually lands.
+                announceBtn.OnClicked += () =>
+                {
+                    if (BasisAnnounceAudioDriver.IsInAnnounceMode(netPlayerId))
+                        BasisNetworkModeration.DisableAnnounceMode(netPlayerId);
+                    else
+                        BasisNetworkModeration.EnableAnnounceMode(netPlayerId);
+                };
+            }
+
+            // ---- Shout mode (admin only, same gate the Admin tab uses) ----
+            if (hasNetTarget && BasisTalkModeManager.LocalCanShout())
+            {
+                PanelButton shoutBtn = NewAction("menu.individualPlayer.shout.description");
+                void PaintShout()
+                {
+                    if (shoutBtn == null || shoutBtn.Descriptor == null) return;
+                    shoutBtn.Descriptor.SetTitle(BasisLocalization.Get(
+                        BasisNetworkModeration.IsInShoutMode(netPlayerId)
+                            ? "menu.individualPlayer.shout.disable"
+                            : "menu.individualPlayer.shout.enable"));
+                }
+                PaintShout();
+                sync.Shout += PaintShout;
+                // Same server round trip as announce, so the repaint comes from
+                // BasisNetworkModeration.OnShoutModeChanged once the grant lands.
+                shoutBtn.OnClicked += () =>
+                {
+                    if (BasisNetworkModeration.IsInShoutMode(netPlayerId))
+                        BasisNetworkModeration.DisableShoutMode(netPlayerId);
+                    else
+                        BasisNetworkModeration.EnableShoutMode(netPlayerId);
+                };
+            }
+
+            // Toggles sit under the tile grid rather than in it: a toggle row is a title, a
+            // description and the switch laid out across the full panel width, and a 320-wide
+            // grid cell clips the title to fit.
+            RectTransform rows = group.ContentParent;
+
+            // ---- Direct connection ----
+            PanelToggle directConnToggle = PanelToggle.CreateNewEntry(rows);
+            directConnToggle.Descriptor.SetTitle(BasisLocalization.Get("menu.individualPlayer.directConnection"));
+            directConnToggle.Descriptor.SetTooltip(BasisLocalization.Get("menu.individualPlayer.directConnection.description"));
+            void PaintDirectConn()
+            {
+                if (directConnToggle == null || directConnToggle.Descriptor == null) return;
+                P2PState state = BasisP2PManager.GetSessionState(netPlayerId);
+                bool live = state != P2PState.Idle && state != P2PState.Failed;
+                // Every paint reads the live session, so a link that drops, a request that is
+                // refused and a cancelled confirmation all put the switch back to off by itself.
+                directConnToggle.SetValueWithoutNotify(live);
+                directConnToggle.Descriptor.SetDescription(
+                    !live && DirectConnectionBlocked(state)
+                        ? BasisLocalization.Get("menu.individualPlayer.directConnection.disabled")
+                        : string.Empty);
+            }
+            PaintDirectConn();
+            sync.DirectConnection += PaintDirectConn;
+            directConnToggle.OnValueChanged += _ =>
+            {
+                ToggleDirectConnection(player);
+                sync.DirectConnection?.Invoke();
+            };
+
             // ---- Jiggle grabbing ----
-            PanelToggle jiggleGrabToggle = PanelToggle.CreateNewEntry(content);
+            PanelToggle jiggleGrabToggle = PanelToggle.CreateNewEntry(rows);
             jiggleGrabToggle.Descriptor.SetTitle(BasisLocalization.Get("menu.individualPlayer.jiggleGrab"));
             jiggleGrabToggle.Descriptor.SetDescription(string.Empty);
             jiggleGrabToggle.Descriptor.SetTooltip(BasisLocalization.Get("menu.individualPlayer.jiggleGrab.description"));
@@ -425,31 +559,6 @@ namespace Basis.BasisUI
             {
                 sync.JiggleGrab?.Invoke(await SetJiggleGrabAllowed(player, allowed));
             };
-
-            // ---- Shout mode (admin only, same gate the Admin tab uses) ----
-            if (hasNetTarget && BasisTalkModeManager.LocalCanShout())
-            {
-                PanelButton shoutBtn = NewAction("menu.individualPlayer.shout.description");
-                void PaintShout()
-                {
-                    if (shoutBtn == null || shoutBtn.Descriptor == null) return;
-                    shoutBtn.Descriptor.SetTitle(BasisLocalization.Get(
-                        BasisShoutAudioDriver.IsInShoutMode(netPlayerId)
-                            ? "menu.individualPlayer.shout.disable"
-                            : "menu.individualPlayer.shout.enable"));
-                }
-                PaintShout();
-                sync.Shout += PaintShout;
-                // No repaint here — shout is a server round trip, so RunAction repaints from
-                // BasisNetworkModeration.OnShoutModeChanged once the change actually lands.
-                shoutBtn.OnClicked += () =>
-                {
-                    if (BasisShoutAudioDriver.IsInShoutMode(netPlayerId))
-                        BasisNetworkModeration.DisableShoutMode(netPlayerId);
-                    else
-                        BasisNetworkModeration.EnableShoutMode(netPlayerId);
-                };
-            }
         }
     }
 }

@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.Universal;
@@ -5,7 +6,8 @@ using Basis.BasisUI;
 
 namespace BattlePhaze.SettingsManager.Integrations
 {
-    public class SMModuleQualityAndQualitySetURP : BasisSettingsBase
+    [AutoStaticsCleanup]
+    public partial class SMModuleQualityAndQualitySetURP : BasisSettingsBase
     {
         public UniversalAdditionalCameraData Data;
         public Camera Camera;
@@ -15,6 +17,7 @@ namespace BattlePhaze.SettingsManager.Integrations
 
         // --- Canonical setting key (from defaults) ---
         private static string K_QUALITY_LEVEL => BasisSettingsDefaults.QualityLevel.BindingKey; // "quality level"
+        private static string K_OPAQUE_DOWNSAMPLING => BasisSettingsDefaults.OpaqueDownsampling.BindingKey;
 
         // Profiles you can tune in Inspector
         [System.Serializable]
@@ -127,6 +130,11 @@ namespace BattlePhaze.SettingsManager.Integrations
 
         public override void ValidSettingsChange(string matchedSettingName, string optionValue)
         {
+            if (matchedSettingName == K_OPAQUE_DOWNSAMPLING)
+            {
+                ApplyOpaqueDownsampling(optionValue);
+                return;
+            }
             if (matchedSettingName != K_QUALITY_LEVEL)
                 return;
 
@@ -179,32 +187,32 @@ namespace BattlePhaze.SettingsManager.Integrations
             SMModuleShadowQualityURP.Apply(BasisSettingsDefaults.ShadowQuality.RawValue);
             SMModuleHDRURP.Apply(BasisSettingsDefaults.HDRSupport.RawValue);
 
-            // Very Low drops the local head's shadow-only clone; Low and above put it back.
+            // Very Low and Low drop the local head's shadow-only clone; Medium and above put it back.
             Basis.Scripts.Drivers.BasisAvatarDriver.ApplyLocalShadowCloneTier();
         }
 
         public override void ChangedSettings() { }
 
         // Per-tier values, cheapest first, indexed by BasisQualityTier.
-        private static readonly float[] LodBiasByTier = { 0.5f, 0.7f, 1f, 1.5f, 2f };
-        private static readonly SkinWeights[] SkinWeightsByTier =
+        [NoAutoStaticsCleanup] private static readonly float[] LodBiasByTier = { 0.5f, 0.7f, 1f, 1.5f, 2f };
+        [NoAutoStaticsCleanup] private static readonly SkinWeights[] SkinWeightsByTier =
         {
             SkinWeights.TwoBones, SkinWeights.FourBones, SkinWeights.FourBones,
             SkinWeights.Unlimited, SkinWeights.Unlimited,
         };
-        private static readonly int[] TextureMipmapLimitByTier = { 1, 0, 0, 0, 0 };
-        private static readonly int[] ColorGradingLutSizeByTier = { 16, 16, 32, 32, 32 };
-        private static readonly SoftShadowQuality[] SoftShadowQualityByTier =
+        [NoAutoStaticsCleanup] private static readonly int[] TextureMipmapLimitByTier = { 1, 0, 0, 0, 0 };
+        [NoAutoStaticsCleanup] private static readonly int[] ColorGradingLutSizeByTier = { 16, 16, 32, 32, 32 };
+        [NoAutoStaticsCleanup] private static readonly SoftShadowQuality[] SoftShadowQualityByTier =
         {
             SoftShadowQuality.Low, SoftShadowQuality.Low, SoftShadowQuality.Medium,
             SoftShadowQuality.High, SoftShadowQuality.High,
         };
-        private static readonly LightRenderingMode[] AdditionalLightsByTier =
+        [NoAutoStaticsCleanup] private static readonly LightRenderingMode[] AdditionalLightsByTier =
         {
             LightRenderingMode.Disabled, LightRenderingMode.PerVertex, LightRenderingMode.PerPixel,
             LightRenderingMode.PerPixel, LightRenderingMode.PerPixel,
         };
-        private static readonly DepthPrimingMode[] DepthPrimingByTier =
+        [NoAutoStaticsCleanup] private static readonly DepthPrimingMode[] DepthPrimingByTier =
         {
             DepthPrimingMode.Disabled, DepthPrimingMode.Disabled, DepthPrimingMode.Auto,
             DepthPrimingMode.Forced, DepthPrimingMode.Forced,
@@ -230,6 +238,8 @@ namespace BattlePhaze.SettingsManager.Integrations
         private static SoftShadowQuality _ceilSoftShadowQuality;
         private static LightRenderingMode _ceilAdditionalLights;
         private static DepthPrimingMode _ceilDepthPriming;
+        private static bool _opaqueDownsamplingCaptured;
+        private static Downsampling _authoredOpaqueDownsampling;
 
         private static void CaptureCeilings(UniversalRenderPipelineAsset asset, UniversalRendererData renderer)
         {
@@ -274,6 +284,8 @@ namespace BattlePhaze.SettingsManager.Integrations
         {
             UnityEditor.EditorApplication.playModeStateChanged -= OnEditorPlayModeStateChanged;
             UnityEditor.EditorApplication.playModeStateChanged += OnEditorPlayModeStateChanged;
+            UnityEditor.EditorApplication.playModeStateChanged -= RestoreOpaqueDownsampling;
+            UnityEditor.EditorApplication.playModeStateChanged += RestoreOpaqueDownsampling;
         }
 
         private static void OnEditorPlayModeStateChanged(UnityEditor.PlayModeStateChange change)
@@ -305,7 +317,36 @@ namespace BattlePhaze.SettingsManager.Integrations
 
             _ceilingsCaptured = false;
         }
+
+        private static void RestoreOpaqueDownsampling(UnityEditor.PlayModeStateChange change)
+        {
+            if (change != UnityEditor.PlayModeStateChange.ExitingPlayMode || !_opaqueDownsamplingCaptured)
+                return;
+            UniversalRenderPipelineAsset asset = QualitySettings.renderPipeline as UniversalRenderPipelineAsset;
+            if (asset != null)
+                asset.opaqueDownsampling = _authoredOpaqueDownsampling;
+            _opaqueDownsamplingCaptured = false;
+        }
 #endif
+
+        public static void ApplyOpaqueDownsampling(string optionValue)
+        {
+            UniversalRenderPipelineAsset asset = QualitySettings.renderPipeline as UniversalRenderPipelineAsset;
+            if (asset == null)
+                return;
+            if (!_opaqueDownsamplingCaptured)
+            {
+                _opaqueDownsamplingCaptured = true;
+                _authoredOpaqueDownsampling = asset.opaqueDownsampling;
+            }
+            switch (optionValue == null ? string.Empty : optionValue.ToLowerInvariant())
+            {
+                case "none": asset.opaqueDownsampling = Downsampling.None; break;
+                case "2x bilinear": asset.opaqueDownsampling = Downsampling._2xBilinear; break;
+                case "4x box": asset.opaqueDownsampling = Downsampling._4xBox; break;
+                case "4x bilinear": asset.opaqueDownsampling = Downsampling._4xBilinear; break;
+            }
+        }
 
         /// <summary>
         /// Cost rank for <see cref="LightRenderingMode"/>. The enum is not ordered by cost —

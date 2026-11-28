@@ -1,9 +1,7 @@
 using System.IO;
 using System.Text;
 using Basis.BasisUI;
-using TMPro;
 using UnityEngine;
-using UnityEngine.UI;
 
 namespace Basis.ImagePickup
 {
@@ -26,12 +24,8 @@ namespace Basis.ImagePickup
         private const string LimitNoneImportedKey =
             "imagePickup.popup.limit.noneImported";
         private const string AnimatedWarningKey = "imagePickup.popup.animated.warning";
-        private const float DescriptionHeightPadding = 24f;
-        private const float PanelViewportMargin = 80f;
-        private const float PanelWidthStep = 100f;
-        private const float FallbackMaximumPanelHeight = 900f;
-        private const float FallbackMaximumPanelWidth = 1100f;
-        private const float MinimumDescriptionFontSize = 18f;
+        private const string GifsLockedTitleKey = "imagePickup.popup.gifsLocked.title";
+        private const string GifsLockedDescriptionKey = "imagePickup.popup.gifsLocked.description";
 
         public static void Show(string path, string reason)
         {
@@ -41,6 +35,11 @@ namespace Basis.ImagePickup
         public static void ShowImageLimit(int currentCount, int requestedCount)
         {
             ShowDialogue(BasisLocalization.Get(LimitTitleKey), BuildBatchNotice(currentCount, requestedCount, 0, 0));
+        }
+
+        public static void ShowGifsLocked()
+        {
+            ShowDialogue(BasisLocalization.Get(GifsLockedTitleKey), BasisLocalization.Get(GifsLockedDescriptionKey));
         }
 
         public static void ShowBatchNotice(int currentCount, int requestedCount, int allowedCount, int animatedCount)
@@ -145,129 +144,9 @@ namespace Basis.ImagePickup
                     {
                         BasisMainMenu.Close();
                     }
-                }
+                },
+                category: BasisNotificationCategory.Content
             );
-
-            BasisMenuDialoguePanel dialogue = BasisMainMenu.Instance.Dialogue;
-            if (dialogue != null)
-            {
-                ResizeDialogueToContent(dialogue, title);
-            }
-        }
-
-        private static void ResizeDialogueToContent(BasisMenuDialoguePanel dialogue, string title)
-        {
-            BasisMenuPanel.PanelData panelData =
-                BasisMenuDialoguePanel.DialoguePanelData;
-            panelData.Title = title;
-            dialogue.LoadData(panelData);
-
-            TextMeshProUGUI descriptionLabel = dialogue.Descriptor.DescriptionLabel;
-            if (descriptionLabel == null)
-            {
-                LayoutRebuilder.ForceRebuildLayoutImmediate(dialogue.rectTransform);
-                return;
-            }
-
-            float originalFontSize = descriptionLabel.fontSize;
-            descriptionLabel.enableAutoSizing = false;
-            RebuildDialogueLayout(dialogue, descriptionLabel);
-            float baseDescriptionHeight = descriptionLabel.rectTransform.rect.height;
-
-            RectTransform parentRect = dialogue.rectTransform.parent as RectTransform;
-            float maximumHeight = GetMaximumPanelDimension(
-                parentRect != null ? parentRect.rect.height : 0f,
-                panelData.PanelSize.y,
-                FallbackMaximumPanelHeight
-            );
-            float maximumWidth = GetMaximumPanelDimension(
-                parentRect != null ? parentRect.rect.width : 0f,
-                panelData.PanelSize.x,
-                FallbackMaximumPanelWidth
-            );
-
-            Vector2 basePanelSize = panelData.PanelSize;
-            panelData.PanelSize = CalculateHeightFirstPanelSize(
-                basePanelSize,
-                baseDescriptionHeight,
-                descriptionLabel.preferredHeight,
-                maximumHeight
-            );
-            dialogue.LoadData(panelData);
-            RebuildDialogueLayout(dialogue, descriptionLabel);
-
-            while (DescriptionOverflows(descriptionLabel) && panelData.PanelSize.x + 0.5f < maximumWidth)
-            {
-                panelData.PanelSize.x = Mathf.Min(maximumWidth, panelData.PanelSize.x + PanelWidthStep);
-                dialogue.LoadData(panelData);
-                RebuildDialogueLayout(dialogue, descriptionLabel);
-            }
-
-            Vector2 fittedSize = CalculateHeightFirstPanelSize(
-                basePanelSize,
-                baseDescriptionHeight,
-                descriptionLabel.preferredHeight,
-                maximumHeight
-            );
-            fittedSize.x = panelData.PanelSize.x;
-            if (!Mathf.Approximately(fittedSize.y, panelData.PanelSize.y))
-            {
-                panelData.PanelSize = fittedSize;
-                dialogue.LoadData(panelData);
-                RebuildDialogueLayout(dialogue, descriptionLabel);
-            }
-
-            if (DescriptionOverflows(descriptionLabel))
-            {
-                descriptionLabel.enableAutoSizing = true;
-                descriptionLabel.fontSizeMax = originalFontSize;
-                descriptionLabel.fontSizeMin = Mathf.Min(originalFontSize, MinimumDescriptionFontSize);
-                RebuildDialogueLayout(dialogue, descriptionLabel);
-            }
-        }
-
-        internal static Vector2 CalculateHeightFirstPanelSize(
-            Vector2 basePanelSize,
-            float currentDescriptionHeight,
-            float preferredDescriptionHeight,
-            float maximumPanelHeight
-        )
-        {
-            if (preferredDescriptionHeight <= currentDescriptionHeight + 0.5f)
-                return basePanelSize;
-
-            float additionalHeight =
-                preferredDescriptionHeight
-                - currentDescriptionHeight
-                + DescriptionHeightPadding;
-            float clampedMaximumHeight = Mathf.Max(basePanelSize.y, maximumPanelHeight);
-            return new Vector2(basePanelSize.x, Mathf.Min(clampedMaximumHeight, basePanelSize.y + additionalHeight));
-        }
-
-        private static float GetMaximumPanelDimension(
-            float viewportDimension,
-            float baseDimension,
-            float fallbackMaximum
-        )
-        {
-            float viewportMaximum =
-                viewportDimension > PanelViewportMargin
-                    ? viewportDimension - PanelViewportMargin
-                    : fallbackMaximum;
-            return Mathf.Max(baseDimension, Mathf.Min(viewportMaximum, fallbackMaximum));
-        }
-
-        private static void RebuildDialogueLayout(BasisMenuDialoguePanel dialogue, TextMeshProUGUI descriptionLabel)
-        {
-            LayoutRebuilder.ForceRebuildLayoutImmediate(dialogue.rectTransform);
-            Canvas.ForceUpdateCanvases();
-            descriptionLabel.ForceMeshUpdate();
-        }
-
-        private static bool DescriptionOverflows(TextMeshProUGUI descriptionLabel)
-        {
-            return descriptionLabel.preferredHeight
-                > descriptionLabel.rectTransform.rect.height + 0.5f;
         }
 
         private static string EscapeRichText(string value)

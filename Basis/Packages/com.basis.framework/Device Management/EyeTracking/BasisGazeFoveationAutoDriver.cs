@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Scripts.Device_Management.Devices;
 using Basis.Scripts.Rendering;
@@ -17,7 +18,8 @@ namespace Basis.Scripts.Device_Management.EyeTracking
     /// It only manages VR VRS in response to eye tracking it turned on — it never forces a user's
     /// manual VR/desktop VRS choice off on its own. Pumped from the central tick; no MonoBehaviour.
     /// </summary>
-    public static class BasisGazeFoveationAutoDriver
+    [AutoStaticsCleanup]
+    public static partial class BasisGazeFoveationAutoDriver
     {
         private static bool _wasPresent;
         private static string _currentDeviceId;
@@ -25,7 +27,7 @@ namespace Basis.Scripts.Device_Management.EyeTracking
 
         public static void Simulate()
         {
-            if (!BasisVariableRateShadingFeature.IsSupported)
+            if (!BasisVariableRateShadingPass.HardwareUsable)
             {
                 return;
             }
@@ -79,11 +81,21 @@ namespace Basis.Scripts.Device_Management.EyeTracking
             _promptOpen = true;
 
             BasisGazeFoveationPrompt.Show(
-                onDecided: enabled =>
+                BasisEyeTrackingManager.HmdSourceName,
+                onDecided: choice =>
                 {
                     _promptOpen = false;
+                    if (choice == BasisFeatureDetectedPrompt.Choice.No)
+                    {
+                        return;
+                    }
+                    bool enabled = choice == BasisFeatureDetectedPrompt.Choice.Enable;
                     BasisSettingsSystem.SaveBool(DecidedKey(deviceId), true);
                     BasisSettingsSystem.SaveBool(EnabledKey(deviceId), enabled);
+                    if (enabled)
+                    {
+                        ApplyRecommendedRadii();
+                    }
                     SetVrVrs(enabled && BasisEyeTrackingManager.HmdEyeTrackingPresent);
                 },
                 onDismissed: () =>
@@ -91,6 +103,17 @@ namespace Basis.Scripts.Device_Management.EyeTracking
                     // Left undecided — re-ask the next time the headset is detected.
                     _promptOpen = false;
                 });
+        }
+
+        private static void ApplyRecommendedRadii()
+        {
+            BasisSettingsBinding<float> inner = BasisSettingsDefaults.VrsFovealInnerRadius;
+            BasisSettingsBinding<float> outer = BasisSettingsDefaults.VrsFovealOuterRadius;
+            if (inner.RawValue < inner.DefaultValue.GetDefault() || outer.RawValue < outer.DefaultValue.GetDefault() || outer.RawValue < inner.RawValue)
+            {
+                inner.ResetToDefault();
+                outer.ResetToDefault();
+            }
         }
 
         private static void SetVrVrs(bool on)

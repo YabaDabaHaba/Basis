@@ -1,8 +1,10 @@
-﻿using Basis.Scripts.Settings;
+using Unity.Scripting.LifecycleManagement;
+using Basis.Scripts.Settings;
 
 namespace Basis.MediaPipe
 {
     /// <summary>Persistent settings for webcam tracking, surfaced in the Settings "Webcam Tracking" tab.</summary>
+    [NoAutoStaticsCleanup]
     public static class BasisMediaPipeSettings
     {
         // First touch can precede BasisSettingsSystem reading the settings file (static init via
@@ -15,6 +17,9 @@ namespace Basis.MediaPipe
 
         public static readonly BasisSettingsBinding<bool> Enable =
             new BasisSettingsBinding<bool>("mediapipe_enable", new BasisPlatformDefault<bool>(false));
+
+        public static readonly BasisSettingsBinding<bool> AutoPrompt =
+            new BasisSettingsBinding<bool>("mediapipe_autoprompt", new BasisPlatformDefault<bool>(true));
 
         public static readonly BasisSettingsBinding<string> Camera =
             new BasisSettingsBinding<string>("mediapipe_camera", new BasisPlatformDefault<string>(string.Empty));
@@ -40,17 +45,11 @@ namespace Basis.MediaPipe
         public static readonly BasisSettingsBinding<bool> EnableBody =
             new BasisSettingsBinding<bool>("mediapipe_body", new BasisPlatformDefault<bool>(false));
 
-        public static readonly BasisSettingsBinding<bool> SwapHands =
-            new BasisSettingsBinding<bool>("mediapipe_swaphands", new BasisPlatformDefault<bool>(false));
-
         public static readonly BasisSettingsBinding<float> ArmHeadAnchor =
             new BasisSettingsBinding<float>("mediapipe_armheadanchor", new BasisPlatformDefault<float>(1f));
 
         public static readonly BasisSettingsBinding<bool> EnableArmElbowPole =
             new BasisSettingsBinding<bool>("mediapipe_armelbowpole", new BasisPlatformDefault<bool>(false));
-
-        public static readonly BasisSettingsBinding<float> ElbowRestBias =
-            new BasisSettingsBinding<float>("mediapipe_elbowrestbias", new BasisPlatformDefault<float>(0.5f));
 
         public static readonly BasisSettingsBinding<float> ChestMotion =
             new BasisSettingsBinding<float>("mediapipe_chestmotion", new BasisPlatformDefault<float>(0.6f));
@@ -69,20 +68,29 @@ namespace Basis.MediaPipe
         public static readonly BasisSettingsBinding<bool> InvertHeadRoll =
             new BasisSettingsBinding<bool>("mediapipe_invertheadroll", new BasisPlatformDefault<bool>(false));
 
-        public static readonly BasisSettingsBinding<float> HeadSmoothing =
-            new BasisSettingsBinding<float>("mediapipe_headsmoothing_v2", new BasisPlatformDefault<float>(0.8f));
-
-        public static readonly BasisSettingsBinding<float> FaceSmoothing =
-            new BasisSettingsBinding<float>("mediapipe_facesmoothing_v2", new BasisPlatformDefault<float>(0.8f));
-
-        public static readonly BasisSettingsBinding<float> HandSmoothing =
-            new BasisSettingsBinding<float>("mediapipe_handsmoothing_v2", new BasisPlatformDefault<float>(0.8f));
-
-        public static readonly BasisSettingsBinding<float> FingerSmoothing =
-            new BasisSettingsBinding<float>("mediapipe_fingersmoothing_v2", new BasisPlatformDefault<float>(0.8f));
-
         public static readonly BasisSettingsBinding<bool> HandRotation =
             new BasisSettingsBinding<bool>("mediapipe_handrotation", new BasisPlatformDefault<bool>(true));
+
+        public static readonly BasisSettingsBinding<bool> LowLightBoost =
+            new BasisSettingsBinding<bool>("mediapipe_lowlight", new BasisPlatformDefault<bool>(true));
+
+        public static readonly BasisSettingsBinding<bool> RejectGlitches =
+            new BasisSettingsBinding<bool>("mediapipe_rejectglitches", new BasisPlatformDefault<bool>(true));
+
+        public static readonly BasisSettingsBinding<string> PoseModel =
+            new BasisSettingsBinding<string>("mediapipe_posemodel", new BasisPlatformDefault<string>(BasisMediaPipeConfig.PoseModelLite));
+
+        public static readonly BasisSettingsBinding<bool> CameraFpsAuto =
+            new BasisSettingsBinding<bool>("mediapipe_camerafpsauto", new BasisPlatformDefault<bool>(true));
+
+        public static readonly BasisSettingsBinding<bool> ShowPreview =
+            new BasisSettingsBinding<bool>("mediapipe_preview_v2", new BasisPlatformDefault<bool>(false));
+
+        public static readonly BasisSettingsBinding<float> GazeStrength =
+            new BasisSettingsBinding<float>("mediapipe_gazestrength", new BasisPlatformDefault<float>(1f));
+
+        public static readonly BasisSettingsBinding<string> HeadNeutral =
+            new BasisSettingsBinding<string>("mediapipe_headneutral", new BasisPlatformDefault<string>(string.Empty));
 
         public static readonly BasisSettingsBinding<float> HeadPositionStrength =
             new BasisSettingsBinding<float>("mediapipe_headpositionstrength_v2", new BasisPlatformDefault<float>(0.6f));
@@ -116,6 +124,7 @@ namespace Basis.MediaPipe
         public static void LoadAll()
         {
             Enable.LoadBindingValue();
+            AutoPrompt.LoadBindingValue();
             Camera.LoadBindingValue();
             EnableFace.LoadBindingValue();
             EnableHands.LoadBindingValue();
@@ -123,21 +132,22 @@ namespace Basis.MediaPipe
             EnableHeadRotation.LoadBindingValue();
             EnableHandTracking.LoadBindingValue();
             EnableBody.LoadBindingValue();
-            SwapHands.LoadBindingValue();
             ArmHeadAnchor.LoadBindingValue();
             EnableArmElbowPole.LoadBindingValue();
-            ElbowRestBias.LoadBindingValue();
             ChestMotion.LoadBindingValue();
             Mirror.LoadBindingValue();
             InvertBlink.LoadBindingValue();
             InvertHeadYaw.LoadBindingValue();
             InvertHeadPitch.LoadBindingValue();
             InvertHeadRoll.LoadBindingValue();
-            HeadSmoothing.LoadBindingValue();
-            FaceSmoothing.LoadBindingValue();
-            HandSmoothing.LoadBindingValue();
-            FingerSmoothing.LoadBindingValue();
             HandRotation.LoadBindingValue();
+            LowLightBoost.LoadBindingValue();
+            RejectGlitches.LoadBindingValue();
+            PoseModel.LoadBindingValue();
+            CameraFpsAuto.LoadBindingValue();
+            ShowPreview.LoadBindingValue();
+            GazeStrength.LoadBindingValue();
+            HeadNeutral.LoadBindingValue();
             HeadPositionStrength.LoadBindingValue();
             HeadRotationStrength.LoadBindingValue();
             HeadHeight.LoadBindingValue();

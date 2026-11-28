@@ -8,23 +8,6 @@ using UnityEngine.UI;
 
 namespace Basis.BasisUI
 {
-    public enum ValueDisplayMode
-    {
-        Percentage,
-        Raw,
-        Meters,
-        Degrees,
-        percentageFromZero,
-        MemorySize,
-        /// <summary>
-        /// SI-style short form: 1k / 10k / 32.5k / 1.2M. Decimals are only shown
-        /// when the scaled value isn't a whole number, so clean round values stay
-        /// clean. Intended for large integer sliders like triangle / bone counts
-        /// where "2000000" is unreadable but "2M" is obvious at a glance.
-        /// </summary>
-        Compact,
-        Hz
-    }
 
     public class PanelSlider : PanelDataComponent<float>, IPointerDownHandler, IPointerUpHandler
     {
@@ -103,6 +86,49 @@ namespace Basis.BasisUI
 
         }
 
+        /// <summary>When a drag reaches the setting or callback.</summary>
+        public enum ApplyModes
+        {
+            /// <summary>Applies once, when the slider is let go.</summary>
+            OnRelease,
+            /// <summary>Applies as the handle moves, then saves when the slider is let go.</summary>
+            WhileDragging,
+        }
+
+        public ApplyModes ApplyMode = ApplyModes.OnRelease;
+
+        /// <summary>Every move of the handle under a drag, whatever <see cref="ApplyMode"/> is.</summary>
+        public Action<float> OnValueDragged;
+
+        public bool AppliesWhileDragging => ApplyMode == ApplyModes.WhileDragging;
+
+        /// <summary>A pointer or thumbstick took the handle.</summary>
+        public Action OnDragBegan;
+
+        /// <summary>The handle was let go, after the release value has been applied.</summary>
+        public Action OnDragEnded;
+
+        /// <summary>
+        /// Snap interval counted from <see cref="SliderSettings.SliderMin"/>; zero or less is off.
+        /// The top of the range stays reachable only when the range is a whole number of steps.
+        /// </summary>
+        public float Step;
+
+        public float Snap(float value)
+        {
+            if (!(Step > 0f) || SliderComponent == null) return value;
+            float min = SliderComponent.minValue, max = SliderComponent.maxValue;
+            float snapped = min + Mathf.Round((value - min) / Step) * Step;
+            if (snapped > max + Step * 0.001f) snapped -= Step;
+            return Mathf.Clamp(snapped, min, max);
+        }
+
+        /// <summary>
+        /// A bound setting previews at most this often. Some listeners rebuild real resources, the
+        /// same reason the thumbstick drive is held to this rate.
+        /// </summary>
+        public const float LivePreviewInterval = 0.1f;
+
         public TextMeshProUGUI CurrentValueLabel;
         public TextMeshProUGUI MinValueLabel;
         public TextMeshProUGUI MaxValueLabel;
@@ -135,6 +161,10 @@ namespace Basis.BasisUI
         private TweenScale _labelPunchTween;
         private bool _isDragging;
         private bool _fillPainted;
+        private bool _previewed;
+        private float _nextPreview;
+        private bool _dragOpen;
+        private bool _committed;
 
         protected override bool SupportsResetGesture => true;
 
@@ -201,6 +231,30 @@ namespace Basis.BasisUI
             SliderConfirmedListener.OnValueConfirmed += OnSliderConfirmed;
         }
 
+        /// <summary>
+        /// A rebuilt page hands a fresh slider to a setting a thumbstick may already be driving —
+        /// offer it back, or the reopened menu shows a handle frozen where the old page left it.
+        /// </summary>
+        public override void AssignBinding(BasisSettingsBinding<float> binding)
+        {
+            base.AssignBinding(binding);
+            BasisPanelJoystickBind.NotifySliderCreated(this);
+        }
+
+        /// <summary>
+        /// A slider is the one control a thumbstick can drive, so its options window offers one.
+        /// </summary>
+        protected override void AddPanelOptions(BasisMenuDialoguePanel dialogue) =>
+            BasisPanelJoystickBind.AddDialogueOption(this, dialogue);
+
+        protected override bool TryConformShareValue(ref float value)
+        {
+            if (SliderComponent == null) return false;
+            value = Snap(Mathf.Clamp(value, SliderComponent.minValue, SliderComponent.maxValue));
+            if (SliderComponent.wholeNumbers) value = Mathf.Round(value);
+            return true;
+        }
+
         public void OnPointerDown(PointerEventData eventData)
         {
             if (!Application.isPlaying) return;
@@ -222,10 +276,31 @@ namespace Basis.BasisUI
             EndDragVisual();
         }
 
+        /// <summary>
+        /// Hands the slider to a driver other than the pointer — a bound thumbstick
+        /// (<see cref="BasisPanelJoystickBind"/>) — for as long as it is moving the value. The
+        /// handle lifts as it would under a finger, and the fill tracks instantly instead of
+        /// starting a fresh colour tween on every frame of the sweep.
+        /// </summary>
+        public void SetExternalDrive(bool driving)
+        {
+            if (driving)
+            {
+                BeginDragVisual();
+                return;
+            }
+            EndDragVisual();
+        }
+
         // Scale up handle on grab
         private void BeginDragVisual()
         {
             _isDragging = true;
+            if (!_dragOpen)
+            {
+                _dragOpen = true;
+                OnDragBegan?.Invoke();
+            }
             if (_handleRect != null)
             {
                 if (_handleScaleTween != null && _handleScaleTween.Active && _handleScaleTween.Target == _handleRect) _handleScaleTween.Reset();
@@ -246,17 +321,89 @@ namespace Basis.BasisUI
             }
         }
 
-        // Applies visually, does not write to settings.
+        // Applies visually. Writes to settings only on release, unless applying while dragging.
         private void OnSliderValueChanged(float value)
         {
+            float snapped = Snap(value);
+            if (snapped != value)
+            {
+                SliderComponent.SetValueWithoutNotify(snapped);
+                value = SliderComponent.value;
+            }
+            bool moved = value != Value;
             Value = value;
             ApplyValue();
+            if (!moved) return;
+            _committed = false;
+            if (_isDragging) ReportDriven(value, true);
         }
 
-        // Applies to settings once the user is done moving the slider.
+        /// <summary>
+        /// A move made under a drag: the pointer's own, or a thumbstick's through
+        /// <see cref="BasisPanelJoystickBind"/>. The stick previews a bound setting itself, so it
+        /// passes <paramref name="preview"/> false for one.
+        /// </summary>
+        public void ReportDriven(float value, bool preview)
+        {
+            OnValueDragged?.Invoke(value);
+            if (preview && AppliesWhileDragging) PreviewLive(value);
+        }
+
+        /// <summary>Ends the drag <see cref="OnDragBegan"/> opened, once.</summary>
+        public void CloseDrag()
+        {
+            if (!_dragOpen) return;
+            _dragOpen = false;
+            OnDragEnded?.Invoke();
+        }
+
+        /// <summary>
+        /// Puts a dragged value in force without saving it. A bound setting goes through
+        /// <see cref="BasisSettingsBinding{T}.PreviewValue"/> at <see cref="LivePreviewInterval"/>;
+        /// a callback-driven slider hears every move. Release still commits through
+        /// <see cref="SetValue"/>, so the save happens once per drag.
+        /// </summary>
+        private void PreviewLive(float value)
+        {
+            if (SettingsBinding != null)
+            {
+                float now = Time.unscaledTime;
+                if (now < _nextPreview) return;
+                _nextPreview = now + LivePreviewInterval;
+                SettingsBinding.PreviewValue(value);
+            }
+            _previewed = true;
+            OnValueChanged?.Invoke(value);
+        }
+
+        // A menu closing under a drag gets no pointer up. Keep what was previewed rather than
+        // leave it in force but unsaved.
+        protected override void OnDisable()
+        {
+            base.OnDisable();
+            _isDragging = false;
+            if (_previewed && SliderComponent != null)
+            {
+                _previewed = false;
+                _committed = true;
+                SetValue(SliderComponent.value);
+            }
+            CloseDrag();
+        }
+
+        // Applies to settings once the user is done moving the slider. Pointer up and end drag
+        // both confirm; only the first commits a release.
         private void OnSliderConfirmed()
         {
+            if (_committed)
+            {
+                CloseDrag();
+                return;
+            }
+            _committed = true;
+            _previewed = false;
             SetValue(SliderComponent.value);
+            CloseDrag();
 
             // Punch the value label when user confirms
             if (Application.isPlaying && CurrentValueLabel != null)
@@ -432,38 +579,8 @@ namespace Basis.BasisUI
             _hasLastFormattedValue = true;
             _lastFormattedValue = Value;
 
-            string next;
-            switch (Settings.DisplayMode)
-            {
-                case ValueDisplayMode.Percentage:
-                    float range2 = SliderComponent.maxValue - SliderComponent.minValue;
-                    float normalized = (range2 > 0f) ? (Value - SliderComponent.minValue) / range2 : 0f;
-                    next = $"{Mathf.RoundToInt(normalized * 100f)}%";
-                    break;
-                case ValueDisplayMode.percentageFromZero:
-                    next = $"{Mathf.RoundToInt(Value * 100f)}%";
-                    break;
-                case ValueDisplayMode.Raw:
-                    next = Value.ToString(_cachedDecimalFormat);
-                    break;
-                case ValueDisplayMode.Meters:
-                    next = Value.ToString(_cachedDecimalFormat) + " m";
-                    break;
-                case ValueDisplayMode.Degrees:
-                    next = Value.ToString(_cachedDecimalFormat) + "°";
-                    break;
-                case ValueDisplayMode.MemorySize:
-                    next = FormatMemorySize(Value * 1024 * 1024, Settings.DecimalPlaces);
-                    break;
-                case ValueDisplayMode.Compact:
-                    next = FormatCompact(Value);
-                    break;
-                case ValueDisplayMode.Hz:
-                    next = Value.ToString(_cachedDecimalFormat) + " Hz";
-                    break;
-                default:
-                    return;
-            }
+            string next = FormatDisplayValue(Value);
+            if (next == null) return;
 
             // Dedup — dragging a slider fires ApplyValue many times per second, and the
             // rounded/formatted text is often identical between frames.
@@ -471,6 +588,48 @@ namespace Basis.BasisUI
             _lastCurrentValueText = next;
             CurrentValueLabel.SetText(next);
         }
+
+        /// <summary>
+        /// A value written the way this slider's value label writes it — same display mode, same
+        /// unit suffix — or null for a display mode with no text form.
+        /// </summary>
+        private string FormatDisplayValue(float value) => FormatValue(value, Settings, _cachedDecimalPlaces == Settings.DecimalPlaces ? _cachedDecimalFormat : null);
+
+        /// <summary>
+        /// A value written the way a slider with these settings labels it, or null for a display
+        /// mode with no text form. Lets a copy of a slider elsewhere (a favourite) read the same.
+        /// </summary>
+        public static string FormatValue(float value, SliderSettings settings) => FormatValue(value, settings, null);
+
+        private static string FormatValue(float value, SliderSettings settings, string decimalFormat)
+        {
+            decimalFormat ??= "0." + new string('#', Mathf.Max(0, settings.DecimalPlaces));
+            switch (settings.DisplayMode)
+            {
+                case ValueDisplayMode.Percentage:
+                    float range = settings.SliderMax - settings.SliderMin;
+                    float normalized = (range > 0f) ? (value - settings.SliderMin) / range : 0f;
+                    return $"{Mathf.RoundToInt(normalized * 100f)}%";
+                case ValueDisplayMode.percentageFromZero:
+                    return $"{Mathf.RoundToInt(value * 100f)}%";
+                case ValueDisplayMode.Raw:
+                    return value.ToString(decimalFormat);
+                case ValueDisplayMode.Meters:
+                    return value.ToString(decimalFormat) + " m";
+                case ValueDisplayMode.Degrees:
+                    return value.ToString(decimalFormat) + "°";
+                case ValueDisplayMode.MemorySize:
+                    return FormatMemorySize(value * 1024 * 1024, settings.DecimalPlaces);
+                case ValueDisplayMode.Compact:
+                    return FormatCompact(value);
+                case ValueDisplayMode.Hz:
+                    return value.ToString(decimalFormat) + " Hz";
+                default:
+                    return null;
+            }
+        }
+
+        protected override string FormatSettingValue(float value) => FormatDisplayValue(value) ?? base.FormatSettingValue(value);
         private static string FormatMemorySize(float bytes, int decimalPlaces = 2)
         {
             if (bytes < 0f)

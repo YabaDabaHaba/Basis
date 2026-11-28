@@ -1,10 +1,12 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
 
+[AutoStaticsCleanup]
 [System.Serializable]
-public class BasisBundleConnector
+public partial class BasisBundleConnector
 {
     public string UniqueVersion;
     [SerializeField]
@@ -38,6 +40,13 @@ public class BasisBundleConnector
         // this field existed deserialize with null — display layer treats null/empty
         // as "Unknown".
         public string GraphicsPipeline;
+        // What this bundle IS, stamped from the BasisContentBase the SDK was asked to build:
+        // AvatarContentKind, PropContentKind or SceneContentKind. The component census below can
+        // only ever say what a bundle CONTAINS, so it mis-files anything holding a component of
+        // another kind — a prop that ended up with a BasisAvatar welded onto it read back as an
+        // avatar. Older bundles built before this field existed deserialize with null, which sends
+        // the reader back to the census.
+        public string ContentKind;
         // Placement the prop's BasisProp component asks for, harvested at build time so a client
         // can honor it before the AssetBundle is downloaded. Older bundles built before this field
         // existed deserialize with Placement = Unspecified, which clients treat as "no request"
@@ -91,6 +100,39 @@ public class BasisBundleConnector
     /// <see cref="BasisBundleGenerated.GenericAvatarDataJson"/>.
     /// </summary>
     public const string GltfAssetMode = "GLTF";
+    /// <summary>
+    /// AssetMode of a section built from a Unity scene. Only the scene branch of the SDK build
+    /// pipeline writes it, and it writes it for every world ever built, so it names a world
+    /// outright — unlike the component census, which also counts the props and avatars standing
+    /// inside the world alongside its BasisScene.
+    /// </summary>
+    public const string SceneAssetMode = "Scene";
+    /// <summary>
+    /// AssetMode of a section built from a prefab: an avatar or a prop, told apart by
+    /// <see cref="BasisMetaData.ContentKind"/> (or, on bundles built before it, the census).
+    /// </summary>
+    public const string GameObjectAssetMode = "GameObject";
+
+    /// <summary><see cref="BasisMetaData.ContentKind"/> of a bundle built from a BasisAvatar.</summary>
+    public const string AvatarContentKind = "Avatar";
+    /// <summary><see cref="BasisMetaData.ContentKind"/> of a bundle built from a BasisProp.</summary>
+    public const string PropContentKind = "Prop";
+    /// <summary><see cref="BasisMetaData.ContentKind"/> of a bundle built from a BasisScene.</summary>
+    public const string SceneContentKind = "Scene";
+
+    /// <summary>
+    /// True when the bundle carries a build-time <see cref="BasisMetaData.ContentKind"/> stamp
+    /// equal to <paramref name="contentKind"/>. False for every bundle built before the stamp
+    /// existed, which leaves the caller on its old detection path.
+    /// </summary>
+    public static bool IsContentKind(BasisBundleConnector connector, string contentKind)
+    {
+        return connector != null && string.Equals(connector.MetaData.ContentKind, contentKind, StringComparison.OrdinalIgnoreCase);
+    }
+    public static bool HasAuthorship(BasisBundleAuthorship authorship)
+    {
+        return !string.IsNullOrWhiteSpace(authorship.Author) || !string.IsNullOrWhiteSpace(authorship.Contact) || !string.IsNullOrWhiteSpace(authorship.License) || !string.IsNullOrWhiteSpace(authorship.Credits);
+    }
 
     public bool GetPlatform(out BasisBundleGenerated platformBundle)
     {
@@ -115,6 +157,26 @@ public class BasisBundleConnector
     {
         return bundle != null && string.Equals(bundle.AssetMode, GltfAssetMode, StringComparison.OrdinalIgnoreCase);
     }
+    public static bool IsSceneMode(BasisBundleGenerated bundle)
+    {
+        return bundle != null && string.Equals(bundle.AssetMode, SceneAssetMode, StringComparison.OrdinalIgnoreCase);
+    }
+    /// <summary>
+    /// True when any section of this bundle was built from a scene, which makes the whole bundle a
+    /// world. Reads every section rather than the one matching this platform, so a world built for
+    /// another platform is still recognised as a world here.
+    /// </summary>
+    public static bool IsSceneBundle(BasisBundleConnector connector)
+    {
+        BasisBundleGenerated[] sections = connector?.BasisBundleGenerated;
+        if (sections == null) return false;
+
+        for (int Index = 0; Index < sections.Length; Index++)
+        {
+            if (IsSceneMode(sections[Index])) return true;
+        }
+        return false;
+    }
     private static readonly Dictionary<string, HashSet<RuntimePlatform>> platformMappings = new Dictionary<string, HashSet<RuntimePlatform>>()
     {
         { Enum.GetName(typeof(BuildTarget), BuildTarget.StandaloneWindows), new HashSet<RuntimePlatform> { RuntimePlatform.WindowsEditor, RuntimePlatform.WindowsPlayer, RuntimePlatform.WindowsServer } },
@@ -122,7 +184,8 @@ public class BasisBundleConnector
         { Enum.GetName(typeof(BuildTarget), BuildTarget.StandaloneOSX), new HashSet<RuntimePlatform> { RuntimePlatform.OSXPlayer, RuntimePlatform.OSXEditor } },
         { Enum.GetName(typeof(BuildTarget), BuildTarget.Android), new HashSet<RuntimePlatform> { RuntimePlatform.Android } },
         { Enum.GetName(typeof(BuildTarget), BuildTarget.StandaloneLinux64), new HashSet<RuntimePlatform> { RuntimePlatform.LinuxEditor, RuntimePlatform.LinuxPlayer, RuntimePlatform.LinuxServer } },
-        { Enum.GetName(typeof(BuildTarget), BuildTarget.iOS), new HashSet<RuntimePlatform> { RuntimePlatform.IPhonePlayer } }
+        { Enum.GetName(typeof(BuildTarget), BuildTarget.iOS), new HashSet<RuntimePlatform> { RuntimePlatform.IPhonePlayer } },
+        { Enum.GetName(typeof(BuildTarget), BuildTarget.WebGL), new HashSet<RuntimePlatform> { RuntimePlatform.WebGLPlayer } }
     };
     public static string DebugOfPlatforms(BasisBundleConnector connector = null)
     {
@@ -177,6 +240,10 @@ public class BasisBundleConnector
     {
         return platformMappings.TryGetValue(platformRequest, out var validPlatforms) && validPlatforms.Contains(Application.platform);
     }
+    public static bool PlatformMatch(string platformRequest, RuntimePlatform platform)
+    {
+        return platformRequest != null && platformMappings.TryGetValue(platformRequest, out var validPlatforms) && validPlatforms.Contains(platform);
+    }
 }
 
 [System.Serializable]
@@ -197,6 +264,7 @@ public class BasisBundleDescription
     // Older bundles built before this field existed deserialize with null — clients treat
     // null/empty as "no group" and show the entry standalone.
     public string ContentGroupId;
+    public BasisBundleAuthorship Authorship;
     public BasisBundleDescription()
     {
 
@@ -207,6 +275,21 @@ public class BasisBundleDescription
         AssetBundleDescription = assetBundleDescription ?? throw new ArgumentNullException(nameof(assetBundleDescription));
         AssetBundleIcon = assetBundleIcon;
     }
+    public BasisBundleDescription WithAuthorFallback(string author)
+    {
+        if (!string.IsNullOrWhiteSpace(Authorship.Author) || string.IsNullOrWhiteSpace(author)) return this;
+        BasisBundleDescription copy = (BasisBundleDescription)MemberwiseClone();
+        copy.Authorship.Author = author;
+        return copy;
+    }
+}
+[System.Serializable]
+public struct BasisBundleAuthorship
+{
+    public string Author;
+    public string Contact;
+    public string License;
+    public string Credits;
 }
 [System.Serializable]
 public class BasisBundleGenerated
@@ -219,6 +302,14 @@ public class BasisBundleGenerated
     public string Password;//this unlocks the bundle
     public string Platform;//Deployed Platform
     public long EndByte;
+    // Length of the encrypted Unity AssetBundle at the start of this section. When zero, the
+    // whole section is the AssetBundle (the layout used by every BEE produced before PSO
+    // sidecars). New sections may append independently encrypted graphics-state files after it.
+    public long AssetBundleEndByte;
+    // Optional content-scoped GraphicsStateCollection captures. These are shader/graphics-state
+    // descriptions, not driver binaries: the receiving GPU still creates its own PSOs locally.
+    // Entries are generated from the content's mesh/material pairs during BEE construction.
+    public BasisGraphicsStatePayload[] GraphicsStatePayloads;
     // Graphics APIs this section's shaders were compiled against, in PlayerSettings
     // priority order (e.g. ["Direct3D11", "Direct3D12", "Vulkan"] for Windows64,
     // ["Vulkan", "OpenGLES3"] for Android). Verbatim GraphicsDeviceType.ToString()
@@ -246,4 +337,17 @@ public class BasisBundleGenerated
         EndByte = endbyte;
         GraphicsAPIs = graphicsAPIs;
     }
+}
+
+[System.Serializable]
+public class BasisGraphicsStatePayload
+{
+    public string GraphicsAPI;
+    public string RuntimePlatform;
+    public string QualityLevelName;
+    // Byte range relative to the beginning of this platform section. The payload is encrypted
+    // independently with the BEE password so the AssetBundle and sidecar can be decrypted alone.
+    public long Offset;
+    public long Length;
+    public int VariantCount;
 }

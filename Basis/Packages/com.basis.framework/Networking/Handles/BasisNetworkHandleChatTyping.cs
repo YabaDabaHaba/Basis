@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Network.Core;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Networking;
@@ -7,9 +8,10 @@ using System.Threading;
 /// <summary>
 /// Sends and receives transient player chat typing state on EventsChannel.
 /// </summary>
-public static class BasisNetworkHandleChatTyping
+[AutoStaticsCleanup]
+public static partial class BasisNetworkHandleChatTyping
 {
-    private static ThreadLocal<NetDataWriter> threadLocalWriter;
+    [NoAutoStaticsCleanup] private static ThreadLocal<NetDataWriter> threadLocalWriter;
     private static bool initialized;
     private static bool hasLastSentTypingState;
     private static bool lastSentTypingState;
@@ -87,6 +89,16 @@ public static void Shutdown()
         if (networkPlayer.Player is not BasisRemotePlayer remotePlayer)
         {
             return;
+        }
+
+        // Typing shares the chat bubble, so it obeys the same visibility controls as messages:
+        // global chat-off, blocks, and the per-player hide-chat setting. Coerce to false rather
+        // than dropping so an earlier visible "typing" always converges to cleared.
+        if (isTyping && (Basis.BasisUI.BasisSettingsDefaults.ChatDisabled.RawValue
+            || remotePlayer.IsEffectivelyBlocked
+            || (BasisPlayerSettingsManager.TryGetCached(remotePlayer.UUID, out var settings) && !settings.ChatVisible)))
+        {
+            isTyping = false;
         }
 
         remotePlayer.IsChatTyping = isTyping;

@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
 using Unity.Collections;
@@ -12,41 +13,47 @@ namespace Basis.Scripts.Rendering
         public Renderer[] Renderers;
     }
 
-    public static class BasisVisibilityDatabase
+    [AutoStaticsCleanup]
+    public static partial class BasisVisibilityDatabase
     {
         public const int InvalidHandle = -1;
         private const int InitialCapacity = 256;
 
-        public static NativeArray<float3> Centers;
+        [NoAutoStaticsCleanup] public static NativeArray<float3> Centers;
 
         /// <summary>Unscaled extents as registered. The bounds job scales these into <see cref="Extents"/>.</summary>
-        public static NativeArray<float3> BaseExtents;
+        [NoAutoStaticsCleanup] public static NativeArray<float3> BaseExtents;
 
         /// <summary>World extents the cull actually tests against.</summary>
-        public static NativeArray<float3> Extents;
-        public static NativeArray<uint> Flags;
-        public static NativeArray<uint> VisibleMask;
-        public static NativeArray<byte> AppliedVisible;
+        [NoAutoStaticsCleanup] public static NativeArray<float3> Extents;
+        [NoAutoStaticsCleanup] public static NativeArray<uint> Flags;
+        [NoAutoStaticsCleanup] public static NativeArray<uint> VisibleMask;
+        [NoAutoStaticsCleanup] public static NativeArray<byte> AppliedVisible;
 
         /// <summary>
         /// Roots of every entry that has one, packed dense for <c>IJobParallelForTransform</c>.
         /// <see cref="DenseToSlot"/> maps a row here back to its database slot; <see cref="SlotToDense"/>
         /// is the inverse so removal is O(1) instead of a scan.
         /// </summary>
-        public static TransformAccessArray Roots;
-        public static NativeList<int> DenseToSlot;
-        public static NativeArray<int> SlotToDense;
+        [NoAutoStaticsCleanup] public static TransformAccessArray Roots;
+        [NoAutoStaticsCleanup] public static NativeList<int> DenseToSlot;
+        [NoAutoStaticsCleanup] public static NativeArray<int> SlotToDense;
 
         public static BasisVisibilityBinding[] Bindings = Array.Empty<BasisVisibilityBinding>();
 
         private static readonly Stack<int> FreeSlots = new Stack<int>();
         private static int _capacity;
         private static int _count;
+        private static int _cullableCount;
+        private static int _culledCount;
 
         public static int Count => _count;
         public static int Capacity => _capacity;
         public static int DynamicCount => DenseToSlot.IsCreated ? DenseToSlot.Length : 0;
         public static bool IsCreated => Centers.IsCreated;
+
+        public static int CullableCount => _cullableCount;
+        public static int CulledCount => _culledCount;
 
         public static void EnsureCreated()
         {
@@ -77,6 +84,8 @@ namespace Basis.Scripts.Rendering
             FreeSlots.Clear();
             _capacity = 0;
             _count = 0;
+            _cullableCount = 0;
+            _culledCount = 0;
         }
 
         public static int Register(Renderer[] renderers, Transform root, float3 center, float3 extents, BasisVisibilityFlags flags)
@@ -104,13 +113,20 @@ namespace Basis.Scripts.Rendering
                 _count++;
             }
 
+            uint stored = (uint)(flags | BasisVisibilityFlags.Active);
+
             Centers[slot] = center;
             BaseExtents[slot] = extents;
             Extents[slot] = extents;
-            Flags[slot] = (uint)(flags | BasisVisibilityFlags.Active);
+            Flags[slot] = stored;
             VisibleMask[slot] = uint.MaxValue;
             AppliedVisible[slot] = 1;
             SlotToDense[slot] = InvalidHandle;
+
+            if (IsCullable(stored))
+            {
+                _cullableCount++;
+            }
 
             Bindings[slot] = new BasisVisibilityBinding
             {
@@ -136,6 +152,15 @@ namespace Basis.Scripts.Rendering
 
             RestoreRenderers(Bindings[handle]);
             RemoveRoot(handle);
+
+            if (IsCullable(Flags[handle]))
+            {
+                _cullableCount--;
+            }
+            if (AppliedVisible[handle] == 0)
+            {
+                _culledCount--;
+            }
 
             Flags[handle] = (uint)BasisVisibilityFlags.None;
             VisibleMask[handle] = uint.MaxValue;
@@ -184,7 +209,10 @@ namespace Basis.Scripts.Rendering
             {
                 return;
             }
-            Flags[handle] = (uint)(flags | BasisVisibilityFlags.Active);
+            uint previous = Flags[handle];
+            uint next = (uint)(flags | BasisVisibilityFlags.Active);
+            Flags[handle] = next;
+            ApplyCullableDelta(previous, next);
         }
 
         public static void SetCullEligible(int handle, bool eligible)
@@ -194,7 +222,8 @@ namespace Basis.Scripts.Rendering
             {
                 return;
             }
-            uint current = Flags[handle];
+            uint previous = Flags[handle];
+            uint current = previous;
             if (eligible)
             {
                 current |= (uint)BasisVisibilityFlags.CullEligible;
@@ -204,6 +233,35 @@ namespace Basis.Scripts.Rendering
                 current &= ~(uint)BasisVisibilityFlags.CullEligible;
             }
             Flags[handle] = current;
+            ApplyCullableDelta(previous, current);
+        }
+
+        public static void SetApplied(int handle, bool visible)
+        {
+            byte value = visible ? (byte)1 : (byte)0;
+            if (AppliedVisible[handle] == value)
+            {
+                return;
+            }
+            AppliedVisible[handle] = value;
+            _culledCount += visible ? -1 : 1;
+        }
+
+        private static void ApplyCullableDelta(uint previous, uint next)
+        {
+            bool was = IsCullable(previous);
+            bool now = IsCullable(next);
+            if (was != now)
+            {
+                _cullableCount += now ? 1 : -1;
+            }
+        }
+
+        private static bool IsCullable(uint flags)
+        {
+            const uint Required = (uint)(BasisVisibilityFlags.Active | BasisVisibilityFlags.CullEligible);
+            return (flags & Required) == Required
+                && (flags & (uint)BasisVisibilityFlags.AlwaysVisible) == 0;
         }
 
         public static bool IsValid(int handle)
@@ -223,6 +281,7 @@ namespace Basis.Scripts.Rendering
                     AppliedVisible[index] = 1;
                 }
             }
+            _culledCount = 0;
         }
 
         private static void RestoreRenderers(BasisVisibilityBinding binding)

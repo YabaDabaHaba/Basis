@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
 using UnityEngine;
@@ -7,8 +8,9 @@ namespace Basis.BasisUI
     /// <summary>
     /// This is the backing data that supports and manages the MenuInstance in the scene.
     /// </summary>
+    [AutoStaticsCleanup]
     [Serializable]
-    public abstract class BasisMenuBase<TMenu> where TMenu : BasisMenuBase<TMenu>
+    public abstract partial class BasisMenuBase<TMenu> where TMenu : BasisMenuBase<TMenu>
     {
 
         public static implicit operator bool(BasisMenuBase<TMenu> menu) => menu != null;
@@ -138,6 +140,17 @@ namespace Basis.BasisUI
             {
                 ActiveProvider.OnReleaseEvent();
             }
+
+            if (ActiveMenu) ActiveMenu.ReleaseInstance();
+            ActiveMenu = null;
+            ActiveProvider = null;
+
+            foreach (PanelButton button in ProviderButtons)
+            {
+                if (button) button.ReleaseInstance();
+            }
+            ProviderButtons.Clear();
+
             if (MenuObjectInstance) MenuObjectInstance.ReleaseInstance();
         }
 
@@ -148,10 +161,11 @@ namespace Basis.BasisUI
             string deny,
             Action<bool> callback,
             bool divertible = false,
-            BasisPanelSeverity severity = BasisPanelSeverity.None)
+            BasisPanelSeverity severity = BasisPanelSeverity.None,
+            BasisNotificationCategory category = BasisNotificationCategory.System)
         {
             bool route = divertible && BasisNotificationCenter.RouteToNotifications;
-            if (!route && Dialogue)
+            if (!route && Dialogue && !Dialogue.IsReleased)
             {
                 BasisDebug.LogWarning("An existing Dialogue window is already active.");
                 return;
@@ -163,7 +177,8 @@ namespace Basis.BasisUI
                 deny,
                 callback,
                 divertible,
-                severity);
+                severity,
+                category);
             if (!route) Dialogue = created;
         }
 
@@ -173,10 +188,11 @@ namespace Basis.BasisUI
             string accept,
             Action<bool> callback,
             bool divertible = false,
-            BasisPanelSeverity severity = BasisPanelSeverity.None)
+            BasisPanelSeverity severity = BasisPanelSeverity.None,
+            BasisNotificationCategory category = BasisNotificationCategory.System)
         {
             bool route = divertible && BasisNotificationCenter.RouteToNotifications;
-            if (!route && Dialogue)
+            if (!route && Dialogue && !Dialogue.IsReleased)
             {
                 BasisDebug.LogWarning("An existing Dialogue window is already active.");
                 return;
@@ -187,7 +203,8 @@ namespace Basis.BasisUI
                 accept,
                 callback,
                 divertible,
-                severity);
+                severity,
+                category);
             if (!route) Dialogue = created;
         }
     }

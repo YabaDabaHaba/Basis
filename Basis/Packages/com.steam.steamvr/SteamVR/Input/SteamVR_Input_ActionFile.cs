@@ -16,12 +16,14 @@ namespace Valve.VR
         public List<SteamVR_Input_ActionFile_Action> actions = new List<SteamVR_Input_ActionFile_Action>();
         public List<SteamVR_Input_ActionFile_ActionSet> action_sets = new List<SteamVR_Input_ActionFile_ActionSet>();
         public List<SteamVR_Input_ActionFile_DefaultBinding> default_bindings = new List<SteamVR_Input_ActionFile_DefaultBinding>();
+#pragma warning disable UAC1009
         public List<Dictionary<string, string>> localization = new List<Dictionary<string, string>>();
+#pragma warning restore UAC1009
 
         [JsonIgnore]
         public string filePath;
 
-        [JsonIgnore]
+        [JsonIgnore, System.NonSerialized]
         public List<SteamVR_Input_ActionFile_LocalizationItem> localizationHelperList = new List<SteamVR_Input_ActionFile_LocalizationItem>();
 
         public void InitializeHelperLists()
@@ -380,6 +382,7 @@ namespace Valve.VR
     }
 
     [System.Serializable]
+    [Unity.Scripting.LifecycleManagement.NoAutoStaticsCleanup]
     public class SteamVR_Input_ActionFile_Action
     {
         [JsonIgnore]
@@ -617,6 +620,7 @@ namespace Valve.VR
         public string binding_url;
     }
 
+    [Unity.Scripting.LifecycleManagement.NoAutoStaticsCleanup]
     public class SteamVR_Input_ManifestFile_Application_Binding_ControllerTypes
     {
         public static string oculus_touch = "oculus_touch";
@@ -633,6 +637,7 @@ namespace Valve.VR
         public static string index_hmd = "index_hmd";
     }
 
+    [Unity.Scripting.LifecycleManagement.NoAutoStaticsCleanup]
     static public class SteamVR_Input_ActionFile_ActionTypes
     {
         public static string boolean = "boolean";
@@ -652,6 +657,7 @@ namespace Valve.VR
         public static string[] listSkeletons = new string[] { skeletonLeftPath, skeletonRightPath };
     }
 
+    [Unity.Scripting.LifecycleManagement.NoAutoStaticsCleanup]
     static public class SteamVR_Input_ActionFile_ActionSet_Usages
     {
         public static string leftright = "leftright";

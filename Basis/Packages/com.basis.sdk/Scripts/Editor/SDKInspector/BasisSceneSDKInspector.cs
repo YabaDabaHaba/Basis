@@ -13,10 +13,10 @@ public class BasisSceneSDKInspector : Editor
 {
     public VisualTreeAsset visualTree;
     public BasisScene BasisScene;
-    public VisualElement rootElement;
-    public VisualElement uiElementsRoot;
+    [System.NonSerialized] public VisualElement rootElement;
+    [System.NonSerialized] public VisualElement uiElementsRoot;
     private Label resultLabel;
-    public BasisSceneValidator BasisSceneValidator;
+    [System.NonSerialized] public BasisSceneValidator BasisSceneValidator;
     public bool SpawnPointGizmoState = false;
 
     public void OnEnable()
@@ -41,6 +41,7 @@ public class BasisSceneSDKInspector : Editor
         if (visualTree != null)
         {
             uiElementsRoot = visualTree.CloneTree();
+            BasisEditorLocalization.LocalizeTree(uiElementsRoot, "sdk.uxml.scene.");
             rootElement.Add(uiElementsRoot);
 
             BasisSceneValidator = new BasisSceneValidator(BasisScene, rootElement);
@@ -79,11 +80,13 @@ public class BasisSceneSDKInspector : Editor
                 BasisEditorLocalization.Get("sdk.scene.icon.generate"),
                 BasisEditorLocalization.Get("sdk.scene.icon.generate.tooltip"),
                 CaptureSceneIcon);
+            BasisSDKCommonInspector.CreateAuthorshipFoldout(BasisSDKCommonInspector.ResolveDescriptionContainer(uiElementsRoot), serializedObject);
 
             // Spawn point field
             ObjectField SpawnPointField = uiElementsRoot.Q<ObjectField>(BasisSDKConstants.SpawnPointField);
             SpawnPointField.allowSceneObjects = true;
             SpawnPointField.BindProperty(serializedObject.FindProperty("SpawnPoint"));
+            CreateSpawnModeField(SpawnPointField);
 
             // Main camera field
             ObjectField MainCameraField = uiElementsRoot.Q<ObjectField>(BasisSDKConstants.MainCameraField);
@@ -118,7 +121,7 @@ public class BasisSceneSDKInspector : Editor
             // the end of the inspector: what the scene is goes under Settings, how it is published
             // goes in the build blocks above the build button, each its own collapsible section.
             BasisSDKCommonInspector.CreateBuildTargetOptions(BasisSDKCommonInspector.ResolveBuildTargetsContainer(uiElementsRoot));
-            BasisSDKCommonInspector.CreateBuildOptionsDropdown(BasisSDKCommonInspector.ResolveBuildContainer(uiElementsRoot));
+            BasisSDKCommonInspector.CreateBuildOptionsDropdown(BasisSDKCommonInspector.ResolveBuildContainer(uiElementsRoot), serializedObject);
 
             BasisSDKCommonInspector.CreateContentTagsFoldout(BasisSDKCommonInspector.ResolveContentTagsContainer(uiElementsRoot), BasisScene);
             BasisSDKCommonInspector.CreateContentGroupIdFoldout(BasisSDKCommonInspector.ResolveContentTagsContainer(uiElementsRoot), BasisScene);
@@ -164,6 +167,35 @@ public class BasisSceneSDKInspector : Editor
         Undo.RecordObject(BasisScene, "Change Main Camera");
         BasisScene.MainCamera = evt.newValue as Camera;
         EditorUtility.SetDirty(BasisScene);
+    }
+
+    private void CreateSpawnModeField(VisualElement after)
+    {
+        List<BasisSceneSpawnMode> choices = new List<BasisSceneSpawnMode> { BasisSceneSpawnMode.SpawnPoint, BasisSceneSpawnMode.CilboxCallback };
+        PopupField<BasisSceneSpawnMode> spawnModeField = new PopupField<BasisSceneSpawnMode>(BasisEditorLocalization.Get("sdk.scene.spawnMode.label"), choices, BasisScene.SpawnMode, SpawnModeName, SpawnModeName);
+        spawnModeField.tooltip = BasisEditorLocalization.Get("sdk.scene.spawnMode.tooltip");
+        Label spawnModeHelp = new Label(BasisEditorLocalization.Get("sdk.scene.spawnMode.cilboxHelp"));
+        spawnModeHelp.style.whiteSpace = WhiteSpace.Normal;
+        spawnModeHelp.style.opacity = 0.7f;
+        spawnModeHelp.style.marginLeft = 4;
+        spawnModeHelp.style.marginBottom = 6;
+        spawnModeHelp.style.display = BasisScene.SpawnMode == BasisSceneSpawnMode.CilboxCallback ? DisplayStyle.Flex : DisplayStyle.None;
+        spawnModeField.RegisterValueChangedCallback(evt =>
+        {
+            Undo.RecordObject(BasisScene, "Change Spawn Mode");
+            BasisScene.SpawnMode = evt.newValue;
+            EditorUtility.SetDirty(BasisScene);
+            spawnModeHelp.style.display = evt.newValue == BasisSceneSpawnMode.CilboxCallback ? DisplayStyle.Flex : DisplayStyle.None;
+        });
+        VisualElement parent = after.parent ?? uiElementsRoot;
+        int index = after.parent != null ? parent.IndexOf(after) + 1 : parent.childCount;
+        parent.Insert(index, spawnModeField);
+        parent.Insert(index + 1, spawnModeHelp);
+    }
+
+    private static string SpawnModeName(BasisSceneSpawnMode mode)
+    {
+        return mode == BasisSceneSpawnMode.CilboxCallback ? BasisEditorLocalization.Get("sdk.scene.spawnMode.cilbox") : BasisEditorLocalization.Get("sdk.scene.spawnMode.spawnPoint");
     }
 
     private void OnRespawnHeightChanged(ChangeEvent<float> evt)
@@ -240,8 +272,7 @@ public class BasisSceneSDKInspector : Editor
             {
                 ImageBytes = BasisTextureCompression.ToPngBytes(Image);
             }
-            BasisAssetBundleObject assetBundleObject = AssetDatabase.LoadAssetAtPath<BasisAssetBundleObject>(BasisAssetBundleObject.AssetBundleObject);
-            (bool success, string message) = await BasisBundleBuild.SceneBundleBuild(ImageBytes, BasisScene, targets, assetBundleObject.UseCustomPassword, assetBundleObject.UserSelectedPassword);
+            (bool success, string message) = await BasisBundleBuild.SceneBundleBuild(ImageBytes, BasisScene, targets, BasisScene.UseCustomPassword, BasisScene.UserSelectedPassword);
             EditorUtility.ClearProgressBar();
             ClearResultLabel();
 

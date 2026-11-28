@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Scripts.Audio;
 using Basis.Scripts.Avatar;
 using Basis.Scripts.BasisSdk.Helpers;
@@ -18,7 +19,8 @@ namespace Basis.Scripts.Device_Management.Devices
     /// Manages device identity, role assignment, calibration offsets, raycasting helpers,
     /// and lifecycle hooks for polling and applying data to the local rig.
     /// </summary>
-    public abstract class BasisInput : MonoBehaviour
+    [AutoStaticsCleanup]
+    public abstract partial class BasisInput : MonoBehaviour
     {
         /// <summary>
         /// Whether event subscriptions have been registered for this input.
@@ -91,7 +93,7 @@ namespace Basis.Scripts.Device_Management.Devices
         /// <summary>
         /// Device pose before player scaling is applied.
         /// </summary>
-        public BasisCalibratedCoords UnscaledDeviceCoord = new BasisCalibratedCoords();
+        public BasisCalibratedCoords UnscaledDeviceCoord = BasisCalibratedCoords.Identity;
 
         /// <summary>
         /// Signed vertical offset (tracking space, metres) from this device's tracked origin to the
@@ -111,7 +113,7 @@ namespace Basis.Scripts.Device_Management.Devices
         /// <summary>
         /// Device pose after scaling/elevation adjustments.
         /// </summary>
-        public BasisCalibratedCoords ScaledDeviceCoord = new BasisCalibratedCoords();
+        public BasisCalibratedCoords ScaledDeviceCoord = BasisCalibratedCoords.Identity;
 
         /// <summary>
         /// World-space position offset added to the bone Control only (not the camera/raycast/transform), so a
@@ -239,6 +241,22 @@ namespace Basis.Scripts.Device_Management.Devices
         /// this is used for example when we have multi touch support and need a way to get a bunch of different fingers coming from the same "head role"
         /// </summary>
         public bool HasRayCastOverrideSupport;
+        [System.NonSerialized] public string OverrideKey;
+        [System.NonSerialized] public BasisDeviceIgnore IgnoredParts;
+        [System.NonSerialized] public bool HasNaturalRole;
+        [System.NonSerialized] public BasisBoneTrackedRole NaturalRole;
+        private bool roleFromOverride, pointerWasActive;
+        public bool IgnoresDevice => (IgnoredParts & BasisDeviceIgnore.Device) != 0;
+        public bool IgnoresPose => (IgnoredParts & (BasisDeviceIgnore.Pose | BasisDeviceIgnore.Device)) != 0;
+        public bool IgnoresButtons => (IgnoredParts & (BasisDeviceIgnore.Buttons | BasisDeviceIgnore.Device)) != 0;
+        public bool IgnoresSticks => (IgnoredParts & (BasisDeviceIgnore.Sticks | BasisDeviceIgnore.Device)) != 0;
+        public bool IgnoresFingers => (IgnoredParts & (BasisDeviceIgnore.Fingers | BasisDeviceIgnore.Device)) != 0;
+        public bool IgnoresPointer => (IgnoredParts & (BasisDeviceIgnore.Pointer | BasisDeviceIgnore.Device)) != 0;
+        public bool IsHandDevice => (HasNaturalRole && BasisDeviceOverrides.IsHandRole(NaturalRole)) || (hasRoleAssigned && BasisDeviceOverrides.IsHandRole(trackedRole));
+        public bool HasRoleOverride => IsHandDevice && BasisDeviceOverrides.TryGetHand(OverrideKey, out _);
+        public bool HoldsForcedRole(BasisBoneTrackedRole role) => IsHandDevice && BasisDeviceOverrides.TryGetHand(OverrideKey, out BasisBoneTrackedRole forced) && forced == role;
+        public bool IsPoseDriving => HasControl && Control != null && Control.DevicesWithRoles.Contains(UniqueDeviceIdentifier);
+        public bool PointerActive => HasRaycaster && !IgnoresPointer && (hasRoleAssigned || HasRayCastOverrideSupport);
         /// <summary>
         /// Initialize the tracking lifecycle for this input device, register events, and (optionally) create raycast helpers.
         /// </summary>
@@ -263,14 +281,14 @@ namespace Basis.Scripts.Device_Management.Devices
             TrackingHardware = BasisTrackingHardwareClassifier.Refine(TrackingHardware, CommonDeviceIdentifier, DeviceSerial, IsCameraTracked);
             // Resolve capabilities/overrides (role, visuals, raycast support...)
             DeviceMatchSettings = BasisDeviceManagement.Instance.BasisDeviceNameMatcher.GetAssociatedDeviceMatchableNames(CommonDeviceIdentifier, basisBoneTrackedRole, ForceAssignTrackedRole);
-            if (DeviceMatchSettings.HasTrackedRole)
-            {
-                BasisDebug.Log("Overriding Tracker " + DeviceMatchSettings.DeviceID, BasisDebug.LogTag.Input);
-                AssignRoleAndTracker(DeviceMatchSettings.TrackedRole);
-            }
+            HasNaturalRole = DeviceMatchSettings.HasTrackedRole;
+            NaturalRole = DeviceMatchSettings.TrackedRole;
+            OverrideKey = BasisDeviceOverrides.KeyFor(this);
+            IgnoredParts = BasisDeviceOverrides.GetIgnore(OverrideKey);
+            ResolveRole();
 
             // Initialize raycasting helpers if supported
-            if (HasRaycastSupport())
+            if (WantsRaycaster())
             {
                 CreateRayCaster(this);
             }
@@ -287,23 +305,86 @@ namespace Basis.Scripts.Device_Management.Devices
                 BasisDebug.Log("has device events assigned already " + UniqueDeviceIdentifier, BasisDebug.LogTag.Input);
             }
         }
+        [System.NonSerialized]
+        public BasisCalibratedCoords PhysicalDeviceCoord = BasisCalibratedCoords.Identity;
+        [System.NonSerialized]
+        public string DeviceOffsetKey;
+        [System.NonSerialized]
+        public bool HasDeviceOffset;
+        [System.NonSerialized]
+        public Vector3 DeviceOffsetPosition;
+        [System.NonSerialized]
+        public Quaternion DeviceOffsetRotation = Quaternion.identity;
+        public virtual bool AppliesDeviceOffsetAtSource => false;
+        public bool SupportsDeviceOffset => AppliesDeviceOffsetAtSource || !(this is BasisInputController);
+        public void RefreshDeviceOffset()
+        {
+            if (!BasisDeviceOffsets.TryGetKey(this, out string key))
+            {
+                ClearDeviceOffset();
+                return;
+            }
+            DeviceOffsetKey = key;
+            BasisDeviceOffsets.TryGet(key, out Vector3 position, out Quaternion rotation);
+            SetDeviceOffset(position, rotation);
+        }
+        public void SetDeviceOffset(Vector3 position, Quaternion rotation)
+        {
+            DeviceOffsetPosition = position;
+            DeviceOffsetRotation = rotation;
+            HasDeviceOffset = !BasisDeviceOffsetMath.IsIdentity(position, rotation);
+        }
+        public void ClearDeviceOffset()
+        {
+            DeviceOffsetKey = null;
+            SetDeviceOffset(Vector3.zero, Quaternion.identity);
+        }
+        public void ResolveUnscaledFromPhysical(bool applyDeviceOffset)
+        {
+            if (applyDeviceOffset && HasDeviceOffset)
+            {
+                BasisDeviceOffsetMath.Compose(PhysicalDeviceCoord.position, PhysicalDeviceCoord.rotation, DeviceOffsetPosition, DeviceOffsetRotation, out UnscaledDeviceCoord.position, out UnscaledDeviceCoord.rotation);
+                return;
+            }
+            UnscaledDeviceCoord = PhysicalDeviceCoord;
+        }
+        public void GetPhysicalUnscaledPose(out Vector3 position, out Quaternion rotation)
+        {
+            if (AppliesDeviceOffsetAtSource)
+            {
+                position = PhysicalDeviceCoord.position;
+                rotation = PhysicalDeviceCoord.rotation;
+                return;
+            }
+            position = UnscaledDeviceCoord.position;
+            rotation = UnscaledDeviceCoord.rotation;
+        }
+        public void GetFinalScaledPose(out Vector3 position, out Quaternion rotation)
+        {
+            position = ScaledDeviceCoord.position;
+            rotation = ScaledDeviceCoord.rotation;
+            if (HasDeviceOffset && !AppliesDeviceOffsetAtSource)
+            {
+                BasisDeviceOffsetMath.ApplyScaled(ref position, ref rotation, DeviceOffsetPosition, DeviceOffsetRotation, BasisHeightDriver.DeviceScale);
+            }
+        }
         public void ComputeUnscaledDeviceCoord(ref BasisCalibratedCoords coords,Vector3 position)
         {
             // Vertical tracking-space offsets (VR only). Seated mode raises the eye to standing height;
             // the play-space mover adds its live OVRAS-style "Space Drag" vertical offset. Both shift the
             // whole tracking space here so the camera, hands, and avatar move together as one without
             // moving the character controller capsule.
-            if (BasisDeviceManagement.IsCurrentModeVR())
-            {
-                float yOffset = BasisLocalPlayspaceMover.VerticalOffset;
-                if (SMModuleSitStand.IsSteatedMode)
-                {
-                    yOffset += SMModuleSitStand.MissingHeightDelta;
-                }
-                yOffset += BasisHeightDriver.HeightModeGroundingOffset;
-                position.y += yOffset;
-            }
+            position.y += UnscaledVerticalLift();
             coords.position = position;
+        }
+        public static float UnscaledVerticalLift()
+        {
+            if (!BasisDeviceManagement.IsCurrentModeVR())
+            {
+                return 0f;
+            }
+            float yOffset = BasisLocalPlayspaceMover.VerticalOffset + BasisHeightDriver.HeightModeGroundingOffset;
+            return SMModuleSitStand.IsSteatedMode ? yOffset + SMModuleSitStand.MissingHeightDelta : yOffset;
         }
         /// <summary>
         /// Computes the raycast origin/direction using the hand’s final transform and active offset.
@@ -332,6 +413,106 @@ namespace Basis.Scripts.Device_Management.Devices
             return false;
         }
 
+        public void ResolveRole()
+        {
+            BasisBoneTrackedRole hand = BasisBoneTrackedRole.CenterEye;
+            bool overridden = IsHandDevice && BasisDeviceOverrides.TryGetHand(OverrideKey, out hand);
+            if (IgnoresDevice)
+            {
+                if (hasRoleAssigned || Control != null)
+                {
+                    BasisDebug.Log($"Device {UniqueDeviceIdentifier} is ignored, releasing its role", BasisDebug.LogTag.Input);
+                    ReleaseRole();
+                }
+                return;
+            }
+            if (!overridden && !HasNaturalRole)
+            {
+                if (roleFromOverride)
+                {
+                    ReleaseRole();
+                    return;
+                }
+                SyncPoseDriving();
+                return;
+            }
+            BasisBoneTrackedRole role = overridden ? hand : NaturalRole;
+            if (hasRoleAssigned && trackedRole == role && HasControl && Control != null)
+            {
+                SyncPoseDriving();
+                roleFromOverride = overridden;
+                return;
+            }
+            BasisDebug.Log($"Resolving {UniqueDeviceIdentifier} to {role}" + (overridden ? " (override)" : string.Empty), BasisDebug.LogTag.Input);
+            AssignRoleAndTracker(role);
+            roleFromOverride = overridden;
+        }
+        private void SyncPoseDriving()
+        {
+            if (!hasRoleAssigned || Control == null)
+            {
+                return;
+            }
+            bool driving = IsPoseDriving;
+            if (driving && IgnoresPose)
+            {
+                ReleasePoseDriving();
+            }
+            else if (!driving && !IgnoresPose)
+            {
+                SetRealTrackers(BasisHasTracked.HasTracker, BasisHasRigLayer.HasRigLayer, UniqueDeviceIdentifier);
+            }
+        }
+        public void RefreshOverrides()
+        {
+            IgnoredParts = BasisDeviceOverrides.GetIgnore(OverrideKey);
+            ResolveRole();
+            if (!IgnoresDevice && !hasRoleAssigned && BasisDeviceManagement.Instance != null)
+            {
+                BasisDeviceManagement.Instance.TryRestoreCachedRole(this);
+            }
+            if (HasRaycaster == false && HasEvents && WantsRaycaster())
+            {
+                CreateRayCaster(this);
+            }
+        }
+        public bool WantsRaycaster()
+        {
+            if (HasRayCastOverrideSupport)
+            {
+                return true;
+            }
+            return (HasNaturalRole || HasRoleOverride) && DeviceMatchSettings != null && DeviceMatchSettings.HasRayCastSupport;
+        }
+        private void ReleaseRole()
+        {
+            UnAssignTracker();
+            ForgetRole();
+        }
+        private void ReleasePoseDriving()
+        {
+            if (Control == null)
+            {
+                return;
+            }
+            bool wasAssigned = hasRoleAssigned;
+            SetRealTrackers(BasisHasTracked.HasNoTracker, BasisHasRigLayer.HasNoRigLayer, UniqueDeviceIdentifier);
+            if (Control.DevicesWithRoles.Count == 0)
+            {
+                Control.SetIncoming(Vector3.zero, Quaternion.identity);
+            }
+            hasRoleAssigned = wasAssigned;
+        }
+        private void ForgetRole()
+        {
+            hasRoleAssigned = false;
+            roleFromOverride = false;
+            trackedRole = BasisBoneTrackedRole.CenterEye;
+            ClearDeviceOffset();
+            Control = null;
+            HasControl = false;
+        }
+
         /// <summary>
         /// Assigns this device to drive a specific bone role and binds its <see cref="Control"/>.
         /// Also validates multiple-role constraints and sets tracker state on success.
@@ -339,6 +520,17 @@ namespace Basis.Scripts.Device_Management.Devices
         /// <param name="Role">The bone role to drive.</param>
         public void AssignRoleAndTracker(BasisBoneTrackedRole Role)
         {
+            roleFromOverride = false;
+            if (IgnoresDevice)
+            {
+                BasisDebug.Log($"Device {UniqueDeviceIdentifier} is ignored, refusing role {Role}", BasisDebug.LogTag.Input);
+                return;
+            }
+            if (hasRoleAssigned && HasControl && Control != null && trackedRole != Role)
+            {
+                SetRealTrackers(BasisHasTracked.HasNoTracker, BasisHasRigLayer.HasNoRigLayer, UniqueDeviceIdentifier);
+            }
+            bool forced = HoldsForcedRole(Role);
             int InputsCount = BasisDeviceManagement.Instance.AllInputDevices.Count;
             for (int Index = 0; Index < InputsCount; Index++)
             {
@@ -361,6 +553,12 @@ namespace Basis.Scripts.Device_Management.Devices
                             // (e.g. hand-tracking coexisting with a controller) are intentionally kept.
                             if (Input.SubSystemIdentifier == SubSystemIdentifier)
                             {
+                                if (!forced && Input.HoldsForcedRole(found))
+                                {
+                                    BasisDebug.Log($"{Role} is forced onto {Input.UniqueDeviceIdentifier}, {UniqueDeviceIdentifier} stays unassigned", BasisDebug.LogTag.Input);
+                                    hasRoleAssigned = false;
+                                    return;
+                                }
                                 BasisDebug.Log($"Reclaiming {Role} from same-backend holder {Input.UniqueDeviceIdentifier}", BasisDebug.LogTag.Input);
                                 Input.UnAssignTracker();
                             }
@@ -374,9 +572,15 @@ namespace Basis.Scripts.Device_Management.Devices
             }
             hasRoleAssigned = true;
             trackedRole = Role;
+            RefreshDeviceOffset();
             HasControl = BasisLocalPlayer.Instance.LocalBoneDriver.FindBone(out Control, trackedRole);
             if (HasControl)
             {
+                if (IgnoresPose)
+                {
+                    BasisDebug.Log($"Device {UniqueDeviceIdentifier} holds {Role} for input only, its pose is ignored", BasisDebug.LogTag.Input);
+                    return;
+                }
                 if (BasisBoneTrackedRoleCommonCheck.CheckItsFBTracker(trackedRole))//we dont want to offset these ones
                 {
                     CalculateOffset();
@@ -404,6 +608,8 @@ namespace Basis.Scripts.Device_Management.Devices
         // matcher-pinned tracker) must not be rebuilt against the ritual-calibration head.
         public Vector3 CalibratedUnscaledHeadPosition;
         public Quaternion CalibratedUnscaledHeadRotation = Quaternion.identity;
+        public bool HasCalibratedHeadFromEye;
+        public Vector3 CalibratedUnscaledHeadFromEye;
 
         /// <summary>
         /// Computes and applies the inverse offset from the driven bone so that the tracker maintains
@@ -413,7 +619,11 @@ namespace Basis.Scripts.Device_Management.Devices
         {
             BasisInverseOffsetData = new BasisInverseOffsetFromBoneData();
 
-            BasisCalibratedCoords tracker = ScaledDeviceCoord;
+            // Runtime drives the bone from GetFinalScaledPose, which includes a configured tracker
+            // mount/device offset for backends that do not bake it at source. Calibration must use
+            // that same virtual tracker pose or the mount offset appears a second time after capture.
+            GetFinalScaledPose(out Vector3 trackerPosition, out Quaternion trackerRotation);
+            BasisCalibratedCoords tracker = new BasisCalibratedCoords(trackerPosition, trackerRotation);
             BasisCalibratedCoords bone = Control.OutGoingData;
 
             BasisInverseOffsetData.TrackerPosition = tracker.position;
@@ -425,30 +635,27 @@ namespace Basis.Scripts.Device_Management.Devices
             // DriveTpose), converted from world into the bone-sim/player-root frame. The bone sim's
             // degenerate yaw doesn't reliably track the head at large angles, so this uses the real
             // T-pose pose for the head/body direction actually calibrated in, then follows tracker
-            // deltas. The bone position comes from the load-time raw-joint T-pose snapshot anchored at
-            // the live (DriveTpose'd) avatar root — identical to reading the live T-posed bone, but
-            // from captured data, and the SAME source ReprojectTrackerOffsetsForCurrentAvatar rebuilds
-            // from, so capture and reprojection agree exactly. Falls back to the live bone transform,
-            // then to the bone-sim pose, when the snapshot/avatar isn't resolvable.
+            // deltas. Prefer the fitted rest skeleton: body fit changes segment lengths before this
+            // capture, and using the raw authored snapshot here left trackers attached to the old-sized
+            // body. Reprojection uses this same fitted reference. Falls back to the raw snapshot, then
+            // the live bone transform, then the bone-sim pose when the fitted reference is unavailable.
             Vector3 referencePosition = bone.position;
+            // The control's rotation after binding = tracker * InverseOffsetRotation, so whatever frame this
+            // captures against is the frame every reader of the control sees (knee bend axis, animator
+            // velocity frame, leg body frame). The live bone-sim rotation is whatever the virtual spine held
+            // at trigger time -- torso yaw lagging the head inside its deadzone -- and that lag was baked into
+            // the tracked control for the rest of the session. Use the head-aligned calibration frame
+            // instead, the same one the position reference and the FBIK rotation references use; the
+            // effector offsets (RecomputeFbikRotationCalibration) re-derive against it, so the solved bones
+            // are unchanged and only the control frame stops carrying the lag.
+            Quaternion referenceRotation = bone.rotation;
             BasisLocalAvatarDriver avatarDriver = BasisLocalPlayer.Instance != null ? BasisLocalPlayer.Instance.LocalAvatarDriver : null;
             if (avatarDriver != null && TryGetRole(out BasisBoneTrackedRole role))
             {
-                BasisLocalBoneControl headControl = BasisLocalBoneDriver.HeadControl;
-                if (BasisLocalAvatarDriver.HasTposeBoneSnapshot
-                    && BasisLocalAvatarDriver.TposeBoneSnapshot.TryGetValue(role, out var bind)
-                    && headControl != null)
+                if (BasisAvatarIKStageCalibration.TryGetCalibrationReference(role, out Vector3 tposeLocalPosition, out Quaternion tposeLocalRotation))
                 {
-                    // Anchor derived from the head (the same math DriveTpose uses to PLACE the avatar
-                    // root), not read from the live root: reading the root is only valid in the instant
-                    // after DriveTpose ran, and is wrong for captures outside a T-posed calibration
-                    // (device-reconnect restores, T-pose-free calibration).
-                    var headWorld = headControl.OutgoingWorldData;
-                    BasisCalibrationMath.ComputeTposeAnchor(headWorld.position, headWorld.rotation, headControl.TposeLocalScaled.position, out Vector3 anchorPos, out Quaternion anchorRot);
-                    float avatarScale = avatarDriver.ScaleAvatarModification != null ? avatarDriver.ScaleAvatarModification.ApplyScale : 1f;
-                    if (float.IsNaN(avatarScale) || float.IsInfinity(avatarScale) || avatarScale <= 1e-6f) avatarScale = 1f;
-                    Vector3 world = anchorPos + anchorRot * (bind.position * avatarScale);
-                    referencePosition = BasisLocalPlayer.localToWorldMatrix.inverse.MultiplyPoint3x4(world);
+                    referencePosition = tposeLocalPosition;
+                    referenceRotation = tposeLocalRotation;
                 }
                 else if (avatarDriver.StoredRolesTransforms != null
                     && avatarDriver.StoredRolesTransforms.TryGetValue(role, out Transform avatarBone)
@@ -458,7 +665,7 @@ namespace Basis.Scripts.Device_Management.Devices
                 }
             }
 
-            BasisCalibrationMath.ComputeInverseOffset(tracker.position, tracker.rotation, referencePosition, bone.rotation, out Vector3 InverseOffsetPosition, out Quaternion InverseOffsetRotation);
+            BasisCalibrationMath.ComputeInverseOffset(tracker.position, tracker.rotation, referencePosition, referenceRotation, out Vector3 InverseOffsetPosition, out Quaternion InverseOffsetRotation);
             Control.SetInverseOffset(InverseOffsetPosition, InverseOffsetRotation);
             Control.UseInverseOffset = true;
 
@@ -471,6 +678,7 @@ namespace Basis.Scripts.Device_Management.Devices
                 BasisCalibrationMath.UnscaleDeviceCoord(tracker.position, tracker.rotation, BasisHeightDriver.DeviceScale, OffsetCoords.position, OffsetCoords.rotation, out CalibratedUnscaledPosition, out CalibratedUnscaledRotation);
                 BasisCalibratedCoords anchorHeadOut = anchorHeadControl.OutGoingData;
                 BasisCalibrationMath.UnscaleDeviceCoord(anchorHeadOut.position, anchorHeadOut.rotation, BasisHeightDriver.DeviceScale, OffsetCoords.position, OffsetCoords.rotation, out CalibratedUnscaledHeadPosition, out CalibratedUnscaledHeadRotation);
+                HasCalibratedHeadFromEye = BasisAvatarIKStageCalibration.TryGetUnscaledHeadFromEye(out CalibratedUnscaledHeadFromEye);
                 HasCalibratedOffsetSnapshot = true;
             }
             else
@@ -493,10 +701,7 @@ namespace Basis.Scripts.Device_Management.Devices
             }
             if (DeviceMatchSettings == null || DeviceMatchSettings.HasTrackedRole == false)
             {
-                hasRoleAssigned = false;
-                trackedRole = BasisBoneTrackedRole.CenterEye;
-                Control = null;
-                HasControl = false;
+                ForgetRole();
             }
         }
 
@@ -517,8 +722,7 @@ namespace Basis.Scripts.Device_Management.Devices
         /// </summary>
         public void ApplyFinalMovement()
         {
-            Vector3 localPosition = ScaledDeviceCoord.position;
-            Quaternion localRotation = ScaledDeviceCoord.rotation;
+            GetFinalScaledPose(out Vector3 localPosition, out Quaternion localRotation);
             // Tip the whole tracking rig (camera via the head device, controllers, trackers) to match the
             // avatar's play-space flip; no-op unless a flip is active. The character controller is untouched.
             BasisLocalPlayspaceMover.ApplyFlipToLocalPose(ref localPosition, ref localRotation);
@@ -560,7 +764,7 @@ namespace Basis.Scripts.Device_Management.Devices
             {
                 if (HasControl)
                 {
-                    BasisDebug.Log($"UnAssigning Tracker {Control.name}", BasisDebug.LogTag.Input);
+                    BasisDebug.Log($"UnAssigning Tracker {Control.Role}", BasisDebug.LogTag.Input);
                     Control.SetInverseOffset(Vector3.zero, Quaternion.identity);
                     Control.UseInverseOffset = false;
                 }
@@ -632,7 +836,7 @@ namespace Basis.Scripts.Device_Management.Devices
                     }
                     else
                     {
-                        BasisDebug.Log($"Skipping {Control.name}! device had multiple devices associated waiting on removal of {string.Join("", Control.DevicesWithRoles)}", BasisDebug.LogTag.Input);
+                        BasisDebug.Log($"Skipping {Control.Role}! device had multiple devices associated waiting on removal of {string.Join("", Control.DevicesWithRoles)}", BasisDebug.LogTag.Input);
                     }
                 }
                 else
@@ -646,7 +850,7 @@ namespace Basis.Scripts.Device_Management.Devices
                     Control.HasRigLayer = HasLayer;
                 }
 
-                BasisDebug.Log($"Set Tracker State for tracker {UniqueDeviceIdentifier} with bone {Control.name} as {Control.HasTracked} | {Control.HasRigLayer}", BasisDebug.LogTag.Input);
+                BasisDebug.Log($"Set Tracker State for tracker {UniqueDeviceIdentifier} with bone {Control.Role} as {Control.HasTracked} | {Control.HasRigLayer}", BasisDebug.LogTag.Input);
 
                 // Recompute whether ANY FBIK trackers remain — the animator checks this
                 // flag to decide if it should drive legs. Without this, removing trackers
@@ -691,6 +895,29 @@ namespace Basis.Scripts.Device_Management.Devices
         {
             LastUpdatePlayerControl();//stays here as late update is good for controller inputs not controller movement.
             LateDoPollData();
+            if (IgnoredParts != BasisDeviceIgnore.None)
+            {
+                ApplyIgnoreMask();
+            }
+        }
+        public void ApplyIgnoreMask()
+        {
+            if (IgnoresButtons)
+            {
+                CurrentInputState.ClearButtons();
+            }
+            if (IgnoresSticks)
+            {
+                CurrentInputState.ClearSticks();
+            }
+        }
+        private void HidePointer()
+        {
+            if (InteractionLineRenderer != null)
+            {
+                InteractionLineRenderer.enabled = false;
+            }
+            BasisUIRaycast?.ClearFrame();
         }
         /// <summary>
         /// Per-frame poll entry point: copies current state to last, then calls device-specific poll. On Render Pass
@@ -705,7 +932,11 @@ namespace Basis.Scripts.Device_Management.Devices
         /// </summary>
         public void UpdateInputEvents(bool HasPlayerControlSupport = true,bool hasPlayerRaycastSupport = true)
         {
-            if (HasPlayerControlSupport)
+            if (IgnoredParts != BasisDeviceIgnore.None)
+            {
+                ApplyIgnoreMask();
+            }
+            if (HasPlayerControlSupport && (hasRoleAssigned || HasRayCastOverrideSupport))
             {
                 // Roles that may have multiple holders (the hands) dispatch once per frame on the
                 // combined state of all holders, so a duplicate or coexisting device can't double-fire
@@ -719,11 +950,29 @@ namespace Basis.Scripts.Device_Management.Devices
                     BasisActionDriver.UpdatePlayerControl(trackedRole, ref CurrentInputState, ref LastInputState);
                 }
             }
-            if (hasPlayerRaycastSupport && HasRaycaster)
+            if (!hasPlayerRaycastSupport)
+            {
+                return;
+            }
+            bool pointerActive = PointerActive;
+            bool rayBlocked = pointerActive && BasisHandBlocks.IsBlocked(this, BasisHandBlockKind.Raycast);
+            if (pointerActive && !rayBlocked)
             {
                 BasisPointRaycaster.UpdateRaycast();
                 BasisUIRaycast.HandleUIRaycast();
             }
+            else
+            {
+                if (pointerWasActive)
+                {
+                    HidePointer();
+                }
+                if (rayBlocked)
+                {
+                    BasisPointRaycaster.UpdateRay();
+                }
+            }
+            pointerWasActive = pointerActive && !rayBlocked;
         }
 
         /// <summary>
@@ -911,9 +1160,10 @@ namespace Basis.Scripts.Device_Management.Devices
         /// </summary>
         public void ControlOnlyAsDevice()
         {
-            if (hasRoleAssigned && Control.HasTracked != BasisHasTracked.HasNoTracker)
+            if (hasRoleAssigned && !IgnoresPose && Control.HasTracked != BasisHasTracked.HasNoTracker)
             {
-                Control.SetIncoming(ScaledDeviceCoord.position + ScaledControlPositionOffset, ScaledDeviceCoord.rotation);
+                GetFinalScaledPose(out Vector3 position, out Quaternion rotation);
+                Control.SetIncoming(position + ScaledControlPositionOffset, rotation);
             }
 
         }
@@ -1023,6 +1273,12 @@ namespace Basis.Scripts.Device_Management.Devices
         /// </summary>
         public virtual bool TryShowRuntimeDeviceModel()
         {
+            return false;
+        }
+
+        public virtual bool TryGetInputDisplayName(Basis.Scripts.BasisSdk.Interactions.BasisInteractableObject.BasisInputKey key, out string name)
+        {
+            name = null;
             return false;
         }
 

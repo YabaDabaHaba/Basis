@@ -55,6 +55,7 @@ public class BasisLocalHandDriver
 
     /// <summary>Baked curl/splay → joint rotation map for the currently worn avatar.</summary>
     public readonly BasisHandPoseGrid Grid = new BasisHandPoseGrid();
+    public readonly BasisFingerTipRetarget TipRetarget = new BasisFingerTipRetarget();
 
     /// <summary>
     /// Which of the thirty joints (finger*3+joint) this driver actually writes. A joint the rig has
@@ -129,10 +130,12 @@ public class BasisLocalHandDriver
 
         EntityId cacheKey = BasisAvatarModelCache.GetKey(OriginalAnimator);
 
+        TipRetarget.Clear();
         if (cacheKey != EntityId.None && BasisAvatarModelCache.TryGet(cacheKey, out var entry) && entry.HandPoseGrid != null)
         {
             RestoreFromCache(entry.HandPoseGrid);
             RebuildTransformAccess();
+            TipRetarget.Build(OriginalAnimator, Grid);
             return;
         }
 
@@ -154,10 +157,11 @@ public class BasisLocalHandDriver
         Current = bake.RestPose;
 
         RebuildTransformAccess();
+        TipRetarget.Build(OriginalAnimator, Grid);
 
         if (cacheKey != EntityId.None)
         {
-            SaveToCache(cacheKey);
+            SaveToCache(cacheKey, OriginalAnimator != null ? OriginalAnimator.avatar : null);
         }
     }
 
@@ -165,18 +169,19 @@ public class BasisLocalHandDriver
     //  Cache save / restore
     // ────────────────────────────────────────────────────────────
 
-    private void SaveToCache(EntityId cacheKey)
+    private void SaveToCache(EntityId cacheKey, Avatar asset)
     {
-        var entry = BasisAvatarModelCache.GetOrCreate(cacheKey);
-        entry.HandPoseGrid = new BasisAvatarModelCache.HandPoseGridData
+        var entry = BasisAvatarModelCache.GetOrCreate(cacheKey, asset);
+        if (entry.HandPoseGrid != null)
         {
-            NativeGridSnapshot = Grid.ToSnapshot(),
-            GridWidth = Grid.GridWidth,
-            GridHeight = Grid.GridHeight,
-            FingerStride = Grid.FingerStride,
-            TotalElements = Grid.Cells.Length,
-            Increment = Grid.Increment,
-
+            // A remote wearing this same avatar already published the cells; share theirs rather
+            // than orphaning them under our view.
+            Grid.Dispose();
+            Grid.RestoreFrom(entry.HandPoseGrid);
+            return;
+        }
+        var data = new BasisAvatarModelCache.HandPoseGridData
+        {
             LeftThumb = (float[])LeftThumb.Clone(),
             LeftIndex = (float[])LeftIndex.Clone(),
             LeftMiddle = (float[])LeftMiddle.Clone(),
@@ -190,6 +195,8 @@ public class BasisLocalHandDriver
 
             InitialPose = Current,
         };
+        Grid.PublishCellsTo(data);
+        entry.HandPoseGrid = data;
     }
 
     private void RestoreFromCache(BasisAvatarModelCache.HandPoseGridData cached)

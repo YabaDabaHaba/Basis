@@ -73,6 +73,40 @@ namespace Basis.BasisUI
         public static PanelTextField CreateNew(string style, Component parent)
             => CreateNew<PanelTextField>(style, parent);
 
+        /// <summary>
+        /// Never prints what a password field holds, and keeps long free text (URLs, MOTDs) from
+        /// swallowing the reset dialogue's change list.
+        /// </summary>
+        protected override string FormatSettingValue(string value)
+        {
+            TMP_InputField.ContentType contentType = _inputField != null ? _inputField.contentType : _contentType;
+            if (contentType == TMP_InputField.ContentType.Password || contentType == TMP_InputField.ContentType.Pin)
+            {
+                return "•••";
+            }
+
+            if (string.IsNullOrEmpty(value)) return "—";
+            return value.Length <= 60 ? value : value.Substring(0, 57) + "…";
+        }
+
+        private bool HasPreviewText
+        {
+            get
+            {
+                if (_inputField == null || string.IsNullOrEmpty(_inputField.text)) return false;
+                TMP_InputField.ContentType contentType = _inputField.contentType;
+                return contentType != TMP_InputField.ContentType.Password && contentType != TMP_InputField.ContentType.Pin;
+            }
+        }
+
+        public override bool HasPanelOptions => HasPreviewText || HasResetDefault;
+
+        public override void RequestReset()
+        {
+            if (HasPreviewText) BasisTextFieldPreview.Open(this, _inputField);
+            else base.RequestReset();
+        }
+
 #if UNITY_EDITOR
         protected override void OnValidate()
         {
@@ -91,6 +125,7 @@ namespace Basis.BasisUI
         protected override void Awake()
         {
             base.Awake();
+            if (_placeholderLabel && _placeholderText == "Type Here...") _placeholderLabel.text = BasisLocalization.Get("ui.textField.placeholder");
             _inputField.onEndEdit.AddListener(_ => OnComponentUsed());
             _inputField.onValueChanged.AddListener(_ =>
             {

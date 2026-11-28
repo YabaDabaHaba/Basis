@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Scripts.BasisSdk.Helpers;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Device_Management;
@@ -18,13 +19,14 @@ using Valve.VR;
 
 namespace Basis.Scripts.Device_Management.Devices.OpenVR
 {
+    [AutoStaticsCleanup]
     [Serializable]
-    public class BasisOpenVRManagement : BasisBaseTypeManagement
+    public partial class BasisOpenVRManagement : BasisBaseTypeManagement
     {
         public GameObject SteamVR_BehaviourGameobject;
         public SteamVR_Render SteamVR_Render;
-        public SteamVR SteamVR;
-        public Dictionary<string, OpenVRDevice> TypicalDevices = new Dictionary<string, OpenVRDevice>();
+        [NonSerialized] public SteamVR SteamVR;
+        [NonSerialized] public Dictionary<string, OpenVRDevice> TypicalDevices = new Dictionary<string, OpenVRDevice>();
         /// <summary>
         /// Maps a live device index to the uniqueID it was created with, captured at connect.
         /// On disconnect the device index may be dead and its render-model property unreadable, so
@@ -60,7 +62,9 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
             /// <summary>OpenVR user-interaction events on a headset that reports a proximity sensor.</summary>
             ProximitySensorEvents,
             /// <summary>No proximity-backed source exists on this headset.</summary>
-            NoProximitySignal
+            NoProximitySignal,
+            /// <summary>No HMD is connected to the runtime at all.</summary>
+            HeadsetDisconnected
         }
         private HMDPresenceSource PresenceSource = HMDPresenceSource.Unresolved;
         /// <summary>
@@ -79,8 +83,12 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
         /// arrive without a settings event, such as SteamVR's own automatic resolution adjustment
         /// and external tools writing the per-application resolution directly.
         /// </summary>
-       // public static float ResolutionPollInterval = 0.5f;
-        //private float ResolutionPollTimer;
+        /// <summary>
+        /// Raised by the compositor event listeners and by a change to the user's render
+        /// resolution, consumed once per <see cref="Simulate"/>. A flag rather than a timer so
+        /// nothing is re-evaluated on a frame where neither the compositor nor the user moved.
+        /// </summary>
+        private bool ResolutionDirty;
         private void OnDeviceConnected(uint deviceIndex, bool deviceConnected)
         {
             StartCoroutine(DelayedOnDeviceConnectedCoroutine(deviceIndex, deviceConnected));
@@ -469,9 +477,9 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
             // Reset the persistent eye-texture multiplier so a subsequent OpenXR/Desktop
             // session doesn't inherit OpenVR's headset-native scaling.
             XRSettings.eyeTextureResolutionScale = 1f;
-          //  BasisDynamicResolution.OnAllocationScaleChanged -= OnAllocationScaleChanged;
-           // BasisDynamicResolution.ExternalAllocationOwner = false;
-           // BasisDynamicResolution.ResetAppliedState();
+            SMModuleRenderResolutionURP.UserRenderScaleChanged -= OnUserRenderScaleChanged;
+            SMModuleRenderResolutionURP.ExternalXRScaleOwner = false;
+            ResolutionDirty = false;
             SteamVR.SafeDispose();
 
             if (SteamVR_BehaviourGameobject != null)
@@ -490,6 +498,7 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
             SteamVR_Render = null;
             IsInUse = false;
             SteamVR_Events.DeviceConnected.RemoveListener(OnDeviceConnected);
+            SteamVR_Events.System(EVREventType.VREvent_TrackedDeviceRoleChanged).RemoveListener(OnTrackedDeviceRoleChanged);
             SteamVR_Events.System(EVREventType.VREvent_SteamVRSectionSettingChanged).RemoveListener(OnResolutionSettingChanged);
             SteamVR_Events.System(EVREventType.VREvent_DashboardDeactivated).RemoveListener(OnResolutionSettingChanged);
             SteamVR_Events.System(EVREventType.VREvent_TrackedDeviceUserInteractionStarted).RemoveListener(OnHMDUserInteractionStarted);
@@ -531,6 +540,10 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
             SteamVR_Events.System(EVREventType.VREvent_SteamVRSectionSettingChanged).Listen(OnResolutionSettingChanged);
             SteamVR_Events.System(EVREventType.VREvent_DashboardDeactivated).Listen(OnResolutionSettingChanged);
 
+            SMModuleRenderResolutionURP.ExternalXRScaleOwner = true;
+            SMModuleRenderResolutionURP.UserRenderScaleChanged += OnUserRenderScaleChanged;
+            ResolutionDirty = true;
+
             SteamVR_Render.Initialize(SteamVR_Render);
 
             bool State = await WaitingUntilReady();
@@ -563,7 +576,6 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
                     Basis.BasisUI.BasisLocalization.Get("settings.platform.vrFailed.steamvr"));
             }
         }
-        /*
         /// <summary>
         /// Pulls SteamVR's grown recommended render target (which factors in the lens
         /// distortion overlap between eyes) and bakes it into XRSettings.eyeTextureResolutionScale.
@@ -574,16 +586,16 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
         /// compositor-side changes (per-app resolution, supersample slider, external tools
         /// such as OVR Dynamic Resolution) are followed while the client is running.
         /// </summary>
-        private void ApplyRecommendedRenderResolution()
+        private bool ApplyRecommendedRenderResolution()
         {
-            if (SteamVR == null) return;
+            if (SteamVR == null) return false;
             CVRSystem system = Valve.VR.OpenVR.System;
-            if (system == null) return;
+            if (system == null) return false;
 
             uint recommendedWidth = 0;
             uint recommendedHeight = 0;
             system.GetRecommendedRenderTargetSize(ref recommendedWidth, ref recommendedHeight);
-            if (recommendedWidth == 0 || recommendedHeight == 0) return;
+            if (recommendedWidth == 0 || recommendedHeight == 0) return false;
 
             float grownWidth = recommendedWidth;
             float grownHeight = recommendedHeight;
@@ -597,33 +609,37 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
                     BasisOpenVRResolutionPolicy.LargestSpan(bounds[0].vMin, bounds[0].vMax, bounds[1].vMin, bounds[1].vMax));
             }
 
+            float userScale = SMModuleRenderResolutionURP.UserRenderScale;
             float recommendedMax = Mathf.Max(grownWidth, grownHeight);
-            float targetMax = recommendedMax * BasisDynamicResolution.AllocationScale;
+            float targetMax = recommendedMax * userScale;
             float currentMax = Mathf.Max(XRSettings.eyeTextureWidth, XRSettings.eyeTextureHeight);
 
             if (!BasisOpenVRResolutionPolicy.TryComputeEyeTextureScale(targetMax, currentMax, XRSettings.eyeTextureResolutionScale, BasisOpenVRResolutionPolicy.DefaultDeadband, out float scale))
             {
-                return;
+                return true;
             }
 
             if (Mathf.Approximately(scale, XRSettings.eyeTextureResolutionScale))
             {
-                return;
+                return true;
             }
 
             XRSettings.eyeTextureResolutionScale = scale;
-            BasisDebug.Log($"OpenVR resolution: eye texture scaled {scale:F3}× to {targetMax:F0} (compositor {recommendedMax:F0}, allocation {BasisDynamicResolution.AllocationScale:F2}, was {currentMax:F0})", BasisDebug.LogTag.Device);
+            BasisDebug.Log($"OpenVR resolution: eye texture scaled {scale:F3}× to {targetMax:F0} (compositor {recommendedMax:F0}, user {userScale:F2}, was {currentMax:F0})", BasisDebug.LogTag.Device);
+            return true;
         }
-        */
+        /// <summary>
+        /// Consumes at most one resolution request per frame. The flag is only cleared once the
+        /// runtime was actually readable, so a request raised before SteamVR is up survives to the
+        /// frame that can serve it instead of being dropped.
+        /// </summary>
         private void PollRecommendedRenderResolution()
         {
-          //  ResolutionPollTimer += Time.unscaledDeltaTime;
-          //  if (ResolutionPollTimer < ResolutionPollInterval)
-          ////  {
-          //      return;
-          //  }
-           // ResolutionPollTimer = 0f;
-         //   ApplyRecommendedRenderResolution();
+            if (!ResolutionDirty) return;
+            if (ApplyRecommendedRenderResolution())
+            {
+                ResolutionDirty = false;
+            }
         }
         /// <summary>
         /// OpenVR mode reads every pose and button straight from the OpenVR API (compositor poses,
@@ -697,20 +713,19 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
         /// <summary>
         /// When true the SteamVR action-state update (UpdateActionState + button/axis/skeleton
         /// reads — the bulk of the per-frame input cost) runs on a worker thread, kicked from
-        /// <see cref="SimulateKick"/> and joined in <see cref="Simulate"/> so it overlaps the
-        /// comms/network-apply work between the two. OpenVR interfaces are thread-safe, the
-        /// update path reads main-thread state only via SteamVR_Input.CaptureMainThreadState,
-        /// and no Basis code touches action state between kick and join (readers are the eye
-        /// driver before the kick, and device polls after the join).
+        /// <see cref="SimulateKick"/> in the driver's Update and joined in <see cref="SimulateJoin"/>
+        /// just before device management in LateUpdate, so it overlaps the engine's Update and animation phases
+        /// and the eye, comms and network apply stages.
+        /// OpenVR interfaces are thread-safe, the update path reads main-thread state only via
+        /// SteamVR_Input.CaptureMainThreadState, and no Basis code touches action state between
+        /// kick and join (the device loop, event pump and input polls all run after the join).
         /// </summary>
         public static bool ThreadedInputUpdate = true;
         private System.Threading.Thread inputThread;
         private readonly System.Threading.SemaphoreSlim inputKick = new System.Threading.SemaphoreSlim(0);
         private readonly System.Threading.ManualResetEventSlim inputDone = new System.Threading.ManualResetEventSlim(true);
         private volatile bool inputThreadRun;
-        private bool inputKicked;
-        static readonly Unity.Profiling.ProfilerMarker sMarkerJoinInput = new Unity.Profiling.ProfilerMarker("BasisDriver.DeviceManagement.JoinInput");
-        static readonly Unity.Profiling.ProfilerMarker sMarkerHMDPresence = new Unity.Profiling.ProfilerMarker("BasisDriver.DeviceManagement.HMDPresence");
+        private bool inputKicked, inputJoined;
 
         public override void SimulateKick()
         {
@@ -723,7 +738,21 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
             inputDone.Wait();
             inputDone.Reset();
             inputKicked = true;
+            inputJoined = false;
             inputKick.Release();
+        }
+
+        public override void SimulateJoin()
+        {
+            if (!inputKicked || inputJoined)
+            {
+                return;
+            }
+            using (BasisOpenVRMarkers.JoinInput.Auto())
+            {
+                inputDone.Wait();
+            }
+            inputJoined = true;
         }
 
         private void EnsureInputThread()
@@ -805,13 +834,10 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
             {
                 if (inputKicked)
                 {
-                    // The main-thread half is independent of action state, so it fills the
+                    // The main-thread half is independent of action state, so it fills any
                     // remaining wait instead of running after the join.
                     SteamVR_Render.SimulatePosesAndEvents();
-                    using (sMarkerJoinInput.Auto())
-                    {
-                        inputDone.Wait();
-                    }
+                    SimulateJoin();
                     inputKicked = false;
                 }
                 else
@@ -821,7 +847,7 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
                     SteamVR_Render.SimulatePosesAndEvents();
                 }
             }
-            using (sMarkerHMDPresence.Auto())
+            using (BasisOpenVRMarkers.HMDPresence.Auto())
             {
                 PollHMDPresence();
             }
@@ -837,12 +863,12 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
         /// </summary>
         private void OnResolutionSettingChanged(VREvent_t vrEvent)
         {
-           // ResolutionPollTimer = ResolutionPollInterval;
+            ResolutionDirty = true;
         }
 
-        private void OnAllocationScaleChanged()
+        private void OnUserRenderScaleChanged(float userScale)
         {
-           // ResolutionPollTimer = ResolutionPollInterval;
+            ResolutionDirty = true;
         }
 
         /// <summary>
@@ -871,6 +897,16 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
         private void PollHMDPresence()
         {
             if (Valve.VR.OpenVR.System == null) return;
+
+            if (!Valve.VR.OpenVR.System.IsTrackedDeviceConnected(Valve.VR.OpenVR.k_unTrackedDeviceIndex_Hmd))
+            {
+                ProximityWorn = false;
+                ProximitySensorResolved = false;
+                ProximitySensorPresent = false;
+                SetPresenceSource(HMDPresenceSource.HeadsetDisconnected);
+                BasisHMDPresence.ReportPresence(false);
+                return;
+            }
 
             if (HasProximitySensor())
             {
@@ -956,6 +992,9 @@ namespace Basis.Scripts.Device_Management.Devices.OpenVR
                     break;
                 case HMDPresenceSource.NoProximitySignal:
                     BasisDebug.Log("OpenVR: headset reports no proximity sensor and userPresence is unavailable — presence pinned worn, auto swap will not trigger", BasisDebug.LogTag.Device);
+                    break;
+                case HMDPresenceSource.HeadsetDisconnected:
+                    BasisDebug.Log("OpenVR: no HMD is connected to the runtime — reporting the headset as not worn", BasisDebug.LogTag.Device);
                     break;
             }
         }

@@ -1,34 +1,46 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using OpenLipSync.Inference;
 using OpenLipSync.Inference.OVRCompat;
 using UnityEngine;
 using UnityEngine.AddressableAssets;
 using UnityEngine.ResourceManagement.AsyncOperations;
 
-public static class BasisOpenLipSyncDriver
+[AutoStaticsCleanup]
+public static partial class BasisOpenLipSyncDriver
 {
     /// <summary>
     /// When true, <see cref="MaxSlots"/> is enforced as a hard cap.
     /// When false, slot count is unlimited (bounded only by players in viseme range).
-    /// Controlled by the settings toggle "Limit OpenLipSync Slots".
     /// </summary>
     public static bool UseSlotLimit = false;
 
     /// <summary>
     /// Maximum concurrent OpenLipSync contexts (only enforced when <see cref="UseSlotLimit"/> is true).
-    /// Controlled by the settings slider "OpenLipSync Max Slots".
     /// </summary>
     public static int MaxSlots = 30;
 
     public const string ModelAddress = "Packages/com.basisvr.openlipsync/OpenLipSync/model.onnx.bytes";
     public const string ConfigAddress = "Packages/com.basisvr.openlipsync/OpenLipSync/config.json";
 
-    private static OpenLipSyncBackend _backend;
+    [NoAutoStaticsCleanup] private static OpenLipSyncBackend _backend;
     private static readonly Dictionary<EntityId, uint> _playerToContext = new Dictionary<EntityId, uint>();
     private static readonly Dictionary<EntityId, Action> _slotRevokedCallbacks = new Dictionary<EntityId, Action>();
     private static readonly Stack<uint> _contextPool = new Stack<uint>();
-    private static bool _initialized;
+    private static volatile bool _initialized;
+    [NoAutoStaticsCleanup] private static int _inferenceInFlight;
+    [NoAutoStaticsCleanup] private static volatile bool _releasePending;
+    [NoAutoStaticsCleanup] private static readonly object _releaseLock = new object();
+    [NoAutoStaticsCleanup] private static readonly List<RetiredContext> _retiredContexts = new List<RetiredContext>();
+    [NoAutoStaticsCleanup] private static readonly List<OpenLipSyncBackend> _retiredBackends = new List<OpenLipSyncBackend>();
+
+    private struct RetiredContext
+    {
+        public OpenLipSyncBackend Backend;
+        public uint Handle;
+    }
 
     public static bool IsInitialized => _initialized;
 
@@ -36,7 +48,7 @@ public static class BasisOpenLipSyncDriver
     public static AsyncOperationHandle<TextAsset> configAsset;
     public static void BeginInitialize()
     {
-        if (_initialized || modelAsset.IsValid()) return;
+        if (_initialized || modelAsset.IsValid() || Application.platform == RuntimePlatform.WebGLPlayer) return;
 
         modelAsset = Addressables.LoadAssetAsync<TextAsset>(ModelAddress);
         configAsset = Addressables.LoadAssetAsync<TextAsset>(ConfigAddress);
@@ -44,7 +56,7 @@ public static class BasisOpenLipSyncDriver
 
     public static void EndInitialize()
     {
-        if (_initialized) return;
+        if (_initialized || Application.platform == RuntimePlatform.WebGLPlayer) return;
 
         try
         {
@@ -76,7 +88,7 @@ public static class BasisOpenLipSyncDriver
 
             if (result != Result.Success)
             {
-                BasisDebug.LogWarning($"[OpenLipSync] Backend initialization failed: {_backend.LastError}");
+                BasisDebug.LogWarning($"{DisabledPrefix}{_backend.LastError}");
                 _backend.Dispose();
                 _backend = null;
                 ReleaseHandles();
@@ -90,10 +102,12 @@ public static class BasisOpenLipSyncDriver
         }
         catch (Exception ex)
         {
-            BasisDebug.LogWarning($"[OpenLipSync] Initialization exception: {ex.Message}");
+            BasisDebug.LogWarning($"{DisabledPrefix}{OpenLipSyncBackend.DescribeFailure(ex)}");
             Shutdown();
         }
     }
+
+    private const string DisabledPrefix = "[OpenLipSync] Lip sync is off, avatar mouths will not follow voice (voice chat still works): ";
 
     public static void Initialize()
     {
@@ -115,26 +129,76 @@ public static class BasisOpenLipSyncDriver
         configAsset = default;
     }
 
+    private static bool IsRetired(OpenLipSyncBackend backend, uint contextHandle)
+    {
+        if (!_releasePending) return false;
+        lock (_releaseLock)
+        {
+            if (_retiredBackends.Contains(backend)) return true;
+            for (int index = 0; index < _retiredContexts.Count; index++)
+            {
+                if (_retiredContexts[index].Handle == contextHandle && ReferenceEquals(_retiredContexts[index].Backend, backend)) return true;
+            }
+            return false;
+        }
+    }
+
+    private static void ReleaseRetiredWhenIdle()
+    {
+        if (!_releasePending || Interlocked.CompareExchange(ref _inferenceInFlight, 0, 0) != 0) return;
+        lock (_releaseLock)
+        {
+            if (!_releasePending || Interlocked.CompareExchange(ref _inferenceInFlight, 0, 0) != 0) return;
+            try
+            {
+                for (int index = 0; index < _retiredContexts.Count; index++)
+                {
+                    try
+                    {
+                        _retiredContexts[index].Backend.DestroyContext(_retiredContexts[index].Handle);
+                    }
+                    catch (Exception ex)
+                    {
+                        BasisDebug.LogWarning($"[OpenLipSync] Freeing a lip sync context failed: {ex.Message}");
+                    }
+                }
+                for (int index = 0; index < _retiredBackends.Count; index++)
+                {
+                    try
+                    {
+                        _retiredBackends[index].Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        BasisDebug.LogWarning($"[OpenLipSync] Freeing the lip sync backend failed: {ex.Message}");
+                    }
+                }
+            }
+            finally
+            {
+                _retiredContexts.Clear();
+                _retiredBackends.Clear();
+                _releasePending = false;
+            }
+        }
+    }
+
     public static void Shutdown()
     {
         _initialized = false;
-
-        if (_backend != null)
-        {
-            foreach (var kvp in _playerToContext)
-            {
-                _backend.DestroyContext(kvp.Value);
-            }
-            while (_contextPool.Count > 0)
-            {
-                _backend.DestroyContext(_contextPool.Pop());
-            }
-        }
+        OpenLipSyncBackend backend = _backend;
+        _backend = null;
         _playerToContext.Clear();
         _contextPool.Clear();
-
-        _backend?.Dispose();
-        _backend = null;
+        if (backend != null)
+        {
+            lock (_releaseLock)
+            {
+                _retiredBackends.Add(backend);
+                _releasePending = true;
+            }
+            ReleaseRetiredWhenIdle();
+        }
         ReleaseHandles();
     }
 
@@ -200,12 +264,60 @@ public static class BasisOpenLipSyncDriver
             return over(contextHandle, audioData, sampleCount, frame);
         }
 
-        return !_initialized || _backend == null ? Result.Unknown : _backend.ProcessFrameFloat(contextHandle, new ReadOnlySpan<float>(audioData, 0, sampleCount), stereo: false, ref frame);
+        Interlocked.Increment(ref _inferenceInFlight);
+        try
+        {
+            var backend = _backend;
+            return !_initialized || backend == null || IsRetired(backend, contextHandle) ? Result.Unknown : backend.ProcessFrameFloat(contextHandle, new ReadOnlySpan<float>(audioData, 0, sampleCount), stereo: false, ref frame);
+        }
+        finally
+        {
+            ExitInference();
+        }
+    }
+
+    public static bool DefersResults
+    {
+        get
+        {
+            var backend = _backend;
+            return ProcessFrameOverride == null && backend != null && backend.DefersResults;
+        }
+    }
+
+    public static void EnterInference() => Interlocked.Increment(ref _inferenceInFlight);
+
+    public static void ExitInference()
+    {
+        if (Interlocked.Decrement(ref _inferenceInFlight) == 0) ReleaseRetiredWhenIdle();
+    }
+
+    public static bool Flush()
+    {
+        Interlocked.Increment(ref _inferenceInFlight);
+        try
+        {
+            var backend = _backend;
+            return _initialized && backend != null && backend.Flush();
+        }
+        finally
+        {
+            ExitInference();
+        }
     }
 
     public static Result SendSignal(uint contextHandle, Signals signal, int arg1)
     {
-        return !_initialized || _backend == null ? Result.Unknown : _backend.SendSignal(contextHandle, signal, arg1);
+        Interlocked.Increment(ref _inferenceInFlight);
+        try
+        {
+            var backend = _backend;
+            return !_initialized || backend == null || IsRetired(backend, contextHandle) ? Result.Unknown : backend.SendSignal(contextHandle, signal, arg1);
+        }
+        finally
+        {
+            ExitInference();
+        }
     }
 
     /// <summary>
@@ -255,9 +367,17 @@ public static class BasisOpenLipSyncDriver
         }
         // Trim pooled contexts so total (active + pooled) doesn't exceed MaxSlots
         int maxPooled = Math.Max(0, MaxSlots - _playerToContext.Count);
-        while (_contextPool.Count > maxPooled)
+        if (_contextPool.Count > maxPooled)
         {
-            _backend.DestroyContext(_contextPool.Pop());
+            lock (_releaseLock)
+            {
+                while (_contextPool.Count > maxPooled)
+                {
+                    _retiredContexts.Add(new RetiredContext { Backend = _backend, Handle = _contextPool.Pop() });
+                }
+                _releasePending = true;
+            }
+            ReleaseRetiredWhenIdle();
         }
     }
     public static int ActiveSlotCount => _playerToContext.Count;

@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -20,7 +21,8 @@ namespace Basis.BasisUI
     /// <summary>
     /// Used by the LibraryProvider.cs to specifically load a type of content with a given BasisDataStoreItemKeys.ItemKey
     /// </summary>
-    public static class ContentLoader
+    [AutoStaticsCleanup]
+    public static partial class ContentLoader
     {
         /// <summary>
         /// A reachability warning from the last avatar load attempt, if any.
@@ -33,7 +35,7 @@ namespace Basis.BasisUI
         /// Static progress report forwarded during library content loading.
         /// Subscribe to OnProgressReport to receive loading progress updates.
         /// </summary>
-        public static readonly BasisProgressReport LibraryLoadProgress = new BasisProgressReport();
+        [NoAutoStaticsCleanup] public static readonly BasisProgressReport LibraryLoadProgress = new BasisProgressReport();
 
         private static void ForwardProgress(string uniqueID, float progress, string eventDescription)
         {
@@ -119,17 +121,21 @@ namespace Basis.BasisUI
 
             BasisProgressReport report = new BasisProgressReport();
             report.OnProgressReport += ForwardProgress;
+            report.OnProgressReport += BasisUILoadingBar.ProgressReport;
+            using CancellationTokenSource cts = new CancellationTokenSource();
             BasisRuntimeSpawnRegistry.PendingLoad pending = BasisRuntimeSpawnRegistry.BeginPendingLoad(
                 item.Url,
                 BasisRuntimeSpawnRegistry.SpawnMode.GameObject,
                 BasisRuntimeSpawnRegistry.SpawnMethod.Local,
                 BasisLocalPlayer.Instance.UUID,
                 false,
-                item.EmbeddedSettings.IsEmbedded);
+                item.EmbeddedSettings.IsEmbedded,
+                cts: cts);
             void ForwardPendingProgress(string uniqueId, float progress, string info) =>
                 BasisRuntimeSpawnRegistry.ReportPendingLoadProgress(pending.PendingId, progress, info);
             report.OnProgressReport += ForwardPendingProgress;
-            CancellationToken cancel = default;
+            BasisDownload download = BasisDownloadCenter.Begin(item.Mode == BundledContentHolder.Mode.Avatar ? BasisDownloadKind.Avatar : BasisDownloadKind.Prop, item.Url, bundle, cts, report);
+            CancellationToken cancel = cts.Token;
 
             var selector = item.Mode switch
             {
@@ -142,6 +148,15 @@ namespace Basis.BasisUI
             try
             {
                 GameObject createdObject = await BasisLoadHandler.LoadGameObjectBundle(BasisDeviceManagement.Instance.CreationGameobject, bundle, true, report, cancel, finalPos, finalRot, finalScale, modifyScale, selector, parentTarget ,false, ChangeColidersToCorrectLayer);
+
+                if (cancel.IsCancellationRequested)
+                {
+                    if (createdObject != null)
+                    {
+                        GameObject.Destroy(createdObject);
+                    }
+                    throw new OperationCanceledException(cancel);
+                }
 
                 if (createdObject != null)
                 {
@@ -181,8 +196,10 @@ namespace Basis.BasisUI
             }
             finally
             {
+                BasisDownloadCenter.End(download);
                 report.OnProgressReport -= ForwardPendingProgress;
                 report.OnProgressReport -= ForwardProgress;
+                report.OnProgressReport -= BasisUILoadingBar.ProgressReport;
                 BasisRuntimeSpawnRegistry.EndPendingLoad(pending.PendingId);
             }
         }
@@ -199,12 +216,31 @@ namespace Basis.BasisUI
         public static event Func<string, bool> OnBeforePropSpawn;
 
         /// <summary>
+        /// Raised before a spawned prop is taken back down by a control that toggles it — the
+        /// pinned menu button, which despawns on a second press. A handler returning true has
+        /// taken responsibility for the press and nothing is despawned.
+        /// <para>
+        /// The pair to <see cref="OnBeforePropSpawn"/>, and there for the same reason: a handheld
+        /// camera that is hidden is still spawned, and a press in that state means bring it back
+        /// rather than destroy the session it kept running while it was invisible.
+        /// </para>
+        /// </summary>
+        public static event Func<string, bool> OnBeforePropDespawn;
+
+        /// <summary>
         /// Offers the spawn to each handler in turn. Multicast delegates only surface the last
         /// return value, so they are invoked one at a time and the first claim wins.
         /// </summary>
-        private static bool PropSpawnClaimed(string url)
+        private static bool PropSpawnClaimed(string url) => Claimed(OnBeforePropSpawn, url);
+
+        /// <summary>
+        /// Offers the despawn to each handler in turn, first claim wins. Public because the press
+        /// that reaches here comes from the menu rather than from a load.
+        /// </summary>
+        public static bool PropDespawnClaimed(string url) => Claimed(OnBeforePropDespawn, url);
+
+        private static bool Claimed(Func<string, bool> handlers, string url)
         {
-            Func<string, bool> handlers = OnBeforePropSpawn;
             if (handlers == null) return false;
 
             Delegate[] list = handlers.GetInvocationList();
@@ -264,7 +300,16 @@ namespace Basis.BasisUI
             return newBounds;
         }
 
-        public static async Task LoadProp(BasisDataStoreItemKeys.ItemKey item, BundledContentHolder.NetworkType desiredNetworkType, bool persistent = false, bool admin = false, bool modifyScale = false)
+        private static bool TryFindPlacementDevice(BasisDeviceManagement deviceInstance, out BasisInput input)
+        {
+            if (deviceInstance.FindDevice(out input, BasisDominantHand.DominantRole) && input.BasisPointRaycaster != null) return true;
+            if (deviceInstance.FindDevice(out input, BasisDominantHand.NonDominantRole) && input.BasisPointRaycaster != null) return true;
+            if (deviceInstance.FindDevice(out input, BasisBoneTrackedRole.CenterEye) && input.BasisPointRaycaster != null) return true;
+            input = null;
+            return false;
+        }
+
+        public static async Task LoadProp(BasisDataStoreItemKeys.ItemKey item, BundledContentHolder.NetworkType desiredNetworkType, bool persistent = false, bool admin = false, bool modifyScale = false, bool saveToServer = false)
         {
             if (PropSpawnClaimed(item.Url)) return;
 
@@ -285,6 +330,11 @@ namespace Basis.BasisUI
                 }
 
                 BasisPropSpawnMetaData spawnMeta = PropSpawnPlacement.Resolve(item, cached.BasisBundleConnector);
+                BasisSpawnAnchors.SpawnAnchor anchor = null;
+                if (spawnMeta.Placement == BasisPropSpawnPlacement.AtAnchor && !BasisSpawnAnchors.TryGetSelected(out anchor))
+                {
+                    spawnMeta.Placement = BasisPropSpawnPlacement.Raycast;
+                }
 
                 Vector3 finalPos = Vector3.zero;
                 Quaternion finalRot = Quaternion.identity;
@@ -300,11 +350,9 @@ namespace Basis.BasisUI
                     case BasisPropSpawnPlacement.Unspecified:
                         BasisDeviceManagement deviceInstance = BasisDeviceManagement.Instance;
 
-                        if (!deviceInstance.FindDevice(out BasisInput input, BasisDominantHand.DominantRole) &&
-                            !deviceInstance.FindDevice(out input, BasisDominantHand.NonDominantRole) &&
-                            !deviceInstance.FindDevice(out input, BasisBoneTrackedRole.CenterEye))
+                        if (!TryFindPlacementDevice(deviceInstance, out BasisInput input))
                         {
-                            BasisDebug.LogError("LoadProp failed: no suitable device found (LeftHand/RightHand/CenterEye).");
+                            BasisDebug.LogError("LoadProp failed: no device with an active BasisPointRaycaster found (LeftHand/RightHand/CenterEye).");
                             return;
                         }
 
@@ -358,6 +406,16 @@ namespace Basis.BasisUI
                         BasisBounds groundBounds = await ResolvePlacementBounds(item, cached, desiredNetworkType, finalScale, admin, modifyScale);
                         BasisMainMenu.Close();
                         PropSpawnPlacement.ComputePose(spawnMeta, groundBounds, out finalPos, out finalRot, out finalScale);
+                        break;
+                    case BasisPropSpawnPlacement.AtAnchor:
+                        if (anchor.OverrideScale)
+                        {
+                            finalScale = Vector3.one * anchor.Scale;
+                            modifyScale = true;
+                        }
+                        BasisBounds anchorBounds = BasisSettingsDefaults.SpawnAnchorSeatOnSurface.RawValue ? await ResolvePlacementBounds(item, cached, desiredNetworkType, finalScale, admin, modifyScale) : default;
+                        BasisMainMenu.Close();
+                        PropSpawnPlacement.ComputePose(spawnMeta, anchorBounds, out finalPos, out finalRot, out finalScale);
                         break;
                     // AtPlayerOrigin belongs here rather than computing its own position: it used to
                     // set finalPos alone and leave finalRot at identity, so the prop spawned
@@ -509,6 +567,7 @@ namespace Basis.BasisUI
                                     {
                                         BasisSpawnedHandGrab.Request(loadedProp.LoadedNetID, spawnMeta.Hand);
                                     }
+                                    if (saveToServer) BasisNetworkSpawnItem.SaveToDiskOnceSpawned(loadedProp.LoadedNetID, 0);
                                     BasisDebug.Log($"Requested networked load for {item.Url}, NetID={loadedProp.LoadedNetID}", BasisDebug.LogTag.Networking);
                                 }
                                 else
@@ -535,7 +594,7 @@ namespace Basis.BasisUI
             }
         }
 
-        public static async Task LoadWorld(BasisDataStoreItemKeys.ItemKey item, BundledContentHolder.NetworkType desiredNetworkType, bool persistent = false, bool admin = false)
+        public static async Task LoadWorld(BasisDataStoreItemKeys.ItemKey item, BundledContentHolder.NetworkType desiredNetworkType, bool persistent = false, bool admin = false, bool saveToServer = false)
         {
             if (CachedMetaData.TryGetMeta(item.Url, out var cached))
             {
@@ -549,17 +608,21 @@ namespace Basis.BasisUI
 
                             BasisProgressReport report = new BasisProgressReport();
                             report.OnProgressReport += ForwardProgress;
+                            report.OnProgressReport += BasisUILoadingBar.ProgressReport;
+                            using CancellationTokenSource cts = new CancellationTokenSource();
                             BasisRuntimeSpawnRegistry.PendingLoad pending = BasisRuntimeSpawnRegistry.BeginPendingLoad(
                                 item.Url,
                                 BasisRuntimeSpawnRegistry.SpawnMode.Scene,
                                 BasisRuntimeSpawnRegistry.SpawnMethod.Local,
                                 BasisLocalPlayer.Instance.UUID,
                                 admin,
-                                persistent);
+                                persistent,
+                                cts: cts);
                             void ForwardPendingProgress(string uniqueId, float progress, string info) =>
                                 BasisRuntimeSpawnRegistry.ReportPendingLoadProgress(pending.PendingId, progress, info);
                             report.OnProgressReport += ForwardPendingProgress;
-                            CancellationToken cancel = default;
+                            BasisDownload download = BasisDownloadCenter.Begin(BasisDownloadKind.World, item.Url, bundle, cts, report);
+                            CancellationToken cancel = cts.Token;
 
                             try
                             {
@@ -569,7 +632,7 @@ namespace Basis.BasisUI
                                     report,
                                     cancel
                                 );
-
+                                await BasisLoadHandler.ThrowIfSceneLoadCancelled(scene, cancel);
 
                                 if (scene.IsValid())
                                 {
@@ -606,8 +669,10 @@ namespace Basis.BasisUI
                             }
                             finally
                             {
+                                BasisDownloadCenter.End(download);
                                 report.OnProgressReport -= ForwardPendingProgress;
                                 report.OnProgressReport -= ForwardProgress;
+                                report.OnProgressReport -= BasisUILoadingBar.ProgressReport;
                                 BasisRuntimeSpawnRegistry.EndPendingLoad(pending.PendingId);
                             }
                         }
@@ -624,6 +689,7 @@ namespace Basis.BasisUI
 
                             if (ok && !string.IsNullOrEmpty(loadedProp.LoadedNetID))
                             {
+                                if (saveToServer) BasisNetworkSpawnItem.SaveToDiskOnceSpawned(loadedProp.LoadedNetID, 1);
                                 BasisDebug.Log($"Requested networked SceneLoad for {item.Url}, NetID={loadedProp.LoadedNetID}", BasisDebug.LogTag.Networking);
                             }
                             else
@@ -639,9 +705,11 @@ namespace Basis.BasisUI
                     case BundledContentHolder.NetworkType.Synchronized:
                         try
                         {
-                            bool ok = BasisNetworkSpawnItem.RequestSceneLoad(item.Pass, item.Url, persistent, admin, out LocalLoadResource syncResource, loadStrategy: 2);
+                            byte syncStrategy = BasisNetworkPreloadManager.TakeSynchronizedStrategy();
+                            bool ok = BasisNetworkSpawnItem.RequestSceneLoad(item.Pass, item.Url, persistent, admin, out LocalLoadResource syncResource, loadStrategy: syncStrategy);
                             if (ok)
                             {
+                                if (syncStrategy == BasisPredownloadProtocol.StrategySynchronizedClearAll) BasisNetworkPreloadManager.ClearLocalContentOnSpawn(syncResource.LoadedNetID);
                                 BasisDebug.Log($"Requested synchronized SceneLoad for {item.Url}, NetID={syncResource.LoadedNetID}", BasisDebug.LogTag.Networking);
                             }
                             else

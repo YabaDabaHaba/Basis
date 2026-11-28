@@ -36,6 +36,12 @@ public sealed class VolumetricFogRendererFeature : ScriptableRendererFeature
 	[Tooltip("Experimental: schedule the APV bake on the GPU's async compute queue (DX12/Vulkan/Metal only; auto-falls back to sync where unsupported). The fog draw that reads the result is not render-graph-tracked, so no sync fence is inserted; expect possible brief fog flicker while the volume is still settling on world load. Default off.")]
 	[SerializeField] private bool bakeUseAsyncCompute = false;
 
+	[Header("Froxel Volume")]
+	[Tooltip("Compute shader that lights and integrates the camera-aligned froxel volume used when VolumetricFogQuality.FroxelVolume is on. Auto-resolved in the editor if left empty.")]
+	[SerializeField] private ComputeShader froxelComputeShader;
+	[Tooltip("Compute shader that prepares the froxel columns: furthest opaque depth, column ray and sun constant. Auto-resolved in the editor if left empty.")]
+	[SerializeField] private ComputeShader froxelColumnComputeShader;
+
 	private Material downsampleDepthMaterial;
 	private Material volumetricFogMaterial;
 
@@ -63,6 +69,8 @@ public sealed class VolumetricFogRendererFeature : ScriptableRendererFeature
 
 		volumetricFogAPVBakePass = new VolumetricFogAPVBakePass();
 		ResolveBakeComputeShader();
+		ResolveFroxelComputeShader();
+		volumetricFogRenderPass.SetFroxelComputeShaders(froxelComputeShader, froxelColumnComputeShader);
 	}
 
 	/// <summary>
@@ -72,15 +80,17 @@ public sealed class VolumetricFogRendererFeature : ScriptableRendererFeature
 	/// <param name="renderingData"></param>
 	public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData renderingData)
 	{
-		TryEnqueueBakePass(renderer, renderingData.cameraData.cameraType);
-
+		VolumetricFogVolumeComponent fogVolume = ResolveFogVolume(renderingData.cameraData.camera);
+		TryEnqueueBakePass(renderer, renderingData.cameraData.cameraType, fogVolume);
 		bool isPostProcessEnabled = renderingData.postProcessingEnabled && renderingData.cameraData.postProcessEnabled;
-		bool shouldAddVolumetricFogRenderPass = isPostProcessEnabled && ShouldAddVolumetricFogRenderPass(renderingData.cameraData.cameraType);
+		bool shouldAddVolumetricFogRenderPass = isPostProcessEnabled
+			&& ShouldAddVolumetricFogRenderPass(renderingData.cameraData.cameraType, fogVolume);
 		
 		if (shouldAddVolumetricFogRenderPass)
 		{
+			volumetricFogRenderPass.fogVolume = fogVolume;
 			volumetricFogRenderPass.blueNoiseTexture = blueNoiseTexture;
-			volumetricFogRenderPass.renderPassEvent = GetRenderPassEvent();
+			volumetricFogRenderPass.renderPassEvent = (RenderPassEvent)fogVolume.renderPassEvent.value;
 			volumetricFogRenderPass.ConfigureInput(ScriptableRenderPassInput.Depth);
 			renderer.EnqueuePass(volumetricFogRenderPass);
 		}
@@ -145,10 +155,8 @@ public sealed class VolumetricFogRendererFeature : ScriptableRendererFeature
 	/// </summary>
 	/// <param name="cameraType"></param>
 	/// <returns></returns>
-	private bool ShouldAddVolumetricFogRenderPass(CameraType cameraType)
+	private bool ShouldAddVolumetricFogRenderPass(CameraType cameraType, VolumetricFogVolumeComponent fogVolume)
 	{
-		VolumetricFogVolumeComponent fogVolume = VolumeManager.instance.stack.GetComponent<VolumetricFogVolumeComponent>();
-
 		bool isVolumeOk = fogVolume != null && fogVolume.IsActive();
 		bool isCameraOk = cameraType != CameraType.Preview && cameraType != CameraType.Reflection;
 		bool areResourcesOk = ValidateResourcesForVolumetricFogRenderPass(false);
@@ -156,15 +164,14 @@ public sealed class VolumetricFogRendererFeature : ScriptableRendererFeature
 		return isActive && isVolumeOk && isCameraOk && areResourcesOk;
 	}
 
-	/// <summary>
-	/// Returns the render pass event for the volumetric fog.
-	/// </summary>
-	/// <returns></returns>
-	private RenderPassEvent GetRenderPassEvent()
+	private static VolumetricFogVolumeComponent ResolveFogVolume(Camera camera)
 	{
-		VolumetricFogVolumeComponent fogVolume = VolumeManager.instance.stack.GetComponent<VolumetricFogVolumeComponent>();
-		
-		return (RenderPassEvent)fogVolume.renderPassEvent.value;
+		if (VolumetricFogCameraSource.TryGet(camera, out VolumetricFogCameraSource source))
+		{
+			return source.ResolveFogVolume();
+		}
+
+		return VolumeManager.instance.stack.GetComponent<VolumetricFogVolumeComponent>();
 	}
 
 	/// <summary>
@@ -185,6 +192,30 @@ public sealed class VolumetricFogRendererFeature : ScriptableRendererFeature
 			: -1;
 	}
 
+	private void ResolveFroxelComputeShader()
+	{
+#if UNITY_EDITOR
+		if (froxelComputeShader == null)
+			froxelComputeShader = FindComputeShader("VolumetricFogFroxel");
+		if (froxelColumnComputeShader == null)
+			froxelColumnComputeShader = FindComputeShader("VolumetricFogFroxelColumns");
+#endif
+	}
+
+#if UNITY_EDITOR
+	private static ComputeShader FindComputeShader(string assetName)
+	{
+		string[] guids = UnityEditor.AssetDatabase.FindAssets(assetName + " t:ComputeShader");
+		for (int i = 0; i < guids.Length; ++i)
+		{
+			ComputeShader shader = UnityEditor.AssetDatabase.LoadAssetAtPath<ComputeShader>(UnityEditor.AssetDatabase.GUIDToAssetPath(guids[i]));
+			if (shader != null && shader.name == assetName)
+				return shader;
+		}
+		return null;
+	}
+#endif
+
 	/// <summary>
 	/// If a rebake has been requested (or the baked volume is missing while a fog volume wants baked APV)
 	/// and Unity's APV runtime holds data, ensures the target 3D texture exists, publishes it to the baker,
@@ -192,7 +223,7 @@ public sealed class VolumetricFogRendererFeature : ScriptableRendererFeature
 	/// </summary>
 	/// <param name="renderer"></param>
 	/// <param name="cameraType"></param>
-	private void TryEnqueueBakePass(ScriptableRenderer renderer, CameraType cameraType)
+	private void TryEnqueueBakePass(ScriptableRenderer renderer, CameraType cameraType, VolumetricFogVolumeComponent fogVolume)
 	{
 		if (!isActive)
 		{
@@ -227,7 +258,7 @@ public sealed class VolumetricFogRendererFeature : ScriptableRendererFeature
 		// state and release the bake target, and nothing outside world-load code re-requests a bake. When a
 		// fog volume actively wants baked APV and no usable volume exists, arm a rebake ourselves.
 		if (!VolumetricFogAPVBaker.BakeRequested && !VolumetricFogAPVBaker.IsReady
-			&& ComputeBakeResolution() != failedBakeResolution && WantsBakedAPVContribution())
+			&& ComputeBakeResolution() != failedBakeResolution && WantsBakedAPVContribution(fogVolume))
 		{
 			VolumetricFogAPVBaker.RequestRebake();
 		}
@@ -269,12 +300,10 @@ public sealed class VolumetricFogRendererFeature : ScriptableRendererFeature
 	/// Whether the currently blended fog volume wants the baked APV contribution.
 	/// </summary>
 	/// <returns></returns>
-	private static bool WantsBakedAPVContribution()
+	private static bool WantsBakedAPVContribution(VolumetricFogVolumeComponent fogVolume)
 	{
-		VolumetricFogVolumeComponent fogVolume = VolumeManager.instance.stack.GetComponent<VolumetricFogVolumeComponent>();
-
 		return fogVolume != null && fogVolume.IsActive() && fogVolume.enableAPVContribution.value
-			&& fogVolume.APVContributionWeight.value > 0.0f && fogVolume.apvMode.value == VolumetricFogAPVMode.Baked;
+			&& fogVolume.APVContributionWeight.value > 0.0f && VolumetricFogQuality.APVMode == VolumetricFogAPVMode.Baked;
 	}
 
 	/// <summary>

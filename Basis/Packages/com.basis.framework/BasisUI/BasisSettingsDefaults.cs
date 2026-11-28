@@ -1,12 +1,13 @@
-﻿using Basis.Scripts.Networking.Receivers;
+using Unity.Scripting.LifecycleManagement;
+using Basis.Scripts.Networking.Receivers;
 using System;
 using Basis.Scripts.Drivers;
 using Basis.Scripts.TransformBinders.BoneControl;
 using Basis.Scripts.Settings;
-using Basis.Streaming;
 
 namespace Basis.BasisUI
 {
+    [NoAutoStaticsCleanup]
     public static class BasisSettingsDefaults
     {
         public static BasisSettingsBinding<float> MainVolume = new("main volume", new BasisPlatformDefault<float>(75));
@@ -26,6 +27,7 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<bool> SoundGrab = new("soundgrab", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<bool> SoundChat = new("soundchat", new BasisPlatformDefault<bool>(true));
         public static BasisSettingsBinding<bool> SoundMicrophone = new("soundmicrophone", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> SoundMicrophonePushToTalk = new("soundmicrophonepushtotalk", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<bool> SoundCamera = new("soundcamera", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<float> ControllerDeadZone = new("joystickdeadzone", new BasisPlatformDefault<float>(0.01f));
@@ -50,7 +52,13 @@ namespace Basis.BasisUI
 
         public static BasisSettingsBinding<bool> RememberMenuState = new("remembermenustate", new BasisPlatformDefault<bool>(true));
 
+        public static BasisSettingsBinding<bool> MenuTeleport = new("menuteleport", new BasisPlatformDefault<bool>(true));
+
+        public static BasisSettingsBinding<float> MenuTeleportDistance = new("menuteleportdistance", new BasisPlatformDefault<float>(1.5f));
+
         public static BasisSettingsBinding<bool> ShowDeveloperTab = new("showdevelopertab", new BasisPlatformDefault<bool>(false));
+
+        public static BasisSettingsBinding<bool> ShowFrameTimeMs = new("showframetimems", new BasisPlatformDefault<bool>(false));
 
         public static BasisSettingsBinding<bool> CustomScale = new("customscale", new BasisPlatformDefault<bool>(false));
 
@@ -73,6 +81,11 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<bool> EnableFBT = new("enablefbt", new BasisPlatformDefault<bool>(true));
 
         /// <summary>
+        /// Saves the full-body calibration after every calibration and restores it on the next launch.
+        /// </summary>
+        public static BasisSettingsBinding<bool> RememberFullBodyCalibration = new("rememberfbtcalibration", new BasisPlatformDefault<bool>(true));
+
+        /// <summary>
         /// Master switch for the OSC acquisition server (face/body parameter ingest on
         /// UDP 9000/9001). When disabled, no OSC client is opened and no external
         /// programs can push avatar parameters.
@@ -93,8 +106,13 @@ namespace Basis.BasisUI
         /// natural eye look keeps running.
         /// </summary>
         public static BasisSettingsBinding<bool> EnableEyeTracking = new("enableeyetracking", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> AutoDetectFaceTracking = new("autodetectfacetracking", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> AutoDetectEyeTracking = new("autodetecteyetracking", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> IdleFaceExpressions = new("idlefaceexpressions", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> EyeMaxLookAngleOverride = new("eyemaxlookangleoverride", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<float> EyeMaxLookAngleOverrideDegrees = new("eyemaxlookangleoverridedegrees", new BasisPlatformDefault<float>(Basis.Scripts.BasisSdk.BasisAvatar.DefaultEyeMaxLookAngle));
 
-        public static BasisSettingsBinding<float> AvatarRange = new("avatarrange", new BasisPlatformDefault<float>(25));
+        public static BasisSettingsBinding<float> AvatarRange = new("avatarrange", new BasisPlatformDefault<float> { windows = 25, android = 15, ios = 15, linux = 25, other = 25 });
 
         /// <summary>
         /// Maximum number of remote players allowed to show their real avatar at once.
@@ -175,7 +193,7 @@ namespace Basis.BasisUI
         /// 4 = default (LOD 3 updates every 8th frame).
         /// 8 = aggressive (LOD 3 updates every 32nd frame).
         /// </summary>
-        public static BasisSettingsBinding<float> PoseLOD = new("poselod", new BasisPlatformDefault<float>(0));
+        public static BasisSettingsBinding<float> PoseLOD = new("poselod", new BasisPlatformDefault<float> { windows = 0, android = 3, ios = 3, linux = 0, other = 0 });
 
         public static BasisSettingsBinding<float> SnapTurnAngle = new("snapturnangle", new BasisPlatformDefault<float>(25f));
 
@@ -207,6 +225,15 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<float> PlayspaceMoverFlipAngle = new("playspacemoverflipangle", new BasisPlatformDefault<float>(180f));
         public static BasisSettingsBinding<string> PlayspaceMoverFlipAxis = new("playspacemoverflipaxis", new BasisPlatformDefault<string>(BasisLocalPlayspaceMover.AxisRoll));
 
+        // Play-space visualiser (BasisPlayspaceGizmos). The master toggle is off by default; the layer
+        // toggles under it are on, so turning it on draws the whole picture rather than nothing.
+        public static BasisSettingsBinding<bool> PlayspaceGizmos = new("playspacegizmos", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> PlayspaceGizmoBoundary = new("playspacegizmoboundary", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> PlayspaceGizmoOrigin = new("playspacegizmoorigin", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> PlayspaceGizmoOffset = new("playspacegizmooffset", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> PlayspaceGizmoHands = new("playspacegizmohands", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> PlayspaceGizmoReadouts = new("playspacegizmoreadouts", new BasisPlatformDefault<bool>(true));
+
         // Lets the avatar you are wearing feed synthetic locomotion / play-space input through its
         // cilbox script. Only the locally worn avatar is ever accepted; turn off to ignore all of it.
         public static BasisSettingsBinding<bool> EnableScriptedPlayerInput = new("enablescriptedplayerinput", new BasisPlatformDefault<bool>(true));
@@ -214,6 +241,7 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<string> QualityLevel = new("qualitylevel", new BasisPlatformDefault<string>
         {
             windows = "Ultra",
+            lowEnd = "Medium",
             android = "Very Low",
             ios = "Very Low",
             linux = "Ultra",
@@ -223,6 +251,7 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<string> ShadowQuality = new("shadowquality", new BasisPlatformDefault<string>
         {
             windows = "Ultra",
+            lowEnd = "Medium",
             android = "Very Low",
             ios = "Very Low",
             linux = "Ultra",
@@ -232,10 +261,25 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<string> HDRSupport = new("hdrsupport", new BasisPlatformDefault<string>
         {
             windows = "64bit",
+            lowEnd = "32bit",
             android = "Off",
             ios = "Off",
             linux = "64bit",
             other = "64bit"
+        });
+
+        /// <summary>
+        /// Resolution of the opaque texture (_CameraOpaqueTexture) that refraction and frosted
+        /// glass shaders sample. "None" keeps it at full resolution.
+        /// </summary>
+        public static BasisSettingsBinding<string> OpaqueDownsampling = new("opaquedownsampling", new BasisPlatformDefault<string>
+        {
+            windows = "None",
+            lowEnd = "2x Bilinear",
+            android = "4x Bilinear",
+            ios = "4x Bilinear",
+            linux = "None",
+            other = "None"
         });
 
         // ---------------- ACCESSIBILITY ----------------
@@ -275,6 +319,339 @@ namespace Basis.BasisUI
         /// </summary>
         public static BasisSettingsBinding<bool> VolumetricFogBakedAPV = new("volumetricfogbakedapv", new BasisPlatformDefault<bool>(true));
 
+        public static BasisSettingsBinding<string> VolumetricFogResolution = new("volumetricfogresolution", new BasisPlatformDefault<string>
+        {
+            windows = "Half",
+            android = "Quarter",
+            ios = "Quarter",
+            linux = "Half",
+            other = "Half"
+        });
+
+        public static BasisSettingsBinding<float> VolumetricFogMaxSteps = new("volumetricfogmaxsteps", new BasisPlatformDefault<float>
+        {
+            windows = 128f,
+            android = 48f,
+            ios = 48f,
+            linux = 128f,
+            other = 128f
+        });
+
+        public static BasisSettingsBinding<float> VolumetricFogBlurIterations = new("volumetricfogbluriterations", new BasisPlatformDefault<float>
+        {
+            windows = 2f,
+            android = 1f,
+            ios = 1f,
+            linux = 2f,
+            other = 2f
+        });
+
+        public const float FOG_MAX_STEPS_MIN = 8f;
+        public const float FOG_MAX_STEPS_MAX = 256f;
+        public const float FOG_BLUR_ITERATIONS_MIN = 0f;
+        public const float FOG_BLUR_ITERATIONS_MAX = 4f;
+
+        public static BasisSettingsBinding<bool> VolumetricFogTemporal = new("volumetricfogtemporal", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> VolumetricFogFroxels = new("volumetricfogfroxels", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> VolumetricFogAnalyticDepth = new("volumetricfoganalyticdepth", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> VolumetricFogScaleSteps = new("volumetricfogscalesteps", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> VolumetricFogSunTrims = new("volumetricfogsuntrims", new BasisPlatformDefault<bool>(true));
+
+        public const string FogFroxelGridAuto = "Auto";
+        public static BasisSettingsBinding<string> VolumetricFogFroxelGrid = new("volumetricfogfroxelgrid", new BasisPlatformDefault<string>(FogFroxelGridAuto));
+
+        /// <summary>
+        /// When enabled, motion blur is driven from a high-priority global Volume owned by
+        /// <c>SMModuleMotionBlurOverrideURP</c>, which outranks whatever the world authored.
+        /// </summary>
+        public static BasisSettingsBinding<bool> UseMotionBlurOverride = new("usemotionbluroverride", new BasisPlatformDefault<bool>(false));
+
+        /// <summary>
+        /// Motion blur strength — a multiplier on velocity. 0 turns motion blur off outright,
+        /// which is how a world's own motion blur gets suppressed.
+        /// Only applied when <see cref="UseMotionBlurOverride"/> is enabled.
+        /// </summary>
+        public static BasisSettingsBinding<float> MotionBlurIntensity = new("motionblurintensity", new BasisPlatformDefault<float>(0.5f));
+
+        /// <summary>
+        /// Longest a blur streak may get, as a fraction of the screen. This is what stops a fast
+        /// turn from smearing the whole view.
+        /// </summary>
+        public static BasisSettingsBinding<float> MotionBlurClamp = new("motionblurclamp", new BasisPlatformDefault<float>(0.05f));
+
+        /// <summary>Samples taken per streak: Low, Medium or High.</summary>
+        public static BasisSettingsBinding<string> MotionBlurQuality = new("motionblurquality", new BasisPlatformDefault<string>("Low"));
+
+        /// <summary>
+        /// Camera Only or Camera And Objects. Camera And Objects also blurs things moving in front
+        /// of a still view, and URP schedules a motion vector pass for it — see
+        /// <c>SMModuleMotionVectorsURP</c> for why that pass is otherwise kept off on Standalone.
+        /// </summary>
+        public static BasisSettingsBinding<string> MotionBlurMode = new("motionblurmode", new BasisPlatformDefault<string>("Camera Only"));
+
+        // URP's own ClampedFloatParameter ranges on MotionBlur.
+        public const float MOTION_BLUR_INTENSITY_MIN = 0f;
+        public const float MOTION_BLUR_INTENSITY_MAX = 1f;
+        public const float MOTION_BLUR_CLAMP_MIN = 0f;
+        public const float MOTION_BLUR_CLAMP_MAX = 0.2f;
+
+        public static BasisSettingsBinding<bool> UseGlobalIllumination = new("useglobalillumination", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<string> GlobalIlluminationSolution = new("globalilluminationsolution", new BasisPlatformDefault<string>("Basis"));
+        // Screen Space marches the depth buffer and can only gather what the frame already drew. Ray Traced
+        // traces the scene itself against an acceleration structure, so it also carries light from behind the
+        // camera and shades what it hits with the real lights and emissive materials - and it needs a GPU
+        // with ray tracing, falling back to Screen Space on one that has none.
+        public static BasisSettingsBinding<string> GlobalIlluminationMode = new("globalilluminationmode", new BasisPlatformDefault<string>("Radiance Cascades"));
+        // Avatars are skinned meshes, so this is what decides whether the people in the room bounce and
+        // occlude light in the pose they are standing in. Dynamic re-bakes them on a per-frame budget.
+        public static BasisSettingsBinding<string> GlobalIlluminationSkinnedMeshes = new("globalilluminationskinnedmeshes", new BasisPlatformDefault<string>("Proxy"));
+        public static BasisSettingsBinding<string> GlobalIlluminationQuality = new("globalilluminationquality", new BasisPlatformDefault<string>("Medium"));
+        // Half resolution is what makes the effect affordable at VR framerates; Full is for photo mode and
+        // for people who would rather spend the frame on it.
+        public static BasisSettingsBinding<string> GlobalIlluminationResolution = new("globalilluminationresolution", new BasisPlatformDefault<string>("Half"));
+        public static BasisSettingsBinding<string> GlobalIlluminationFallback = new("globalilluminationfallback", new BasisPlatformDefault<string>("Reflection Probe"));
+        public static BasisSettingsBinding<string> GlobalIlluminationPathTracerBackend = new("globalilluminationpathtracerbackend", new BasisPlatformDefault<string>("DirectX"));
+        public static BasisSettingsBinding<string> GlobalIlluminationPathTracerGpu = new("globalilluminationpathtracergpu", new BasisPlatformDefault<string>("Same As Game"));
+        public static BasisSettingsBinding<bool> GlobalIlluminationPathTracerInProcess = new("globalilluminationpathtracerinprocess", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<string> GlobalIlluminationPathTracerRays = new("globalilluminationpathtracerrays", new BasisPlatformDefault<string>("2"));
+        public static BasisSettingsBinding<string> GlobalIlluminationPathTracerAvatarRays = new("globalilluminationpathtraceravatarrays", new BasisPlatformDefault<string>("2"));
+        // Ray traced skips a baked-emissive surface's light by default, because that light already sits in
+        // the lightmap and injecting it again lights the room twice from one lamp. Turning this on trades
+        // that correctness for a stronger bounce - useful in a world with no lightmap to speak of, or when
+        // the doubled light is simply the look being asked for. Screen space has no equivalent: it always
+        // reads whatever is already on screen, baked-emissive or not, so this only applies to Ray Traced.
+        public static BasisSettingsBinding<bool> GlobalIlluminationIgnoreBakedEmission = new("globalilluminationignorebakedemission", new BasisPlatformDefault<bool>(false));
+        // A lightmapped surface already carries its own bounce and its own ambient occlusion in the
+        // lightmap, so the composite re-applying both is double counting - the reason a carefully baked
+        // world reads blown out and crushed at once with the effect on. This is how much such a surface
+        // still receives; dynamic surfaces always receive in full, and 1 restores the old behaviour.
+        public static BasisSettingsBinding<float> GlobalIlluminationLightmappedReceive = new("globalilluminationlightmappedreceive", new BasisPlatformDefault<float>(1f));
+        // The bottom is not zero by the same rule as every other slider - and here the "off" of this
+        // setting is the TOP anyway: 1 restores the old un-masked behaviour.
+        public const float GI_LIGHTMAPPED_RECEIVE_MIN = 0.05f;
+        public const float GI_LIGHTMAPPED_RECEIVE_MAX = 1f;
+        public static BasisSettingsBinding<float> GlobalIlluminationIntensity = new("globalilluminationintensity", new BasisPlatformDefault<float>(1f));
+        public const float GI_INTENSITY_MIN = 0.1f;
+        public const float GI_INTENSITY_MAX = 4f;
+        public static BasisSettingsBinding<float> GlobalIlluminationSaturation = new("globalilluminationsaturation", new BasisPlatformDefault<float>(1f));
+        public const float GI_SATURATION_MIN = 0.1f;
+        public const float GI_SATURATION_MAX = 2f;
+        // Near-field obscurance is the effect's own ambient occlusion, gathered from the same rays, so it
+        // costs nothing extra to turn up.
+        public static BasisSettingsBinding<float> GlobalIlluminationObscurance = new("globalilluminationobscurance", new BasisPlatformDefault<float>(0.5f));
+        public const float GI_OBSCURANCE_MIN = 0.05f;
+        public const float GI_OBSCURANCE_MAX = 1f;
+        public static BasisSettingsBinding<float> GlobalIlluminationRayLength = new("globalilluminationraylength", new BasisPlatformDefault<float>(16f));
+        public const float GI_RAY_LENGTH_MIN = 1f;
+        public const float GI_RAY_LENGTH_MAX = 64f;
+        public static BasisSettingsBinding<bool> GlobalIlluminationCascadeOverride = new("globalilluminationcascadeoverride", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<float> GlobalIlluminationCascadeCount = new("globalilluminationcascadecount", new BasisPlatformDefault<float>(6f));
+        public const float GI_CASCADE_COUNT_MIN = 2f;
+        public const float GI_CASCADE_COUNT_MAX = 8f;
+        public static BasisSettingsBinding<string> GlobalIlluminationCascadeSpacing = new("globalilluminationcascadespacing", new BasisPlatformDefault<string>("2"));
+        public static BasisSettingsBinding<float> GlobalIlluminationCascadeSteps = new("globalilluminationcascadesteps", new BasisPlatformDefault<float>(16f));
+        public const float GI_CASCADE_STEPS_MIN = 2f;
+        public const float GI_CASCADE_STEPS_MAX = 32f;
+        public static BasisSettingsBinding<bool> GlobalIlluminationCascadeMergeFix = new("globalilluminationcascademergefix", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> GlobalIlluminationWorldSpace = new("globalilluminationworldspace", new BasisPlatformDefault<bool> { windows = true, android = false, ios = false, linux = true, other = true });
+        public static BasisSettingsBinding<float> GlobalIlluminationWorldLevels = new("globalilluminationworldlevels", new BasisPlatformDefault<float>(3f));
+        public const float GI_WORLD_LEVELS_MIN = 1f;
+        public const float GI_WORLD_LEVELS_MAX = 4f;
+        public static BasisSettingsBinding<float> GlobalIlluminationWorldVoxelSize = new("globalilluminationworldvoxelsize", new BasisPlatformDefault<float>(0.2f));
+        public const float GI_WORLD_VOXEL_SIZE_MIN = 0.1f;
+        public const float GI_WORLD_VOXEL_SIZE_MAX = 0.5f;
+        // How much of this frame's trace replaces the accumulated bounce. Low keeps the image stillest but
+        // smears the bounce behind anything that moves, which is a comfort question in VR, so it is the
+        // player's call rather than the world's.
+        public static BasisSettingsBinding<float> GlobalIlluminationTemporalResponse = new("globalilluminationtemporalresponse", new BasisPlatformDefault<float>(0.15f));
+        public const float GI_TEMPORAL_RESPONSE_MIN = 0.05f;
+        public const float GI_TEMPORAL_RESPONSE_MAX = 1f;
+        public static BasisSettingsBinding<bool> GlobalIlluminationTemporalFilter = new("globalilluminationtemporalfilter", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> GlobalIlluminationWideBlur = new("globalilluminationwideblur", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> GlobalIlluminationAlternateEyes = new("globalilluminationalternateeyes", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> GlobalIlluminationWorldReflections = new("globalilluminationworldreflections", new BasisPlatformDefault<bool> { windows = true, android = false, ios = false, linux = true, other = true });
+        public static BasisSettingsBinding<bool> GlobalIlluminationRayReuse = new("globalilluminationrayreuse", new BasisPlatformDefault<bool>(true));
+        // Emitters carry light from sources the trace cannot see: a sign or a strip light is under one
+        // texel at traced resolution, and anything behind the camera is off screen entirely.
+        public static BasisSettingsBinding<bool> GlobalIlluminationEmitters = new("globalilluminationemitters", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<float> GlobalIlluminationEmitterIntensity = new("globalilluminationemitterintensity", new BasisPlatformDefault<float>(1f));
+        public const float GI_EMITTER_INTENSITY_MIN = 0.1f;
+        public const float GI_EMITTER_INTENSITY_MAX = 8f;
+        // Off by default: a realtime reflection probe pays for the whole effect once per face.
+        public static BasisSettingsBinding<bool> GlobalIlluminationReflectionProbes = new("globalilluminationreflectionprobes", new BasisPlatformDefault<bool>(false));
+        /// <summary>
+        /// Whether mirrors show the bounce. On by default because the alternative is a mirror rendering the
+        /// room without any of the light the same room has when looked at directly, which reads as a broken
+        /// mirror rather than as a performance setting. Each mirror camera pays for its own gather, so this
+        /// is the lever for a world where that is too much.
+        /// </summary>
+        public static BasisSettingsBinding<bool> GlobalIlluminationMirrors = new("globalilluminationmirrors", new BasisPlatformDefault<bool>(true));
+        /// <summary>
+        /// Ray traced reflections. A single mirror ray per pixel, shaded with the same lights and emitters
+        /// the diffuse gather uses. Off by default, and independent of it - a diffuse gather is worth having
+        /// without reflections, and reflections are worth having over a screen space diffuse gather.
+        /// </summary>
+        public static BasisSettingsBinding<bool> GlobalIlluminationSpecular = new("globalilluminationspecular", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<string> ReflectionsSolution = new("reflectionssolution", new BasisPlatformDefault<string>("Basis"));
+        public static BasisSettingsBinding<string> ReflectionsMode = new("reflectionsmode", new BasisPlatformDefault<string>("Screen Space"));
+        // The reflection's own look controls, shown while the toggle above is on. Defaults match the
+        // settings object's own, so a player who never touches them gets exactly what the toggle alone
+        // used to give.
+        public static BasisSettingsBinding<float> GlobalIlluminationSpecularIntensity = new("globalilluminationspecularintensity", new BasisPlatformDefault<float>(1f));
+        public const float GI_SPECULAR_INTENSITY_MIN = 0.1f;
+        public const float GI_SPECULAR_INTENSITY_MAX = 4f;
+        // Above this roughness the traced mirror stops standing in for the lobe and the surface keeps its
+        // reflection probe. 1 means every surface takes the trace; the floor of the range is the settings
+        // object's own, below which nothing reflects and the toggle would read as broken.
+        public static BasisSettingsBinding<float> GlobalIlluminationSpecularMaxRoughness = new("globalilluminationspecularmaxroughness", new BasisPlatformDefault<float>(0.5f));
+        public const float GI_SPECULAR_MAX_ROUGHNESS_MIN = 0.05f;
+        public const float GI_SPECULAR_MAX_ROUGHNESS_MAX = 1f;
+        // A reflection carries much further than a bounce - the far wall of a room is a bounce nobody can
+        // see and a reflection everybody can - so the mirror ray gets its own reach, panel-capped at 256
+        // against the field's own 512 ceiling the way the diffuse ray length is panel-capped.
+        public static BasisSettingsBinding<float> GlobalIlluminationSpecularRayLength = new("globalilluminationspecularraylength", new BasisPlatformDefault<float>(64f));
+        public const float GI_SPECULAR_RAY_LENGTH_MIN = 8f;
+        public const float GI_SPECULAR_RAY_LENGTH_MAX = 256f;
+        public static BasisSettingsBinding<float> GlobalIlluminationSpecularFadeDistance = new("globalilluminationspecularfadedistance", new BasisPlatformDefault<float>(80f));
+        public const float GI_SPECULAR_FADE_DISTANCE_MIN = 8f;
+        public const float GI_SPECULAR_FADE_DISTANCE_MAX = 256f;
+        // Which layers the ray traced trace walks. World And Avatars is what it walked before this was a
+        // choice; narrowing it to Avatars is the cheap option, because the acceleration structure then
+        // holds a handful of capsules instead of the whole room.
+        public static BasisSettingsBinding<string> GlobalIlluminationLayers = new("globalilluminationlayers", new BasisPlatformDefault<string>("World And Avatars"));
+
+        // The tracing internals, exposed so a look problem can be found by moving the thing that causes it
+        // rather than by rebuilding. Every one of these was a constant in the shader or the pass until it
+        // was needed to explain an artifact; the defaults below are exactly the values they were fixed at.
+
+        /// <summary>
+        /// How far a surface can be from the thing above it and still be darkened by it. The obscurance
+        /// term is measured against this distance, so a hard edged band at exactly this radius - and no
+        /// darkening at all past it - is what it looks like when it is shorter than the room needs.
+        /// </summary>
+        public static BasisSettingsBinding<float> GlobalIlluminationObscuranceRadius = new("globalilluminationobscuranceradius", new BasisPlatformDefault<float>(0.5f));
+        public const float GI_OBSCURANCE_RADIUS_MIN = 0.05f;
+        public const float GI_OBSCURANCE_RADIUS_MAX = 4f;
+
+        /// <summary>Where the bounce stops being traced at all. Past this the surface keeps its direct light only.</summary>
+        public static BasisSettingsBinding<float> GlobalIlluminationFadeDistance = new("globalilluminationfadedistance", new BasisPlatformDefault<float>(120f));
+        public const float GI_FADE_DISTANCE_MIN = 1f;
+        public const float GI_FADE_DISTANCE_MAX = 512f;
+
+        /// <summary>
+        /// How far off its own surface a ray starts. Too small and a surface shadows itself in a mottled
+        /// band; too large and contact darkening lifts away from the corner it belongs in.
+        /// </summary>
+        public static BasisSettingsBinding<float> GlobalIlluminationNormalBias = new("globalilluminationnormalbias", new BasisPlatformDefault<float>(0.02f));
+        public const float GI_NORMAL_BIAS_MIN = 0f;
+        public const float GI_NORMAL_BIAS_MAX = 0.5f;
+
+        /// <summary>
+        /// Added to that offset per metre of view distance, because the position a ray starts from is
+        /// reconstructed from a half precision buffer whose error grows with distance.
+        /// </summary>
+        public static BasisSettingsBinding<float> GlobalIlluminationDistanceBias = new("globalilluminationdistancebias", new BasisPlatformDefault<float>(0.0015f));
+        public const float GI_DISTANCE_BIAS_MIN = 0f;
+        public const float GI_DISTANCE_BIAS_MAX = 0.02f;
+
+        /// <summary>How dim a path may get before it stops being worth another bounce.</summary>
+        public static BasisSettingsBinding<float> GlobalIlluminationBounceThreshold = new("globalilluminationbouncethreshold", new BasisPlatformDefault<float>(0.02f));
+        public const float GI_BOUNCE_THRESHOLD_MIN = 0.001f;
+        public const float GI_BOUNCE_THRESHOLD_MAX = 0.5f;
+
+        /// <summary>The ceiling one sample may contribute, which is what stops a single bright hit becoming a speckle.</summary>
+        public static BasisSettingsBinding<float> GlobalIlluminationFireflyClamp = new("globalilluminationfireflyclamp", new BasisPlatformDefault<float>(6f));
+        public const float GI_FIREFLY_CLAMP_MIN = 1f;
+        public const float GI_FIREFLY_CLAMP_MAX = 32f;
+
+
+        // Ray traced ambient occlusion. Off by default because it is a real slice of the frame and it
+        // needs a ray tracing GPU for the traced path.
+        public static BasisSettingsBinding<bool> UseRayTracedAmbientOcclusion = new("useraytracedambientocclusion", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<string> AmbientOcclusionSolution = new("ambientocclusionsolution", new BasisPlatformDefault<string>("Basis"));
+        // Auto traces against the scene on a ray tracing GPU and drops to the screen space estimator on one
+        // without. Direct3D11 has no ray tracing path at all, so it always lands on Screen Space there.
+        // Screen space rather than the traced path: this is the backend everything can run, and nobody
+        // should be handed the expensive one without asking for it. The master toggle above is still off
+        // by default, so this only decides how it gathers once somebody turns it on.
+        public static BasisSettingsBinding<string> RayTracedAmbientOcclusionMode = new("raytracedambientocclusionmode", new BasisPlatformDefault<string>("Screen Space"));
+        public static BasisSettingsBinding<string> RayTracedAmbientOcclusionQuality = new("raytracedambientocclusionquality", new BasisPlatformDefault<string>("Medium"));
+        public static BasisSettingsBinding<float> RayTracedAmbientOcclusionIntensity = new("raytracedambientocclusionintensity", new BasisPlatformDefault<float>(1f));
+        public const float RTAO_INTENSITY_MIN = 0.05f;
+        public const float RTAO_INTENSITY_MAX = 1f;
+        // How far a surface looks for occluders, in metres. The whole range is contact shadow scale - two to
+        // ten centimetres - because that is the distance an avatar's own geometry occludes itself over.
+        public static BasisSettingsBinding<float> RayTracedAmbientOcclusionRadius = new("raytracedambientocclusionradius", new BasisPlatformDefault<float>(RTAO_RADIUS_MIN));
+        public const float RTAO_RADIUS_MIN = 0.02f;
+        public const float RTAO_RADIUS_MAX = 0.1f;
+        // Avatars are skinned meshes, so this decides whether people in the room cast contact shadows.
+        // Dynamic re-bakes them on a per-frame budget, which is CPU the traced path does not otherwise spend.
+        // Avatars only by default: this effect was built for the people in the room, and the wider sets pay
+        // for acceleration structure rebuilds over the whole world to darken corners a screen space
+        // estimator already handles.
+        public static BasisSettingsBinding<string> RayTracedAmbientOcclusionLayers = new("raytracedambientocclusionlayers", new BasisPlatformDefault<string>("Avatars"));
+
+        public static BasisSettingsBinding<string> RayTracedAmbientOcclusionSkinnedMeshes = new("raytracedambientocclusionskinnedmeshes", new BasisPlatformDefault<string>("Proxy"));
+
+        // The tracing internals, exposed so a look problem can be found by moving the thing that causes it.
+        // Every one was a fixed value on the renderer feature; the defaults below are what it was fixed at.
+
+        /// <summary>
+        /// How far off its own surface a ray starts. Avatars are traced as capsules rather than as their
+        /// real mesh, so a ray leaving the visible surface of a body can begin INSIDE that body's capsule
+        /// and report itself as fully occluded - a hard edged dark patch on the shape of the capsule. This
+        /// is the offset that decides whether it escapes.
+        /// </summary>
+        public static BasisSettingsBinding<float> RayTracedAmbientOcclusionNormalBias = new("raytracedambientocclusionnormalbias", new BasisPlatformDefault<float>(0.005f));
+        public const float RTAO_NORMAL_BIAS_MIN = 0f;
+        public const float RTAO_NORMAL_BIAS_MAX = 0.5f;
+
+        /// <summary>Added to that offset per metre of view distance, for the depth buffer's growing error.</summary>
+        public static BasisSettingsBinding<float> RayTracedAmbientOcclusionDistanceBias = new("raytracedambientocclusiondistancebias", new BasisPlatformDefault<float>(0.0005f));
+        public const float RTAO_DISTANCE_BIAS_MIN = 0f;
+        public const float RTAO_DISTANCE_BIAS_MAX = 0.02f;
+
+        /// <summary>How quickly a hit stops darkening as it gets further from the surface that cast the ray.</summary>
+        public static BasisSettingsBinding<float> RayTracedAmbientOcclusionFalloff = new("raytracedambientocclusionfalloff", new BasisPlatformDefault<float>(1f));
+        public const float RTAO_FALLOFF_MIN = 0f;
+        public const float RTAO_FALLOFF_MAX = 8f;
+
+        /// <summary>The contrast curve on the result. Above one deepens the dark end, below one flattens it.</summary>
+        public static BasisSettingsBinding<float> RayTracedAmbientOcclusionPower = new("raytracedambientocclusionpower", new BasisPlatformDefault<float>(1f));
+        public const float RTAO_POWER_MIN = 0.25f;
+        public const float RTAO_POWER_MAX = 4f;
+
+        /// <summary>Where the effect starts fading out with distance, and where it has gone entirely.</summary>
+        public static BasisSettingsBinding<float> RayTracedAmbientOcclusionFadeStart = new("raytracedambientocclusionfadestart", new BasisPlatformDefault<float>(40f));
+        public static BasisSettingsBinding<float> RayTracedAmbientOcclusionFadeEnd = new("raytracedambientocclusionfadeend", new BasisPlatformDefault<float>(60f));
+        public const float RTAO_FADE_MIN = 0f;
+        public const float RTAO_FADE_MAX = 256f;
+
+        /// <summary>How much of the occlusion is held back off glossy surfaces, where it reads as dirt.</summary>
+        public static BasisSettingsBinding<float> RayTracedAmbientOcclusionSpecularRelief = new("raytracedambientocclusionspecularrelief", new BasisPlatformDefault<float>(0f));
+        public const float RTAO_SPECULAR_RELIEF_MIN = 0f;
+        public const float RTAO_SPECULAR_RELIEF_MAX = 1f;
+        // URP multiplies the whole indirect term by the occlusion but only lerps the direct term toward it by
+        // this much, so in a scene carried by a bright directional light the effect reads far weaker than the
+        // occlusion buffer looks. Raising this pulls the shaded image back toward the buffer.
+        public static BasisSettingsBinding<float> RayTracedAmbientOcclusionDirectStrength = new("raytracedambientocclusiondirectstrength", new BasisPlatformDefault<float>(0.5f));
+        // Each denoise pass reuses the same edge aware kernel with its taps spread twice as far, so the reach
+        // doubles per pass for the same cost. More passes means less grain and softer contact shadows.
+        public static BasisSettingsBinding<string> RayTracedAmbientOcclusionDenoise = new("raytracedambientocclusiondenoise", new BasisPlatformDefault<string>("High"));
+        // Mirrors and the handheld camera each trace and denoise their own view. Correct, and a real
+        // multiple of the cost, so it is the first thing to turn off when the frame gets tight.
+        public static BasisSettingsBinding<bool> RayTracedAmbientOcclusionOtherCameras = new("raytracedambientocclusionothercameras", new BasisPlatformDefault<bool>(true));
+        // Lighting feeds URP's lighting, which is honest but only reaches shaders that read the occlusion
+        // texture and is clamped by a material's own occlusion map. Final Image multiplies the finished
+        // opaque frame the way Unity's own SSAO does in After Opaque, so it lands on everything.
+        public static BasisSettingsBinding<string> RayTracedAmbientOcclusionApply = new("raytracedambientocclusionapply", new BasisPlatformDefault<string>("Lighting"));
+        public const float RTAO_DIRECT_STRENGTH_MIN = 0f;
+        public const float RTAO_DIRECT_STRENGTH_MAX = 1f;
+        public static BasisSettingsBinding<bool> DevRtaoDebugView = new("devrtaodebugview", new BasisPlatformDefault<bool>(false));
+        // Which buffer the debug view draws. An artifact looks the same in the finished picture whichever
+        // stage made it, so stepping through these is how you find the one that did.
+        public static BasisSettingsBinding<string> DevRtaoDebugStage = new("devrtaodebugstage", new BasisPlatformDefault<string>("Final"));
+
         // Commented out 2026-08-04: the realtime-reflection-probe driver these described was
         // never implemented — no UI exposes them and nothing reads them (the Performance Mode
         // table only wrote the bool). Restore both together with the probe driver.
@@ -301,10 +678,16 @@ namespace Basis.BasisUI
             other = false
         });
 
-        public static BasisSettingsBinding<string> Antialiasing = new("antialiasing", new BasisPlatformDefault<string>("msaa 2x"));
+        public static BasisSettingsBinding<string> Antialiasing = new("antialiasing", new BasisPlatformDefault<string> { windows = "msaa 2x", android = "msaa 4x", ios = "msaa 4x", linux = "msaa 2x", other = "msaa 2x" });
+        public static BasisSettingsBinding<string> UpscalerQuality = new("upscalerquality", new BasisPlatformDefault<string>("Native"));
+        public static BasisSettingsBinding<float> UpscalerSharpness = new("upscalersharpness", new BasisPlatformDefault<float>(0.5f));
+        public const float UPSCALER_SHARPNESS_MIN = 0f;
+        public const float UPSCALER_SHARPNESS_MAX = 1f;
+        public static BasisSettingsBinding<string> DlssModel = new("dlssmodel", new BasisPlatformDefault<string>("Auto"));
 
         public static BasisSettingsBinding<bool> DevVariableRateShading = new("devvariablerateshading", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<bool> DevVariableRateShadingDesktop = new("devvariablerateshadingdesktop", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<string> DevGiDebugView = new("devgidebugview", new BasisPlatformDefault<string>("Off"));
 
         public static BasisSettingsBinding<bool> EyeTrackingPreferOsc = new("eyetrackingpreferosc", new BasisPlatformDefault<bool>(true));
         public static BasisSettingsBinding<bool> EyeFoveationAutoManage = new("eyefoveationautomanage", new BasisPlatformDefault<bool>(true));
@@ -313,6 +696,11 @@ namespace Basis.BasisUI
         public const float VRS_RADIUS_MAX = 1f;
         public static BasisSettingsBinding<float> VrsFovealInnerRadius = new("vrsfovealinner_v2", new BasisPlatformDefault<float>(0.25f));
         public static BasisSettingsBinding<float> VrsFovealOuterRadius = new("vrsfovealouter_v2", new BasisPlatformDefault<float>(0.31f));
+        public static BasisSettingsBinding<bool> VrsContentAdaptive = new("vrscontentadaptive", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> GazeFoveateReflections = new("gazefoveatereflections", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> GazeFoveateFog = new("gazefoveatefog", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> GazeFoveateGI = new("gazefoveategi", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> GazeFoveateRayTracedGI = new("gazefoveateraytracedgi", new BasisPlatformDefault<bool>(true));
 
         // Legacy master gizmo gate. The Developer UI no longer exposes this — gizmo
         // rendering now turns on whenever any individual gizmo toggle below is enabled
@@ -322,9 +710,14 @@ namespace Basis.BasisUI
         // Every gizmo defaults off so the derived render gate stays off until the user
         // opts in to a specific gizmo. Keys bumped (_v2) so installs that persisted the
         // old default-on values don't suddenly render gizmos once the master gate is gone.
-        public static BasisSettingsBinding<bool> GizmoSkeletonLines = new("gizmoskeletonlines_v2", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<bool> GizmoCalibrationSpheres = new("gizmocalibrationspheres_v2", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<bool> GizmoJiggleVisuals = new("gizmojigglevisuals_v2", new BasisPlatformDefault<bool>(false));
+        /// <summary>
+        /// The capsules that stand in for avatar bodies in the ray traced lighting. They are the one part
+        /// of that picture which does NOT match what is on screen, so being able to look at them is the
+        /// difference between diagnosing an artefact and guessing at it.
+        /// </summary>
+        public static BasisSettingsBinding<bool> GizmoAvatarProxy = new("gizmoavatarproxy", new BasisPlatformDefault<bool>(false));
 
         public static BasisSettingsBinding<bool> TrackerGizmos = new("trackergizmos", new BasisPlatformDefault<bool>(false));
 
@@ -377,6 +770,17 @@ namespace Basis.BasisUI
         // (speaker name + gain %, hearing distance, cone angle). One switch for all.
         public static BasisSettingsBinding<bool> GizmoLabels = new("gizmolabels", new BasisPlatformDefault<bool>(false));
 
+        // Depth behaviour shared by every gizmo — spheres, lines and labels alike. Off (the
+        // default) depth-tests them so the world occludes them, which is the only way to see
+        // whether a probe is actually in front of the geometry it describes; on draws them
+        // through the world so a marker buried inside an avatar stays readable.
+        public static BasisSettingsBinding<bool> GizmoDrawOnTop = new("gizmodrawontop", new BasisPlatformDefault<bool>(false));
+
+        // Which cameras see the gizmos. Off (the default) keeps them on OverlayUI, which the
+        // handheld camera culls, so they stay out of photos, streams and the follow PIP; on moves
+        // them to the layer the world itself is on, so every camera in the scene renders them.
+        public static BasisSettingsBinding<bool> GizmoRenderInAllCameras = new("gizmorenderinallcameras", new BasisPlatformDefault<bool>(false));
+
         // Network value-sync debug gizmos (see BasisSyncGizmos): from→to interpolation
         // window, live-position sphere, extrapolation overshoot, jitter-buffer-health colour.
         public static BasisSettingsBinding<bool> GizmoNetworkSync = new("gizmonetworksync", new BasisPlatformDefault<bool>(false));
@@ -404,22 +808,6 @@ namespace Basis.BasisUI
 
         public static BasisSettingsBinding<bool> ShowVoiceRange = new("showvoicerange", new BasisPlatformDefault<bool>(false));
 
-        /// <summary>
-        /// When on, the client runs a loopback-only HTTP listener on
-        /// 127.0.0.1:<see cref="StreamingMetaPort"/> exposing /stats.json and
-        /// /overlay.html so OBS Browser Source (or any local tool) can pull
-        /// FPS / CCU / ping. Off by default — the listener is only opened
-        /// after the user explicitly enables this.
-        /// </summary>
-        public static BasisSettingsBinding<bool> EnableStreamingMeta = new("enablestreamingmeta", new BasisPlatformDefault<bool>(false));
-
-        /// <summary>
-        /// TCP port used by the streaming meta listener. Stored as a string so
-        /// it can be edited in a single-line numeric text field. Consumers
-        /// should parse it and fall back to 9080 on invalid/out-of-range input.
-        /// </summary>
-        public static BasisSettingsBinding<string> StreamingMetaPort = new("streamingmetaport", new BasisPlatformDefault<string>("9080"));
-
         public static BasisSettingsBinding<bool> DevShowCalibrationDebug = new("devshowcalibrationdebug", new BasisPlatformDefault<bool>(false));
 
         // The calibrate button normally hides itself in desktop unless FBT is on and a real
@@ -427,16 +815,34 @@ namespace Basis.BasisUI
         // desktop users can reach the calibration panel — height recapture works without trackers.
         public static BasisSettingsBinding<bool> DevAlwaysShowCalibration = new("devalwaysshowcalibration", new BasisPlatformDefault<bool>(false));
 
+        // Action labels in Settings name each input the way the controller's runtime does (A Button, Trigger);
+        // this developer switch puts back the generic names (Primary Button, Grip).
+        public static BasisSettingsBinding<bool> DevGenericInputNames = new("devgenericinputnames", new BasisPlatformDefault<bool>(false));
+
         // When on, the local avatar calibration pipeline dumps every stage's scales/positions/
         // rotation eulers + offsets to a CSV under persistentDataPath/CalibrationDebug. Read once
         // at the start of each calibration; leave off in normal play.
         public static BasisSettingsBinding<bool> DumpCalibrationCsv = new("devdumpcalibrationcsv", new BasisPlatformDefault<bool>(false));
 
+        public static BasisSettingsBinding<bool> SpawnAnchorHandles = new("spawnanchorhandles", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> SpawnAnchorSeatOnSurface = new("spawnanchorseatonsurface", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> SpawnAnchorPositionSnap = new("spawnanchorpositionsnap", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<float> SpawnAnchorPositionSnapSize = new("spawnanchorpositionsnapsize", new BasisPlatformDefault<float>(0.25f));
+        public static BasisSettingsBinding<bool> SpawnAnchorRotationSnap = new("spawnanchorrotationsnap", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<float> SpawnAnchorRotationSnapDegrees = new("spawnanchorrotationsnapdegrees", new BasisPlatformDefault<float>(15f));
+
         public static BasisSettingsBinding<bool> EnableShaderPrewarm = new("enableshaderprewarm", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<bool> EnableMaterialCorrection = new("enablematerialcorrection", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<bool> EnableShaderBlocklist = new("enableshaderblocklist", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<string> ShaderBlocklistPatterns = new("shaderblocklistpatterns", new BasisPlatformDefault<string>(string.Empty));
-        public static BasisSettingsBinding<bool> EnableGraphicsStatePrewarm = new("enablegraphicsstateprewarm", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> EnableGraphicsStatePrewarm = new("enablegraphicsstateprewarm_v2", new BasisPlatformDefault<bool> { windows = true, android = false, ios = false, linux = true, other = false });
+        // Default OFF everywhere, unlike EnableGraphicsStatePrewarm above: staggering renderer
+        // visibility let avatars read as nude while loading (BasisAvatarPsoReveal.BeginStagedReveal
+        // is hard-disabled regardless of this value now). Key bumped _v2 so installs that already
+        // persisted the old windows=true default actually pick up "off" instead of keeping it.
+        public static BasisSettingsBinding<bool> EnableStagedAvatarReveal = new("enablestagedavatarreveal_v2", new BasisPlatformDefault<bool>(false));
+        // MB, not bytes — matches AvatarDownloadSize's convention for a PanelSlider.ValueDisplayMode.MemorySize binding.
+        public static BasisSettingsBinding<float> PsoCacheSizeMb = new("psocachesizemb_v2", new BasisPlatformDefault<float>(512f));
         public static BasisSettingsBinding<bool> ContentPoliceLogging = new("contentpolicelogging", new BasisPlatformDefault<bool>(false));
 
         /// <summary>
@@ -480,7 +886,23 @@ namespace Basis.BasisUI
 
         public static BasisSettingsBinding<bool> AvatarPreviewMirror = new("avatarpreviewmirror", new BasisPlatformDefault<bool>(true));
 
-        public static BasisSettingsBinding<bool> CameraHud = new("camerahud", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<string> AvatarPreviewFraming = new("avatarpreviewframing", new BasisPlatformDefault<string>("upperbody"));
+
+        public static BasisSettingsBinding<string> AvatarPreviewPosition = new("avatarpreviewposition", new BasisPlatformDefault<string>("bottomright"));
+
+        public static BasisSettingsBinding<string> AvatarPreviewRotation = new("avatarpreviewrotation", new BasisPlatformDefault<string>("allowall"));
+
+        public static BasisSettingsBinding<float> AvatarPreviewMaxYaw = new("avatarpreviewmaxyaw", new BasisPlatformDefault<float>(90f));
+
+        public static BasisSettingsBinding<float> AvatarPreviewMaxPitch = new("avatarpreviewmaxpitch", new BasisPlatformDefault<float>(60f));
+
+        public static BasisSettingsBinding<float> AvatarPreviewSize = new("avatarpreviewsize", new BasisPlatformDefault<float>(1f));
+
+        public static BasisSettingsBinding<float> AvatarPreviewZoom = new("avatarpreviewzoom", new BasisPlatformDefault<float>(1f));
+
+        public static BasisSettingsBinding<float> AvatarPreviewOffsetX = new("avatarpreviewoffsetx", new BasisPlatformDefault<float>(0f));
+
+        public static BasisSettingsBinding<float> AvatarPreviewOffsetY = new("avatarpreviewoffsety", new BasisPlatformDefault<float>(0f));
 
         public static BasisSettingsBinding<bool> LimitHandHeldCameraRate = new("limithandheldcamerarate", new BasisPlatformDefault<bool>(false));
 
@@ -506,22 +928,16 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<float> MicrophoneIconOffsetX = new("microphoneiconoffsetx", new BasisPlatformDefault<float>(0f));
         public static BasisSettingsBinding<float> MicrophoneIconOffsetY = new("microphoneiconoffsety", new BasisPlatformDefault<float>(0f));
 
+        // Swaps the microphone glyph for a shader-drawn circle outline that grows with voice level.
+        public static BasisSettingsBinding<bool> MicrophoneIconLevelRing = new("microphoneiconlevelring_v2", new BasisPlatformDefault<bool>(true));
+
         public static BasisSettingsBinding<bool> AvatarRangeIndicator = new("avatarrangeindicator", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<bool> HearingRangeIndicator = new("hearingrangeindicator", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<bool> MicrophoneRangeIndicator = new("microphonerangeindicator", new BasisPlatformDefault<bool>(false));
 
         public static BasisSettingsBinding<string> IKMode = new("ikmode", new BasisPlatformDefault<string>("auto"));
 
-        public static BasisSettingsBinding<string> IKLockMode = new("iklockmode_v3", new BasisPlatformDefault<string>("lock head"));
-
         public static BasisSettingsBinding<bool> CalibrationMirror = new("calibrationmirror", new BasisPlatformDefault<bool>(false));
-
-        // Arm-to-height ratio: scale the avatar by a percentage between the two measurements instead of a
-        // single mode -- 0 = eye height, 1 = arm distance (range in BasisCalibrationMath.ArmToHeightBlendMin/Max).
-        // Chooses which measurement the uniform scale matches; FBIKBodyFit takes up the residual per-segment.
-        // While enabled it replaces the Avatar Scaling Mode dropdown (VR only; desktop always scales by eye height).
-        public static BasisSettingsBinding<bool> EnableArmToHeightBlend = new("enablearmtoheightblend", new BasisPlatformDefault<bool>(false));
-        public static BasisSettingsBinding<float> ArmToHeightBlend = new("armtoheightblend", new BasisPlatformDefault<float>(0.5f));
 
         // The player's body size measured at their last explicit calibration (metres). Seeded back into
         // BasisHeightDriver at boot so the very first avatar fits at the right scale instead of the
@@ -529,7 +945,6 @@ namespace Basis.BasisUI
         // Reset Calibration. Standing measurements only -- seated calibrations use the virtual standing
         // eye and are never saved here.
         public static BasisSettingsBinding<float> SavedPlayerEyeHeight = new("savedplayereyeheight", new BasisPlatformDefault<float>(0f));
-        public static BasisSettingsBinding<float> SavedPlayerArmSpan = new("savedplayerarmspan", new BasisPlatformDefault<float>(0f));
 
         // Estimate a ballpark scale from the live HMD/controllers while the player hasn't calibrated yet, so an
         // uncalibrated VR session isn't wildly mis-sized. A real calibration overrides it. See BasisAutoScaleEstimator.
@@ -545,7 +960,12 @@ namespace Basis.BasisUI
         // avatar when a better measurement turns up, instead of trusting whatever pose they happened to be
         // in on the one frame an avatar loaded. Both measurements only ever read SHORT, so this only ever
         // corrects upward and settles. See BasisBodyEvidenceSampler.
-        public static BasisSettingsBinding<bool> ContinuousBodyMeasurement = new("continuousbodymeasurement", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> ContinuousBodyMeasurement = new("continuousbodymeasurement_v2", new BasisPlatformDefault<bool>(false));
+
+        // Re-measure the player's eye height and arm span every time they calibrate full body. Off keeps the
+        // size they already have, so binding trackers doesn't rescale the world and shift the view. A player
+        // with no measurement yet is still measured. See BasisHeightDriver.OnAvatarFBCalibration.
+        public static BasisSettingsBinding<bool> RemeasureHeightOnCalibration = new("remeasureheightoncalibration", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<string> SelectedBone = new("selectedbone", new BasisPlatformDefault<string>("selectedbone"));
 
@@ -563,9 +983,9 @@ namespace Basis.BasisUI
         public const float FOV_MIN = 50;
         public const float FOV_MAX = 120;
 
-        public static BasisSettingsBinding<float> AvatarDownloadSize = new("avatardownloadsize", new BasisPlatformDefault<float>(256));
+        public static BasisSettingsBinding<float> AvatarDownloadSize = new("avatardownloadsize", new BasisPlatformDefault<float> { windows = 256, android = 64, ios = 64, linux = 256, other = 256 });
 
-        public static BasisSettingsBinding<float> CacheMaxSizeGB = new("cachemaxsizegb", new BasisPlatformDefault<float>(128));
+        public static BasisSettingsBinding<float> CacheMaxSizeGB = new("cachemaxsizegb", new BasisPlatformDefault<float> { windows = 128, android = 8, ios = 8, linux = 128, other = 128 });
 
         /// <summary>
         /// Maximum number of avatar asset bundles that can be downloaded from the network
@@ -574,21 +994,21 @@ namespace Basis.BasisUI
         /// longer on the loading avatar. Tune higher only if you have lots of bandwidth and
         /// the server is fast.
         /// </summary>
-        public static BasisSettingsBinding<float> MaxConcurrentAvatarDownloads = new("maxconcurrentavatardownloads", new BasisPlatformDefault<float>(5));
+        public static BasisSettingsBinding<float> MaxConcurrentAvatarDownloads = new("maxconcurrentavatardownloads", new BasisPlatformDefault<float> { windows = 5, android = 3, ios = 3, linux = 5, other = 5 });
 
         /// <summary>
         /// Maximum number of cached avatar asset bundles that can be loaded from disc at
         /// once. Disc loads are I/O + decryption + bundle-decompression bound. This can be
         /// higher than the download gate because no network is involved.
         /// </summary>
-        public static BasisSettingsBinding<float> MaxConcurrentAvatarDiscLoads = new("maxconcurrentavatardiscloads", new BasisPlatformDefault<float>(15));
+        public static BasisSettingsBinding<float> MaxConcurrentAvatarDiscLoads = new("maxconcurrentavatardiscloads", new BasisPlatformDefault<float> { windows = 15, android = 4, ios = 4, linux = 15, other = 15 });
 
         /// <summary>
         /// Maximum number of addressable (in-build) avatars that can be instantiated
         /// concurrently. Addressable loads are CPU-bound and typically very fast, so this
         /// gate can be the largest of the three.
         /// </summary>
-        public static BasisSettingsBinding<float> MaxConcurrentAvatarAddressables = new("maxconcurrentavataraddressables", new BasisPlatformDefault<float>(25));
+        public static BasisSettingsBinding<float> MaxConcurrentAvatarAddressables = new("maxconcurrentavataraddressables", new BasisPlatformDefault<float> { windows = 25, android = 6, ios = 6, linux = 25, other = 25 });
 
         // ---------------- AVATAR PERFORMANCE LIMITS ----------------
         // Client-side safety net that inspects the pre-download metadata header on each
@@ -600,7 +1020,7 @@ namespace Basis.BasisUI
         // avatar (see SMModuleAvatarPerformanceLimits).
 
         public static BasisSettingsBinding<bool> UsePerfLimitTriangles = new("useperflimittriangles", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfTriangles = new("maxperftriangles", new BasisPlatformDefault<float>(2000000));
+        public static BasisSettingsBinding<float> MaxPerfTriangles = new("maxperftriangles", new BasisPlatformDefault<float> { windows = 2000000, android = 100000, ios = 100000, linux = 2000000, other = 2000000 });
 
         public static BasisSettingsBinding<bool> UsePerfLimitBoundsSize = new("useperflimitboundssize", new BasisPlatformDefault<bool>(true));
         public static BasisSettingsBinding<float> MaxPerfBoundsSize = new("maxperfboundssize", new BasisPlatformDefault<float>(50f));
@@ -608,26 +1028,26 @@ namespace Basis.BasisUI
         // Texture memory defaults on — 512 MB is generous for a single avatar but
         // catches the 2–4 GB outliers that trip out-of-memory on lower-end hardware.
         public static BasisSettingsBinding<bool> UsePerfLimitTextureMemory = new("useperflimittexturememory", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfTextureMemoryMB = new("maxperftexturememorymb", new BasisPlatformDefault<float>(512));
+        public static BasisSettingsBinding<float> MaxPerfTextureMemoryMB = new("maxperftexturememorymb", new BasisPlatformDefault<float> { windows = 512, android = 64, ios = 64, linux = 512, other = 512 });
 
         public static BasisSettingsBinding<bool> UsePerfLimitSkinnedMeshes = new("useperflimitskinnedmeshes", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfSkinnedMeshes = new("maxperfskinnedmeshes", new BasisPlatformDefault<float>(64));
+        public static BasisSettingsBinding<float> MaxPerfSkinnedMeshes = new("maxperfskinnedmeshes", new BasisPlatformDefault<float> { windows = 64, android = 8, ios = 8, linux = 64, other = 64 });
 
         public static BasisSettingsBinding<bool> UsePerfLimitBasicMeshes = new("useperflimitbasicmeshes", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfBasicMeshes = new("maxperfbasicmeshes", new BasisPlatformDefault<float>(128));
+        public static BasisSettingsBinding<float> MaxPerfBasicMeshes = new("maxperfbasicmeshes", new BasisPlatformDefault<float> { windows = 128, android = 16, ios = 16, linux = 128, other = 128 });
 
         public static BasisSettingsBinding<bool> UsePerfLimitMaterialSlots = new("useperflimitmaterialslots", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfMaterialSlots = new("maxperfmaterialslots", new BasisPlatformDefault<float>(256));
+        public static BasisSettingsBinding<float> MaxPerfMaterialSlots = new("maxperfmaterialslots", new BasisPlatformDefault<float> { windows = 256, android = 16, ios = 16, linux = 256, other = 256 });
 
         public static BasisSettingsBinding<bool> UsePerfLimitJiggleBones = new("useperflimitjigglebones", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfJiggleBones = new("maxperfjigglebones", new BasisPlatformDefault<float>(128));
+        public static BasisSettingsBinding<float> MaxPerfJiggleBones = new("maxperfjigglebones", new BasisPlatformDefault<float> { windows = 128, android = 48, ios = 48, linux = 128, other = 128 });
 
         public static BasisSettingsBinding<bool> UsePerfLimitJiggleColliders = new("useperflimitjigglecolliders", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfJiggleColliders = new("maxperfjigglecolliders", new BasisPlatformDefault<float>(64));
+        public static BasisSettingsBinding<float> MaxPerfJiggleColliders = new("maxperfjigglecolliders", new BasisPlatformDefault<float> { windows = 64, android = 16, ios = 16, linux = 64, other = 64 });
 
         public static BasisSettingsBinding<bool> UseJiggleCollisionFrustumCull = new("usejigglecollisionfrustumcull", new BasisPlatformDefault<bool>(true));
         public static BasisSettingsBinding<bool> UseJiggleCollisionDistanceCull = new("usejigglecollisiondistancecull", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> JiggleCollisionCullDistance = new("jigglecollisionculldistance", new BasisPlatformDefault<float>(20));
+        public static BasisSettingsBinding<float> JiggleCollisionCullDistance = new("jigglecollisionculldistance", new BasisPlatformDefault<float> { windows = 20, android = 10, ios = 10, linux = 20, other = 20 });
         public static BasisSettingsBinding<float> JiggleCullFrustumExpansion = new("jigglecullfrustumexpansion", new BasisPlatformDefault<float>(1.2f));
         public static BasisSettingsBinding<float> JiggleCullNearKeepRadius = new("jigglecullnearkeepradius", new BasisPlatformDefault<float>(2.5f));
         public static BasisSettingsBinding<float> JiggleBroadPhaseCellSize = new("jigglebroadphasecellsize", new BasisPlatformDefault<float>(0.5f));
@@ -636,9 +1056,16 @@ namespace Basis.BasisUI
         // colliders (hands become a single sphere), past Mid drop the arm/foot colliders too, past
         // Far remove them entirely.
         public static BasisSettingsBinding<bool> UseJiggleColliderDistanceLod = new("usejigglecolliderdistancelod", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> JiggleColliderLodNearDistance = new("jigglecolliderlodneardistance", new BasisPlatformDefault<float>(25));
-        public static BasisSettingsBinding<float> JiggleColliderLodMidDistance = new("jigglecolliderlodmiddistance", new BasisPlatformDefault<float>(50));
-        public static BasisSettingsBinding<float> JiggleColliderLodFarDistance = new("jigglecolliderlodfardistance", new BasisPlatformDefault<float>(100));
+        public static BasisSettingsBinding<float> JiggleColliderLodNearDistance = new("jigglecolliderlodneardistance", new BasisPlatformDefault<float> { windows = 25, android = 10, ios = 10, linux = 25, other = 25 });
+        public static BasisSettingsBinding<float> JiggleColliderLodMidDistance = new("jigglecolliderlodmiddistance", new BasisPlatformDefault<float> { windows = 50, android = 20, ios = 20, linux = 50, other = 50 });
+        public static BasisSettingsBinding<float> JiggleColliderLodFarDistance = new("jigglecolliderlodfardistance", new BasisPlatformDefault<float> { windows = 100, android = 40, ios = 40, linux = 100, other = 100 });
+
+        // Distance-based pause of remote avatars' jiggle SIMULATION itself (Verlet integrate +
+        // transform I/O), not just colliders — see BasisJiggleSimulationLOD. Off by default:
+        // unlike the collider LOD above, this has never been run in a headset session; the
+        // maintainer should verify it looks right before flipping it on.
+        public static BasisSettingsBinding<bool> UseJiggleSimulationDistanceLod = new("usejigglesimulationdistancelod", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<float> JiggleSimulationLodDistance = new("jigglesimulationloddistance", new BasisPlatformDefault<float>(120));
 
         // Animators default on at 1 — extras are a common perf trap (every child
         // Animator ticks every frame). Excess Animators are trimmed, not blocked.
@@ -659,19 +1086,19 @@ namespace Basis.BasisUI
         // Particles default on at 4 — a few ambient systems are fine, more is a
         // hand grenade in a crowd. Trimmed, not blocked.
         public static BasisSettingsBinding<bool> UsePerfLimitParticleSystems = new("useperflimitparticlesystems", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfParticleSystems = new("maxperfparticlesystems_v2", new BasisPlatformDefault<float>(4));
+        public static BasisSettingsBinding<float> MaxPerfParticleSystems = new("maxperfparticlesystems_v2", new BasisPlatformDefault<float> { windows = 4, android = 1, ios = 1, linux = 4, other = 4 });
 
         // Trails default on at 4.
         public static BasisSettingsBinding<bool> UsePerfLimitTrailRenderers = new("useperflimittrailrenderers", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfTrailRenderers = new("maxperftrailrenderers_v2", new BasisPlatformDefault<float>(4));
+        public static BasisSettingsBinding<float> MaxPerfTrailRenderers = new("maxperftrailrenderers_v2", new BasisPlatformDefault<float> { windows = 4, android = 1, ios = 1, linux = 4, other = 4 });
 
         // Line renderers default on at 4.
         public static BasisSettingsBinding<bool> UsePerfLimitLineRenderers = new("useperflimitlinerenderers", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfLineRenderers = new("maxperflinerenderers_v2", new BasisPlatformDefault<float>(4));
+        public static BasisSettingsBinding<float> MaxPerfLineRenderers = new("maxperflinerenderers_v2", new BasisPlatformDefault<float> { windows = 4, android = 1, ios = 1, linux = 4, other = 4 });
 
         // Cloth defaults on at 1 — Unity Cloth is CPU-expensive per instance.
         public static BasisSettingsBinding<bool> UsePerfLimitCloth = new("useperflimitcloth", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfCloth = new("maxperfcloth", new BasisPlatformDefault<float>(1));
+        public static BasisSettingsBinding<float> MaxPerfCloth = new("maxperfcloth", new BasisPlatformDefault<float> { windows = 1, android = 0, ios = 0, linux = 1, other = 1 });
 
         // Unity colliders default on at 1 — physics colliders on an avatar
         // aren't free. Jiggle colliders are a separate limit.
@@ -681,16 +1108,9 @@ namespace Basis.BasisUI
         // Cilbox script behaviours default on at 5 — every CilboxProxy on a remote
         // avatar is one sandboxed MonoBehaviour with its own Update/FixedUpdate tick.
         public static BasisSettingsBinding<bool> UsePerfLimitCilboxBehaviours = new("useperflimitcilboxbehaviours", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> MaxPerfCilboxBehaviours = new("maxperfcilboxbehaviours", new BasisPlatformDefault<float>(5));
+        public static BasisSettingsBinding<float> MaxPerfCilboxBehaviours = new("maxperfcilboxbehaviours", new BasisPlatformDefault<float> { windows = 5, android = 2, ios = 2, linux = 5, other = 5 });
 
-        public static BasisSettingsBinding<float> AvatarMeshLOD = new("avatarmeshlod", new BasisPlatformDefault<float>
-        {
-            windows = 0.05f,
-            android = 0.1f,
-            ios = 0.1f,
-            linux = 0.05f,
-            other = 0.05f
-        });
+        public static BasisSettingsBinding<float> AvatarMeshLOD = new("avatarmeshlod", new BasisPlatformDefault<float>(0.01f));
 
         // Skins remote avatars with fewer bone influences per vertex as they drop through the mesh
         // LOD levels (4 / 2 / 1 influences). Distant avatars are left on the full influence set
@@ -701,13 +1121,23 @@ namespace Basis.BasisUI
         // Nothing wrote shadowCastingMode on a remote renderer before this, so a distant crowd was
         // paying a full extra skinned draw per shadow cascade each.
         public static BasisSettingsBinding<bool> UseAvatarShadowLod = new("useavatarshadowlod", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<bool> UseAvatarVisibilityCull = new("useavatarvisibilitycull", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> UseAvatarVisibilityCull = new("useavatarvisibilitycull", new BasisPlatformDefault<bool> { windows = false, android = true, ios = true, linux = false, other = false });
+        public static BasisSettingsBinding<bool> ShowPerformanceBar = new("showperformancebar", new BasisPlatformDefault<bool>(false));
+        // UI-formatting only (which legend the CPU field renders) — no LoadAll mirror needed, the
+        // settings panel reads RawValue directly each refresh.
+        public static BasisSettingsBinding<bool> PerformanceBarDetailed = new("performancebardetailed", new BasisPlatformDefault<bool>(false));
 
         // URP's GPU Resident Drawer occlusion test, for world geometry (MeshRenderer only — avatars
         // are skinned and the drawer never sees them). Read at boot only: the drawer snapshots its
         // settings when it is built, and rebuilding it re-registers every renderer in the scene, so
         // changing this mid-session waits for a restart. See BasisGpuOcclusionCulling.
         public static BasisSettingsBinding<bool> UseGpuOcclusionCulling = new("usegpuocclusionculling", new BasisPlatformDefault<bool>(false));
+
+        // Graphics API name (GraphicsDeviceType.ToString()) the player should start on. Empty means
+        // whatever the build picks. Unity only takes this from the command line, so a change lands
+        // by relaunching into it — see BasisGraphicsApiSelection.
+        public static BasisSettingsBinding<string> GraphicsApi = new("graphicsapi", new BasisPlatformDefault<string>(string.Empty));
+        public static BasisSettingsBinding<bool> Dx12Warning = new("dx12warning", new BasisPlatformDefault<bool>(true));
 
         // Shows the baked far avatar carried in a player's bundle (driven by the same
         // networked bone data) whenever their real avatar isn't loaded — past the max avatar
@@ -724,13 +1154,17 @@ namespace Basis.BasisUI
         //    other = 20
         //});
 
+        // Mesh LOD is generated at import but only ever selected when this is non-zero -
+        // QualitySettings.meshLodThreshold is an error threshold, so 0 means "never drop a
+        // level". Desktop sat at 0, which made every generateMeshLods import inert there.
+        // 15 is half the mobile aggressiveness: enabled, but conservative.
         public static BasisSettingsBinding<float> GlobalMeshLOD = new("globalmeshlod", new BasisPlatformDefault<float>
         {
-            windows = 0,
+            windows = 15,
             android = 30,
             ios = 30,
-            linux = 0,
-            other = 0
+            linux = 15,
+            other = 15
         });
 
         /// <summary>
@@ -754,6 +1188,12 @@ namespace Basis.BasisUI
             other = "On"
         });
 
+        /// <summary>
+        /// Display refresh rate to ask the headset for. Auto keeps whatever the OpenXR runtime
+        /// chose. A rate the headset does not enumerate falls back to the closest one it does.
+        /// </summary>
+        public static BasisSettingsBinding<string> HeadsetRefreshRate = new("headsetrefreshrate", new BasisPlatformDefault<string>("Auto"));
+
         public static BasisSettingsBinding<float> RenderResolution = new("render resolution", new BasisPlatformDefault<float>(1));
 
         public static BasisSettingsBinding<bool> DynamicResolutionEnabled = new("dynamicresolutionenabled", new BasisPlatformDefault<bool>(false));
@@ -776,9 +1216,19 @@ namespace Basis.BasisUI
 
         public static BasisSettingsBinding<bool> DisableDirectConnections = new("disabledirectconnections", new BasisPlatformDefault<bool>(false));
 
+#if BASIS_DISABLE_MICROPHONE
+        public static BasisSettingsBinding<string> MicStartBehavior = new("micstartbehavior", new BasisPlatformDefault<string>("Muted"));
+
+        public static BasisSettingsBinding<string> MicMuteBehavior = new("micmutebehavior", new BasisPlatformDefault<string>("Shutdown Microphone"));
+#else
         public static BasisSettingsBinding<string> MicStartBehavior = new("micstartbehavior", new BasisPlatformDefault<string>(BasisLocalMicrophoneDriver.SettingStartOff));
 
         public static BasisSettingsBinding<string> MicMuteBehavior = new("micmutebehavior", new BasisPlatformDefault<string>(BasisLocalMicrophoneDriver.SettingMuteShutdown));
+#endif
+
+        public static BasisSettingsBinding<bool> TalkToNoOne = new("talktonoone", new BasisPlatformDefault<bool>(false));
+
+        public static BasisSettingsBinding<bool> ShoutMode = new("shoutmode", new BasisPlatformDefault<bool>(false));
 
         public static BasisSettingsBinding<bool> UseAutomaticGain = new("automaticgainenabled", new BasisPlatformDefault<bool>
         {
@@ -791,13 +1241,6 @@ namespace Basis.BasisUI
 
         // ---------------- NETWORKING ----------------
         public static BasisSettingsBinding<bool> AutoConnect = new("autoconnect", new BasisPlatformDefault<bool>(false));
-
-        // Remote-player jitter buffer target depth (packets to stay behind by).
-        // Higher = smoother under network jitter, more latency. Default 2 (~100ms at 50ms sync).
-        // Only takes effect when NetworkJitterBufferOverride is on — otherwise the default
-        // adaptive depth (2/3/4) is used.
-        public static BasisSettingsBinding<bool> NetworkJitterBufferOverride = new("networkjitterbufferoverride", new BasisPlatformDefault<bool>(false));
-        public static BasisSettingsBinding<float> NetworkJitterBufferDepth = new("networkjitterbufferdepth", new BasisPlatformDefault<float>(2f));
 
         // ---------------- DEVICE SWAP MODE ----------------
         /// <summary>
@@ -832,17 +1275,59 @@ namespace Basis.BasisUI
         public const string TrackerVisuals_DeviceModels = "Device Models";
 
         // ---------------- INTERACTIONS ----------------
+
+        public static BasisSettingsBinding<float> DepthOfFieldThreshold = new("DepthOfFieldThreshold", new BasisPlatformDefault<float>(0.9f));
+        public static BasisSettingsBinding<float> LookAtPointerTriggerThreshold = new("LookAtPointerTriggerThreshold", new BasisPlatformDefault<float>(0.9f));
+        public static BasisSettingsBinding<float> FlyPitchTriggerThreshold = new("FlyPitchTriggerThreshold", new BasisPlatformDefault<float>(0.9f));
+        public static BasisSettingsBinding<float> SnapInteractableThreshold = new("SnapInteractableThreshold", new BasisPlatformDefault<float>(0.9f));
+        public static BasisSettingsBinding<float> TriggerDownThreshold = new("TriggerDownThreshold", new BasisPlatformDefault<float>(0.9f));
+        public static BasisSettingsBinding<float> TriggerDownJiggleThreshold = new("TriggerDownJiggleThreshold", new BasisPlatformDefault<float>(0.5f));
+        public static BasisSettingsBinding<float> InteractableObject = new("InteractableObject", new BasisPlatformDefault<float>(0.9f));
+        public static BasisSettingsBinding<float> InteractableObjectIsTriggered = new("InteractableObjectIsTriggered", new BasisPlatformDefault<float>(0.9f));
+        public static BasisSettingsBinding<float> InteractableObjectIsSecondaryTriggered = new("InteractableObjectIsSecondaryTriggered", new BasisPlatformDefault<float>(0.9f));
+        public static BasisSettingsBinding<float> IsHoldDropTriggeredThreshold = new("IsHoldDropTriggeredThreshold", new BasisPlatformDefault<float>(0.8f));
+        public static BasisSettingsBinding<float> PlaySpaceTriggerThreshold = new("PlaySpaceTriggerThreshold", new BasisPlatformDefault<float>(0.9f));
+        public static BasisSettingsBinding<float> Calibrationtrigger = new("Calibrationtrigger", new BasisPlatformDefault<float>(0.9f));
+        public static BasisSettingsBinding<float> triggerUpThreshold = new("triggerUpThreshold", new BasisPlatformDefault<float>(0.20f));
+
         public static BasisSettingsBinding<bool> DisableSeats = new("disableseats", new BasisPlatformDefault<bool>(false));
 
         // Hide remote players' handheld camera pucks (and their owner tags) locally.
         public static BasisSettingsBinding<bool> HideRemoteCameraPucks = new("hideremotecamerapucks", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<bool> DisablePropPickup = new("disableproppickup", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> ExternalLinkRequests = new("externallinkrequests", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> AllowUntrustedScriptPermissions = new("allowuntrustedscriptpermissions", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<float> ScriptModelTriangles = new("scriptmodeltriangles", new BasisPlatformDefault<float>
+        {
+            windows = 4000f,
+            android = 500f,
+            linux = 4000f,
+            ios = 500f,
+            other = 4000f
+        });
+        public static BasisSettingsBinding<float> ScriptModelMemory = new("scriptmodelmemory", new BasisPlatformDefault<float>
+        {
+            windows = 2048f,
+            android = 512f,
+            linux = 2048f,
+            ios = 512f,
+            other = 2048f
+        });
         public static BasisSettingsBinding<bool> DisableVRAutoHold = new("disablevrautohold", new BasisPlatformDefault<bool>(false));
         // Master switch for jiggle grab-and-pull: off = never initiate, never be grabbed, never apply observed grabs.
         public static BasisSettingsBinding<bool> JiggleGrabInteractions = new("jigglegrabinteractions", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> ContactsFromOthers = new("contactsfromothers", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> BodyHaptics = new("bodyhaptics", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> BodyHapticsFromOthers = new("bodyhapticsfromothers", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> BodyHapticsFromSelf = new("bodyhapticsfromself", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<float> BodyHapticsIntensity = new("bodyhapticsintensity", new BasisPlatformDefault<float>(1f));
         public static BasisSettingsBinding<bool> UIHaptics = new("uihaptics", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<float> UIClickPressThreshold = new("uiclickpressthreshold", new BasisPlatformDefault<float>(0.5f));
         public static BasisSettingsBinding<float> UIClickReleaseThreshold = new("uiclickreleasethreshold", new BasisPlatformDefault<float>(0.4f));
+
+        // Seconds a fully pushed thumbstick takes to cross a bound slider's whole range
+        // (BasisPanelJoystickBind). The response is squared, so a nudge is far slower than this.
+        public static BasisSettingsBinding<float> JoystickBindSweepSeconds = new("joystickbindsweepseconds", new BasisPlatformDefault<float>(4f));
 
         // ---------------- VR FINGER TOUCH ----------------
         // Direct fingertip presses on world-space UI in VR (BasisDirectTouch).
@@ -878,6 +1363,13 @@ namespace Basis.BasisUI
         public const string DesktopInputInVR_Adaptive = "Adaptive";
         public const string DesktopInputInVR_AlwaysOn = "Always On";
         public const string DesktopInputInVR_Off = "Off";
+        // Letting go of movement coasts to a stop. Off by default: in VR an uncommanded glide moves the view with nothing matching it in the inner ear.
+        public static BasisSettingsBinding<string> MovementSettle = new("movementsettle", new BasisPlatformDefault<string>(MovementSettle_Off));
+        public static BasisSettingsBinding<float> MovementSettleTime = new("movementsettletime", new BasisPlatformDefault<float>(0.35f));
+        public const string MovementSettle_Off = "Off";
+        public const string MovementSettle_DesktopOnly = "Desktop Only";
+        public const string MovementSettle_Always = "Always";
+        public static BasisSettingsBinding<bool> QuestControllerFix = new("questcontrollerfix", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<bool> ForceGridSnap = new("forcegridsnap", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<float> GridSnapSize = new("gridsnapsize", new BasisPlatformDefault<float>(0.25f));
         public static BasisSettingsBinding<bool> ForceRotationSnap = new("forcerotationsnap", new BasisPlatformDefault<bool>(false));
@@ -896,29 +1388,26 @@ namespace Basis.BasisUI
         /// </summary>
         public static BasisSettingsBinding<bool> ChatDisabled = new("chatdisabled", new BasisPlatformDefault<bool>(false));
 
+        /// <summary>
+        /// How long a chat message bubble stays visible above a player's nameplate (in seconds)
+        /// before it auto-clears. Drives <see cref="BasisNetworkHandleChat.MessageDisplayDuration"/>.
+        /// </summary>
+        public static BasisSettingsBinding<float> ChatMessageDuration = new("chat_duration", new BasisPlatformDefault<float>(11f));
+        public const float CHAT_MESSAGE_DURATION_MIN = 3f;
+        public const float CHAT_MESSAGE_DURATION_MAX = 60f;
+
         // Commented out 2026-08-04: never referenced anywhere — leftover scaffolding.
         //public static BasisSettingsBinding<bool> FalseBinding = new("falsebinding", new BasisPlatformDefault<bool>(false));
 
         //public static BasisSettingsBinding<bool> TrueBinding = new("truebinding", new BasisPlatformDefault<bool>(false));
 
-        // ---------------- CAMERA / PHOTO ----------------
-        public const string PhotoTagging_NoOne = "No One";
-        public const string PhotoTagging_EveryoneInPhoto = "Everyone In Photo";
-        public const string PhotoTagging_JustMe = "Just Me";
-
-        public static BasisSettingsBinding<string> PhotoMetadataTagging = new("photometadatatagging", new BasisPlatformDefault<string>(PhotoTagging_NoOne));
-
-        // Additional photo metadata, all opt-in (off by default).
-        public static BasisSettingsBinding<bool> PhotoEmbedCameraSettings = new("photoembedcamerasettings", new BasisPlatformDefault<bool>(false));
-        public static BasisSettingsBinding<bool> PhotoEmbedCaptureInfo = new("photoembedcaptureinfo", new BasisPlatformDefault<bool>(false));
-        public static BasisSettingsBinding<bool> PhotoEmbedPhotographer = new("photoembedphotographer", new BasisPlatformDefault<bool>(false));
-        public static BasisSettingsBinding<bool> PhotoEmbedWorld = new("photoembedworld", new BasisPlatformDefault<bool>(false));
-        public static BasisSettingsBinding<bool> PhotoEmbedPersonDetails = new("photoembedpersondetails", new BasisPlatformDefault<bool>(false));
+        // Photo metadata settings live in com.basis.camera (BasisPhotoMetadataSettings), same keys.
 
         // ---------------- RAYCAST / INTERACTION VISUALS ----------------
         public static BasisSettingsBinding<float> RaycastLineWidth = new("raycastlinewidth", new BasisPlatformDefault<float>(1f));
         public static BasisSettingsBinding<string> RaycastLineColor = new("raycastlinecolor", new BasisPlatformDefault<string>(""));
         public static BasisSettingsBinding<string> HighlightColor = new("highlightcolor", new BasisPlatformDefault<string>(""));
+        public static BasisSettingsBinding<string> FavouriteSettings = new("favouritesettings", new BasisPlatformDefault<string>(""));
         public static BasisSettingsBinding<string> PickupLineColor = new("pickuplinecolor", new BasisPlatformDefault<string>(""));
 
         // ---------------- GLOBAL ONE EURO PARAMS ----------------
@@ -944,9 +1433,6 @@ namespace Basis.BasisUI
         {
             public string NameKey;
             public BasisSettingsBinding<string> Preset;
-            // Superseded by the "Custom" preset entry. Kept bound and persisted so the toggle can be
-            // restored without stranding saved values; nothing reads it.
-            public BasisSettingsBinding<bool> Custom;
             public BasisSettingsBinding<float> MinCutoff;
             public BasisSettingsBinding<float> Beta;
             public BasisSettingsBinding<float> Strength;
@@ -957,7 +1443,6 @@ namespace Basis.BasisUI
         private const string SmoothingPresetDefault = Basis.Scripts.Drivers.BasisSmoothingProfiles.PresetAuto;
 
         public static BasisSettingsBinding<string> FBIKSmoothPresetHead = new("fbiksmoothpresethead_v2", new BasisPlatformDefault<string>(SmoothingPresetDefault));
-        public static BasisSettingsBinding<bool> FBIKSmoothCustomHead = new("fbiksmoothcustomhead", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<float> FBIKSmoothMinCutoffHead = new("fbiksmoothmincutoffhead", new BasisPlatformDefault<float>(5.5f));
         public static BasisSettingsBinding<float> FBIKSmoothBetaHead = new("fbiksmoothbetahead", new BasisPlatformDefault<float>(3.25f));
         public static BasisSettingsBinding<float> FBIKSmoothStrengthHead = new("fbiksmoothstrengthhead", new BasisPlatformDefault<float>(2.5f));
@@ -965,7 +1450,6 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<float> FBIKSmoothRotHzHead = new("fbiksmoothrothzhead", new BasisPlatformDefault<float>(25f));
 
         public static BasisSettingsBinding<string> FBIKSmoothPresetHands = new("fbiksmoothpresethands_v2", new BasisPlatformDefault<string>(SmoothingPresetDefault));
-        public static BasisSettingsBinding<bool> FBIKSmoothCustomHands = new("fbiksmoothcustomhands", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<float> FBIKSmoothMinCutoffHands = new("fbiksmoothmincutoffhands", new BasisPlatformDefault<float>(5.5f));
         public static BasisSettingsBinding<float> FBIKSmoothBetaHands = new("fbiksmoothbetahands", new BasisPlatformDefault<float>(3.25f));
         public static BasisSettingsBinding<float> FBIKSmoothStrengthHands = new("fbiksmoothstrengthhands", new BasisPlatformDefault<float>(2.5f));
@@ -973,7 +1457,6 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<float> FBIKSmoothRotHzHands = new("fbiksmoothrothzhands", new BasisPlatformDefault<float>(25f));
 
         public static BasisSettingsBinding<string> FBIKSmoothPresetElbows = new("fbiksmoothpresetelbows_v2", new BasisPlatformDefault<string>(SmoothingPresetDefault));
-        public static BasisSettingsBinding<bool> FBIKSmoothCustomElbows = new("fbiksmoothcustomelbows", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<float> FBIKSmoothMinCutoffElbows = new("fbiksmoothmincutoffelbows", new BasisPlatformDefault<float>(5.5f));
         public static BasisSettingsBinding<float> FBIKSmoothBetaElbows = new("fbiksmoothbetaelbows", new BasisPlatformDefault<float>(3.25f));
         public static BasisSettingsBinding<float> FBIKSmoothStrengthElbows = new("fbiksmoothstrengthelbows", new BasisPlatformDefault<float>(2.5f));
@@ -981,7 +1464,6 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<float> FBIKSmoothRotHzElbows = new("fbiksmoothrothzelbows", new BasisPlatformDefault<float>(25f));
 
         public static BasisSettingsBinding<string> FBIKSmoothPresetChest = new("fbiksmoothpresetchest_v2", new BasisPlatformDefault<string>(SmoothingPresetDefault));
-        public static BasisSettingsBinding<bool> FBIKSmoothCustomChest = new("fbiksmoothcustomchest", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<float> FBIKSmoothMinCutoffChest = new("fbiksmoothmincutoffchest", new BasisPlatformDefault<float>(5.5f));
         public static BasisSettingsBinding<float> FBIKSmoothBetaChest = new("fbiksmoothbetachest", new BasisPlatformDefault<float>(3.25f));
         public static BasisSettingsBinding<float> FBIKSmoothStrengthChest = new("fbiksmoothstrengthchest", new BasisPlatformDefault<float>(2.5f));
@@ -989,7 +1471,6 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<float> FBIKSmoothRotHzChest = new("fbiksmoothrothzchest", new BasisPlatformDefault<float>(25f));
 
         public static BasisSettingsBinding<string> FBIKSmoothPresetHips = new("fbiksmoothpresethips_v2", new BasisPlatformDefault<string>(SmoothingPresetDefault));
-        public static BasisSettingsBinding<bool> FBIKSmoothCustomHips = new("fbiksmoothcustomhips", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<float> FBIKSmoothMinCutoffHips = new("fbiksmoothmincutoffhips", new BasisPlatformDefault<float>(5.5f));
         public static BasisSettingsBinding<float> FBIKSmoothBetaHips = new("fbiksmoothbetahips", new BasisPlatformDefault<float>(3.25f));
         public static BasisSettingsBinding<float> FBIKSmoothStrengthHips = new("fbiksmoothstrengthhips", new BasisPlatformDefault<float>(2.5f));
@@ -997,7 +1478,6 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<float> FBIKSmoothRotHzHips = new("fbiksmoothrothzhips", new BasisPlatformDefault<float>(25f));
 
         public static BasisSettingsBinding<string> FBIKSmoothPresetKnees = new("fbiksmoothpresetknees_v2", new BasisPlatformDefault<string>(SmoothingPresetDefault));
-        public static BasisSettingsBinding<bool> FBIKSmoothCustomKnees = new("fbiksmoothcustomknees", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<float> FBIKSmoothMinCutoffKnees = new("fbiksmoothmincutoffknees", new BasisPlatformDefault<float>(5.5f));
         public static BasisSettingsBinding<float> FBIKSmoothBetaKnees = new("fbiksmoothbetaknees", new BasisPlatformDefault<float>(3.25f));
         public static BasisSettingsBinding<float> FBIKSmoothStrengthKnees = new("fbiksmoothstrengthknees", new BasisPlatformDefault<float>(2.5f));
@@ -1005,7 +1485,6 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<float> FBIKSmoothRotHzKnees = new("fbiksmoothrothzknees", new BasisPlatformDefault<float>(25f));
 
         public static BasisSettingsBinding<string> FBIKSmoothPresetFeet = new("fbiksmoothpresetfeet_v2", new BasisPlatformDefault<string>(SmoothingPresetDefault));
-        public static BasisSettingsBinding<bool> FBIKSmoothCustomFeet = new("fbiksmoothcustomfeet", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<float> FBIKSmoothMinCutoffFeet = new("fbiksmoothmincutofffeet", new BasisPlatformDefault<float>(5.5f));
         public static BasisSettingsBinding<float> FBIKSmoothBetaFeet = new("fbiksmoothbetafeet", new BasisPlatformDefault<float>(3.25f));
         public static BasisSettingsBinding<float> FBIKSmoothStrengthFeet = new("fbiksmoothstrengthfeet", new BasisPlatformDefault<float>(2.5f));
@@ -1015,21 +1494,21 @@ namespace Basis.BasisUI
         // Order MUST match Basis.Scripts.Drivers.BasisSmoothingGroup.
         public static readonly SmoothingGroupBindings[] FBIKSmoothingGroups =
         {
-            new() { NameKey = "settings.bodyTracking.smoothing.group.head", Preset = FBIKSmoothPresetHead, Custom = FBIKSmoothCustomHead, MinCutoff = FBIKSmoothMinCutoffHead, Beta = FBIKSmoothBetaHead, Strength = FBIKSmoothStrengthHead, PositionHz = FBIKSmoothPosHzHead, RotationHz = FBIKSmoothRotHzHead },
-            new() { NameKey = "settings.bodyTracking.smoothing.group.hands", Preset = FBIKSmoothPresetHands, Custom = FBIKSmoothCustomHands, MinCutoff = FBIKSmoothMinCutoffHands, Beta = FBIKSmoothBetaHands, Strength = FBIKSmoothStrengthHands, PositionHz = FBIKSmoothPosHzHands, RotationHz = FBIKSmoothRotHzHands },
-            new() { NameKey = "settings.bodyTracking.smoothing.group.elbows", Preset = FBIKSmoothPresetElbows, Custom = FBIKSmoothCustomElbows, MinCutoff = FBIKSmoothMinCutoffElbows, Beta = FBIKSmoothBetaElbows, Strength = FBIKSmoothStrengthElbows, PositionHz = FBIKSmoothPosHzElbows, RotationHz = FBIKSmoothRotHzElbows },
-            new() { NameKey = "settings.bodyTracking.smoothing.group.chest", Preset = FBIKSmoothPresetChest, Custom = FBIKSmoothCustomChest, MinCutoff = FBIKSmoothMinCutoffChest, Beta = FBIKSmoothBetaChest, Strength = FBIKSmoothStrengthChest, PositionHz = FBIKSmoothPosHzChest, RotationHz = FBIKSmoothRotHzChest },
-            new() { NameKey = "settings.bodyTracking.smoothing.group.hips", Preset = FBIKSmoothPresetHips, Custom = FBIKSmoothCustomHips, MinCutoff = FBIKSmoothMinCutoffHips, Beta = FBIKSmoothBetaHips, Strength = FBIKSmoothStrengthHips, PositionHz = FBIKSmoothPosHzHips, RotationHz = FBIKSmoothRotHzHips },
-            new() { NameKey = "settings.bodyTracking.smoothing.group.knees", Preset = FBIKSmoothPresetKnees, Custom = FBIKSmoothCustomKnees, MinCutoff = FBIKSmoothMinCutoffKnees, Beta = FBIKSmoothBetaKnees, Strength = FBIKSmoothStrengthKnees, PositionHz = FBIKSmoothPosHzKnees, RotationHz = FBIKSmoothRotHzKnees },
-            new() { NameKey = "settings.bodyTracking.smoothing.group.feet", Preset = FBIKSmoothPresetFeet, Custom = FBIKSmoothCustomFeet, MinCutoff = FBIKSmoothMinCutoffFeet, Beta = FBIKSmoothBetaFeet, Strength = FBIKSmoothStrengthFeet, PositionHz = FBIKSmoothPosHzFeet, RotationHz = FBIKSmoothRotHzFeet },
+            new() { NameKey = "settings.bodyTracking.smoothing.group.head", Preset = FBIKSmoothPresetHead, MinCutoff = FBIKSmoothMinCutoffHead, Beta = FBIKSmoothBetaHead, Strength = FBIKSmoothStrengthHead, PositionHz = FBIKSmoothPosHzHead, RotationHz = FBIKSmoothRotHzHead },
+            new() { NameKey = "settings.bodyTracking.smoothing.group.hands", Preset = FBIKSmoothPresetHands, MinCutoff = FBIKSmoothMinCutoffHands, Beta = FBIKSmoothBetaHands, Strength = FBIKSmoothStrengthHands, PositionHz = FBIKSmoothPosHzHands, RotationHz = FBIKSmoothRotHzHands },
+            new() { NameKey = "settings.bodyTracking.smoothing.group.elbows", Preset = FBIKSmoothPresetElbows, MinCutoff = FBIKSmoothMinCutoffElbows, Beta = FBIKSmoothBetaElbows, Strength = FBIKSmoothStrengthElbows, PositionHz = FBIKSmoothPosHzElbows, RotationHz = FBIKSmoothRotHzElbows },
+            new() { NameKey = "settings.bodyTracking.smoothing.group.chest", Preset = FBIKSmoothPresetChest, MinCutoff = FBIKSmoothMinCutoffChest, Beta = FBIKSmoothBetaChest, Strength = FBIKSmoothStrengthChest, PositionHz = FBIKSmoothPosHzChest, RotationHz = FBIKSmoothRotHzChest },
+            new() { NameKey = "settings.bodyTracking.smoothing.group.hips", Preset = FBIKSmoothPresetHips, MinCutoff = FBIKSmoothMinCutoffHips, Beta = FBIKSmoothBetaHips, Strength = FBIKSmoothStrengthHips, PositionHz = FBIKSmoothPosHzHips, RotationHz = FBIKSmoothRotHzHips },
+            new() { NameKey = "settings.bodyTracking.smoothing.group.knees", Preset = FBIKSmoothPresetKnees, MinCutoff = FBIKSmoothMinCutoffKnees, Beta = FBIKSmoothBetaKnees, Strength = FBIKSmoothStrengthKnees, PositionHz = FBIKSmoothPosHzKnees, RotationHz = FBIKSmoothRotHzKnees },
+            new() { NameKey = "settings.bodyTracking.smoothing.group.feet", Preset = FBIKSmoothPresetFeet, MinCutoff = FBIKSmoothMinCutoffFeet, Beta = FBIKSmoothBetaFeet, Strength = FBIKSmoothStrengthFeet, PositionHz = FBIKSmoothPosHzFeet, RotationHz = FBIKSmoothRotHzFeet },
         };
 
         // ---------------- HIPS ----------------
         public static BasisSettingsBinding<bool> FBIKHipsSmoothPos =
-            new("fbikhipssmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbikhipssmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKHipsSmoothRot =
-            new("fbikhipssmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbikhipssmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKHipsEuroPos =
             new("fbikhipseuropos", new BasisPlatformDefault<bool>(true));
@@ -1039,176 +1518,176 @@ namespace Basis.BasisUI
 
         // ---------------- HEAD ----------------
         public static BasisSettingsBinding<bool> FBIKHeadSmoothPos =
-            new("fbikheadsmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbikheadsmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKHeadSmoothRot =
-            new("fbikheadsmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbikheadsmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKHeadEuroPos =
-            new("fbikheadeuropos", new BasisPlatformDefault<bool>(false));
+            new("fbikheadeuropos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKHeadEuroRot =
-            new("fbikheadeurorot", new BasisPlatformDefault<bool>(false));
+            new("fbikheadeurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- LEFT FOOT ----------------
         public static BasisSettingsBinding<bool> FBIKLeftFootSmoothPos =
-            new("fbikleftfootsmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbikleftfootsmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftFootSmoothRot =
-            new("fbikleftfootsmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbikleftfootsmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftFootEuroPos =
-            new("fbikleftfooteuropos", new BasisPlatformDefault<bool>(false));
+            new("fbikleftfooteuropos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftFootEuroRot =
-            new("fbikleftfooteurorot", new BasisPlatformDefault<bool>(false));
+            new("fbikleftfooteurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- RIGHT FOOT ----------------
         public static BasisSettingsBinding<bool> FBIKRightFootSmoothPos =
-            new("fbikrightfootsmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbikrightfootsmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightFootSmoothRot =
-            new("fbikrightfootsmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbikrightfootsmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightFootEuroPos =
-            new("fbikrightfooteuropos", new BasisPlatformDefault<bool>(false));
+            new("fbikrightfooteuropos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightFootEuroRot =
-            new("fbikrightfooteurorot", new BasisPlatformDefault<bool>(false));
+            new("fbikrightfooteurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- CHEST ----------------
         public static BasisSettingsBinding<bool> FBIKChestSmoothPos =
-            new("fbikchestsmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbikchestsmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKChestSmoothRot =
-            new("fbikchestsmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbikchestsmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKChestEuroPos =
-            new("fbikchesteuropos", new BasisPlatformDefault<bool>(false));
+            new("fbikchesteuropos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKChestEuroRot =
-            new("fbikchesteurorot", new BasisPlatformDefault<bool>(false));
+            new("fbikchesteurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- LEFT LOWER LEG ----------------
         public static BasisSettingsBinding<bool> FBIKLeftLowerLegSmoothPos =
-            new("fbikleftlowerlegsmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbikleftlowerlegsmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftLowerLegSmoothRot =
-            new("fbikleftlowerlegsmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbikleftlowerlegsmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftLowerLegEuroPos =
-            new("fbikleftlowerlegeuropos", new BasisPlatformDefault<bool>(false));
+            new("fbikleftlowerlegeuropos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftLowerLegEuroRot =
-            new("fbikleftlowerlegeurorot", new BasisPlatformDefault<bool>(false));
+            new("fbikleftlowerlegeurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- RIGHT LOWER LEG ----------------
         public static BasisSettingsBinding<bool> FBIKRightLowerLegSmoothPos =
-            new("fbikrightlowerlegsmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbikrightlowerlegsmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightLowerLegSmoothRot =
-            new("fbikrightlowerlegsmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbikrightlowerlegsmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightLowerLegEuroPos =
-            new("fbikrightlowerlegeuropos", new BasisPlatformDefault<bool>(false));
+            new("fbikrightlowerlegeuropos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightLowerLegEuroRot =
-            new("fbikrightlowerlegeurorot", new BasisPlatformDefault<bool>(false));
+            new("fbikrightlowerlegeurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- LEFT HAND ----------------
         public static BasisSettingsBinding<bool> FBIKLeftHandSmoothPos =
-            new("fbiklefthandsmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbiklefthandsmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftHandSmoothRot =
-            new("fbiklefthandsmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbiklefthandsmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftHandEuroPos =
-            new("fbikleftehandeuropos", new BasisPlatformDefault<bool>(false));
+            new("fbiklefthandeuropos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftHandEuroRot =
-            new("fbikleftehandeurorot", new BasisPlatformDefault<bool>(false));
+            new("fbiklefthandeurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- RIGHT HAND ----------------
         public static BasisSettingsBinding<bool> FBIKRightHandSmoothPos =
-            new("fbikrighthandsmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbikrighthandsmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightHandSmoothRot =
-            new("fbikrighthandsmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbikrighthandsmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightHandEuroPos =
-            new("fbikrighthandeuropos", new BasisPlatformDefault<bool>(false));
+            new("fbikrighthandeuropos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightHandEuroRot =
-            new("fbikrighthandeurorot", new BasisPlatformDefault<bool>(false));
+            new("fbikrighthandeurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- LEFT LOWER ARM ----------------
         public static BasisSettingsBinding<bool> FBIKLeftLowerArmSmoothPos =
-            new("fbikleftlowerarmsmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbikleftlowerarmsmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftLowerArmSmoothRot =
-            new("fbikleftlowerarmsmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbikleftlowerarmsmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftLowerArmEuroPos =
-            new("fbikleftlowerarmeuropos", new BasisPlatformDefault<bool>(false));
+            new("fbikleftlowerarmeuropos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftLowerArmEuroRot =
-            new("fbikleftlowerarmeurorot", new BasisPlatformDefault<bool>(false));
+            new("fbikleftlowerarmeurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- RIGHT LOWER ARM ----------------
         public static BasisSettingsBinding<bool> FBIKRightLowerArmSmoothPos =
-            new("fbikrightlowerarmsmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbikrightlowerarmsmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightLowerArmSmoothRot =
-            new("fbikrightlowerarmsmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbikrightlowerarmsmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightLowerArmEuroPos =
-            new("fbikrightlowerarmeuropos", new BasisPlatformDefault<bool>(false));
+            new("fbikrightlowerarmeuropos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightLowerArmEuroRot =
-            new("fbikrightlowerarmeurorot", new BasisPlatformDefault<bool>(false));
+            new("fbikrightlowerarmeurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- LEFT TOE ----------------
         public static BasisSettingsBinding<bool> FBIKLeftToeSmoothPos =
-            new("fbiklefttoesmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbiklefttoesmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftToeSmoothRot =
-            new("fbiklefttoesmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbiklefttoesmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftToeEuroPos =
-            new("fbiklefttoeeuropos", new BasisPlatformDefault<bool>(false));
+            new("fbiklefttoeeuropos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftToeEuroRot =
-            new("fbiklefttoeeurorot", new BasisPlatformDefault<bool>(false));
+            new("fbiklefttoeeurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- RIGHT TOE ----------------
         public static BasisSettingsBinding<bool> FBIKRightToeSmoothPos =
-            new("fbikrighttoesmoothpos", new BasisPlatformDefault<bool>(false));
+            new("fbikrighttoesmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightToeSmoothRot =
-            new("fbikrighttoesmoothrot", new BasisPlatformDefault<bool>(false));
+            new("fbikrighttoesmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKRightToeEuroPos =
-            new("fbikrighttoeeuropos", new BasisPlatformDefault<bool>(false));
+            new("fbikrighttoeeuropos_v2", new BasisPlatformDefault<bool>(true));
 
-        public static BasisSettingsBinding<bool> FBIKRightToeEuroRot = new("fbikrighttoeeurorot", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> FBIKRightToeEuroRot = new("fbikrighttoeeurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- LEFT SHOULDER ----------------
-        public static BasisSettingsBinding<bool> FBIKLeftShoulderSmoothPos = new("fbikleftshouldersmoothpos", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> FBIKLeftShoulderSmoothPos = new("fbikleftshouldersmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKLeftShoulderSmoothRot = new("fbikleftshouldersmoothrot", new BasisPlatformDefault<bool>(true));
 
-        public static BasisSettingsBinding<bool> FBIKLeftShoulderEuroPos = new("fbikleftshouldereuropos", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> FBIKLeftShoulderEuroPos = new("fbikleftshouldereuropos_v2", new BasisPlatformDefault<bool>(true));
 
-        public static BasisSettingsBinding<bool> FBIKLeftShoulderEuroRot = new("fbikleftshouldereurorot", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> FBIKLeftShoulderEuroRot = new("fbikleftshouldereurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- RIGHT SHOULDER ----------------
-        public static BasisSettingsBinding<bool> FBIKRightShoulderSmoothPos = new("fbikrightshouldersmoothpos", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> FBIKRightShoulderSmoothPos = new("fbikrightshouldersmoothpos_v2", new BasisPlatformDefault<bool>(true));
 
-        public static BasisSettingsBinding<bool> FBIKRightShoulderSmoothRot = new("fbikrightshouldersmoothrot", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> FBIKRightShoulderSmoothRot = new("fbikrightshouldersmoothrot_v2", new BasisPlatformDefault<bool>(true));
 
-        public static BasisSettingsBinding<bool> FBIKRightShoulderEuroPos = new("fbikrightshouldereuropos", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> FBIKRightShoulderEuroPos = new("fbikrightshouldereuropos_v2", new BasisPlatformDefault<bool>(true));
 
-        public static BasisSettingsBinding<bool> FBIKRightShoulderEuroRot = new("fbikrightshouldereurorot", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> FBIKRightShoulderEuroRot = new("fbikrightshouldereurorot_v2", new BasisPlatformDefault<bool>(true));
 
         // ---------------- PER-BONE CALIBRATION ENABLE ----------------
         // Defaults match the legacy BasisBoneTrackedRoleCommonCheck.CheckItsFBTracker hardcode
@@ -1286,7 +1765,7 @@ namespace Basis.BasisUI
 
         // ---------------- REMOTE PLAYER AUDIO ----------------
         // AudioSource
-        public static BasisSettingsBinding<float> RAMinDistance = new("ra_mindistance", new BasisPlatformDefault<float>(0.5f));
+        public static BasisSettingsBinding<float> RAMinDistance = new("ra_mindistance", new BasisPlatformDefault<float>(1.5f));
         public static BasisSettingsBinding<float> RASpread = new("ra_spread", new BasisPlatformDefault<float>(70f));
         // Per-source doppler scale. Whether any pitch shift actually happens is
         // decided globally by Doppler Factor in AudioManager.asset, which the project
@@ -1362,7 +1841,7 @@ namespace Basis.BasisUI
         /// shadow, applied per remote voice on the audio thread. Costs two one-pole
         /// filters per audible speaker.
         /// </summary>
-        public static BasisSettingsBinding<bool> RAVoiceToneShaping = new("ra_voicetoneshaping", new BasisPlatformDefault<bool>(true));
+        public static BasisSettingsBinding<bool> RAVoiceToneShaping = new("ra_voicetoneshaping_v2", new BasisPlatformDefault<bool>(false));
 
         // Steam Audio - Attenuation Input
         public static BasisSettingsBinding<string> RADistanceAttenuationInput = new("ra_distanceattenuationinput", new BasisPlatformDefault<string>("curve driven"));
@@ -1380,18 +1859,14 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<bool> RAReflections = new("ra_reflections", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<float> RAReflectionsMixLevel = new("ra_reflectionsmixlevel", new BasisPlatformDefault<float>(0.1f));
         public static BasisSettingsBinding<bool> RAApplyHRTFToReflections = new("ra_applyhrtftoreflections", new BasisPlatformDefault<bool>(false));
-
-        // Voice jitter buffer depth (in 20ms Opus frames). Lower = less latency,
-        // higher = more resilience to network jitter / packet loss before underrun.
-        public static BasisSettingsBinding<float> RAJitterBufferDepth = new("ra_jitterbufferdepth", new BasisPlatformDefault<float>(1f));
-
-        // Multiplier on the AudioClip pool's clip duration. Sits between the
-        // decoded PCM queue and Unity's AudioSource as a secondary playback
-        // buffer. Lower = less latency, higher = more headroom against
-        // mid-callback decoded-queue stalls.
-        public static BasisSettingsBinding<float> RAClipBufferScalar = new("ra_clipbufferscalar", new BasisPlatformDefault<float>(2f));
-
-        public static BasisSettingsBinding<bool> FBIKEuroAll = new("euroall");
+        public static BasisSettingsBinding<float> RAWorldReflectionPlayers = new("ra_worldreflectionplayers", new BasisPlatformDefault<float>
+        {
+            windows = 16f,
+            android = 4f,
+            linux = 16f,
+            ios = 4f,
+            other = 16f
+        });
 
         // ---------------- CALIBRATION SPHERE SCALE (per bone) ----------------
         public static BasisSettingsBinding<float> CalibSphereScaleHips = new("calibspherescalehips", new BasisPlatformDefault<float>(1f));
@@ -1414,28 +1889,6 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<bool> FBIKCollisionsEnabled = new("fbikcollisionsenabled", new BasisPlatformDefault<bool>(true));
         public static BasisSettingsBinding<bool> FBIKProtectElbow = new("fbikprotectelbow", new BasisPlatformDefault<bool>(true));
         public static BasisSettingsBinding<bool> FBIKCollideTrackedElbow = new("fbikcollidetrackedelbow", new BasisPlatformDefault<bool>(false));
-        // Wrist axial bound (BasisArmSolveCore). Caps hand-vs-forearm roll at 15 deg by taking the excess off
-        // the HAND, so it is the one stage in the arm that moves the hand away from the controller's rotation.
-        // Default OFF: the hand leaving its rotation target is more visible in a headset than an over-twisted
-        // wrist, because the user is holding the reference.
-        public static BasisSettingsBinding<bool> FBIKWristAxialBound = new("fbikwristaxialbound", new BasisPlatformDefault<bool>(false));
-        // Elbow DRAG — no-elbow-tracker arms only. Lags the predicted pole with a fixed time constant so a
-        // waved hand does not throw the elbow around; a real elbow tracker is the user's own input and is
-        // never lagged. Hz is a corner frequency, so LOWER = heavier drag (tau = 1/(2*pi*hz)).
-        //
-        // 1.25 Hz (tau 127 ms) measured on a 3 Hz hand shake: elbow swing 10.5 -> 4.3 cm (59% off), peak
-        // speed 105 -> 42 cm/s, at a cost of 7.5 cm of transient lag on a deliberate 60 deg reach which
-        // settles in 311 ms. Was 2.5 Hz (34% off, 4.3 cm, 100 ms); the user asked to double the damping,
-        // and since this is a corner frequency doubling the damping means HALVING the number. Every cost
-        // roughly doubled with it, which is what a first-order lag does.
-        //
-        // For reference across the slider: 4 Hz = 18% off / 2.7 cm / 33 ms, 2.5 Hz = 34% / 4.3 / 100,
-        // 1.5 Hz = 53% / 6.6 / 233, 1 Hz = 66% / 8.8 / 422. Feel is subjective — tune in a headset.
-        // _v2 on the Hz: the key had already been persisted at the old 2.5 default, and a default only ever
-        // reaches an install through a NEW key — edited in place it would have been a silent no-op on every
-        // machine that had already run once. The bool keeps its key; its default (true) has not moved.
-        public static BasisSettingsBinding<bool> FBIKElbowDrag = new("fbikelbowdrag", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> FBIKElbowDragHz = new("fbikelbowdraghz_v2", new BasisPlatformDefault<float>(1.25f));
         // Collision capsule dimensions in meters at default (1.6m) avatar height; runtime
         // multiplies by AvatarToDefaultRatioScaledWithAvatarScale. Keys bumped to _v2 so existing
         // installs pick up the corrected defaults — the previous slider values disagreed with the
@@ -1452,165 +1905,32 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<float> FBIKHandRadius = new("fbikhandradius_v2", new BasisPlatformDefault<float>(0.01f));
         public static BasisSettingsBinding<float> FBIKHandSkin = new("fbikhandskin_v2", new BasisPlatformDefault<float>(0.03f));
         public static BasisSettingsBinding<bool> FBIKShoulderSolveEnabled = new("fbikshouldersolveenabled", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<bool> FBIKShoulderShrug = new("fbikshouldershrug", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<bool> FBIKShoulderRetraction = new("fbikshoulderretraction", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> FBIKShoulderElevation = new("fbikshoulderelevation", new BasisPlatformDefault<float>(0.4f));
-        public static BasisSettingsBinding<float> FBIKShoulderProtraction = new("fbikshoulderprotraction", new BasisPlatformDefault<float>(0.3f));
-        // Scapulohumeral coupling: how much of the humeral swing the girdle takes, and the clamp on the result.
-        public static BasisSettingsBinding<float> FBIKShoulderCoupleRatio = new("fbikshouldercoupleratio", new BasisPlatformDefault<float>(0.4f));
-        public static BasisSettingsBinding<float> FBIKShoulderMaxDeg = new("fbikshouldermaxdeg", new BasisPlatformDefault<float>(25f));
-        // Anatomical shoulder slide (Anatomy > Shoulder Slide): past Start degrees of chest yaw the girdle
-        // counter-rotates by Fraction of the excess, capped at Max.
-        public static BasisSettingsBinding<float> FBIKShoulderSlideStartDeg = new("fbikshoulderslidestartdeg", new BasisPlatformDefault<float>(30f));
-        public static BasisSettingsBinding<float> FBIKShoulderSlideMaxDeg = new("fbikshoulderslidemaxdeg", new BasisPlatformDefault<float>(15f));
-        public static BasisSettingsBinding<float> FBIKShoulderSlideFraction = new("fbikshoulderslidefraction", new BasisPlatformDefault<float>(0.4f));
-        public static BasisSettingsBinding<float> FBIKMaxBendDeg = new("fbikmaxbenddeg", new BasisPlatformDefault<float>(90f));
-        public static BasisSettingsBinding<float> FBIKMaxChestDelta = new("fbikmaxchestdelta", new BasisPlatformDefault<float>(90f));
-        // Butterfly knees: with foot trackers (no knee tracker), tilting the feet outward and pulling them in lets
-        // the knees fall open -- both laying on your back and sitting upright (cross-legged). MaxOpenDeg clamps the
-        // splay to the hip's natural abduction.
-        public static BasisSettingsBinding<bool> FBIKButterflyKnees = new("fbikbutterflyknees", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> FBIKButterflyKneeMaxOpenDeg = new("fbikbutterflykneemaxopendeg", new BasisPlatformDefault<float>(60f));
-        // Knee-forward follow: with foot trackers (no knee tracker), aim the knee along the tracked foot's toe
-        // instead of straight body-forward. Coupling is the upright follow fraction; foot-dominant by default (a
-        // deliberate foot yaw is a hip rotation that carries the knee), and it fades to zero as the leg reclines and
-        // the foot's toe lines up with the leg, handing off to the butterfly splay.
-        public static BasisSettingsBinding<bool> FBIKKneeFollowsFoot = new("fbikkneefollowsfoot", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> FBIKKneeFootFollowUpright = new("fbikkneefootfollowupright", new BasisPlatformDefault<float>(0.75f));
-        // Knee-swivel damping on the FOOT-DERIVED pole only (foot tracker, no knee tracker, no model hint). A knee
-        // HINT tracker always gets the hold and never the low-pass; these two only widen that treatment to the
-        // invented pole. Off by default = the shipped behaviour.
-        public static BasisSettingsBinding<bool> FBIKKneeFootPoleHold = new("fbikkneefootpolehold", new BasisPlatformDefault<bool>(false));
-        public static BasisSettingsBinding<bool> FBIKKneeFootPoleConditioning = new("fbikkneefootpoleconditioning", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<float> FBIKShoulderElevation = new("fbikshoulderelevation_v2", new BasisPlatformDefault<float>(1f));
+        public static BasisSettingsBinding<float> FBIKShoulderProtraction = new("fbikshoulderprotraction_v2", new BasisPlatformDefault<float>(1f));
+        public static BasisSettingsBinding<float> FBIKShoulderTrackerBlend = new("fbikshouldertrackerblend", new BasisPlatformDefault<float>(0.25f));
+        public static BasisSettingsBinding<float> FBIKArmSwivelSmoothTime = new("fbikarmswivelsmoothtime", new BasisPlatformDefault<float>(0.08f));
+        public static BasisSettingsBinding<float> FBIKArmSwivelMaxRate = new("fbikarmswivelmaxrate", new BasisPlatformDefault<float>(720f));
 
-        // Spine relax: per-axis bend distribution onto lumbar (spine) and thoracic (upperChest)
-        public static BasisSettingsBinding<float> FBIKSpineBendPitch = new("fbikspinebendpitch", new BasisPlatformDefault<float>(0.45f));
-        public static BasisSettingsBinding<float> FBIKSpineBendYaw = new("fbikspinebendyaw", new BasisPlatformDefault<float>(0.10f));
-        public static BasisSettingsBinding<float> FBIKSpineBendRoll = new("fbikspinebendroll", new BasisPlatformDefault<float>(0.35f));
-        public static BasisSettingsBinding<float> FBIKUpperChestBendPitch = new("fbikupperchestbendpitch", new BasisPlatformDefault<float>(0.25f));
-        public static BasisSettingsBinding<float> FBIKUpperChestBendYaw = new("fbikupperchestbendyaw", new BasisPlatformDefault<float>(0.30f));
-        public static BasisSettingsBinding<float> FBIKUpperChestBendRoll = new("fbikupperchestbendroll", new BasisPlatformDefault<float>(0.20f));
-        // Spine relax: hip hinge coupling
-        public static BasisSettingsBinding<float> FBIKHipHingeStartDeg = new("fbikhiphingestartdeg_v2", new BasisPlatformDefault<float>(40f));
-        public static BasisSettingsBinding<float> FBIKHipHingeMaxAddDeg = new("fbikhiphingemaxadddeg_v2", new BasisPlatformDefault<float>(52f));
-        // Spine relax: chest follow spring (velocity lag)
-        public static BasisSettingsBinding<float> FBIKChestSpringHz = new("fbikchestspringhz", new BasisPlatformDefault<float>(12f));
-        public static BasisSettingsBinding<float> FBIKChestSpringDamping = new("fbikchestspringdamping", new BasisPlatformDefault<float>(1f));
-        // Hip relax: hip-frame follow spring -- decouples the no-elbow-tracker derived elbow pole from hip
-        // jitter/sway (lower Hz = more decoupling; 0 = off). No effect for users WITH elbow trackers.
-        // Arm: chicken-wing elbow flare (no elbow tracker) -- turning the controllers inward pushes the derived
-        // elbow OUT to the half-T-pose mark and caps it there. MaxDeg = the cap; InwardGain is signed (negative
-        // flips the roll direction, 0 = off); FullRollDeg = the controller roll that is a full chicken-wing.
-        // Spine relax: asymmetric flexion clamps (apply to spine + upperChest contributions)
-        public static BasisSettingsBinding<float> FBIKSpineMaxForwardDeg = new("fbikspinemaxforwarddeg", new BasisPlatformDefault<float>(60f));
-        public static BasisSettingsBinding<float> FBIKSpineMaxBackwardDeg = new("fbikspinemaxbackwarddeg", new BasisPlatformDefault<float>(25f));
-        public static BasisSettingsBinding<float> FBIKSpineMaxLateralDeg = new("fbikspinemaxlateraldeg", new BasisPlatformDefault<float>(25f));
-        // Spine relax: squish-driven bend coupling
-        public static BasisSettingsBinding<float> FBIKSpineSquishBoost = new("fbikspinesquishboost", new BasisPlatformDefault<float>(0.5f));
-        // Chest gaze-follow (no chest tracker): a little forward chest fold when you look down. 0=rigid.
-        public static BasisSettingsBinding<float> FBIKSpineGazeFollow = new("fbikspinegazefollow", new BasisPlatformDefault<float>(0.25f));
-        // Extra forward neck curve on a look-down (no chest tracker). 0 = lordosis only.
-        public static BasisSettingsBinding<float> FBIKNeckGazeFollow = new("fbikneckgazefollow", new BasisPlatformDefault<float>(0.3f));
+        public static BasisSettingsBinding<float> FBIKElbowReachSoftness = new("fbikelbowreachsoftness", new BasisPlatformDefault<float>(0.2f));
+        public static BasisSettingsBinding<float> FBIKKneeReachSoftness = new("fbikkneereachsoftness", new BasisPlatformDefault<float>(0.1f));
+
         // How much of a look-UP's lever swing to REMOVE, when the torso is estimated by re-attaching the T-pose
-        // head->neck lever to the head (BasisNeckCueCore -- both the FBIK neck cue and the virtual spine's neck
-        // bone). Swinging that lever by the WHOLE gaze assumes a nod pivots at the neck bone; cervical extension
-        // is short and a look-up is mostly thoracic arching, so the skull barely slides back and the estimated
-        // neck walks forward and up instead, and the chest chord strung under it follows. Removing 0.65 leaves a
-        // 0.35 carry, matching DesktopHeadSwingBackward -- the same physiology measured from the eye end. 0 = the
-        // old rigid re-attachment (a true off switch). Look-down and pure yaw are untouched at any value.
+        // head->neck lever to the head (BasisNeckCueCore -- the virtual spine's neck bone). Swinging that lever
+        // by the WHOLE gaze assumes a nod pivots at the neck bone; cervical extension is short and a look-up is
+        // mostly thoracic arching, so the skull barely slides back and the estimated neck walks forward and up
+        // instead, and the chest chord strung under it follows. Removing 0.65 leaves a 0.35 carry.
+        // 0 = the old rigid re-attachment (a true off switch). Look-down and pure yaw are untouched at any value.
         public static BasisSettingsBinding<float> FBIKNeckExtensionDamp = new("fbikneckextensiondamp", new BasisPlatformDefault<float>(0.65f));
+        // Flexion is the look-DOWN half of the same lever. It was undamped, which left the neck estimate --
+        // and through it the pelvis -- rising 5 cm on a steep look down with the feet planted.
+        public static BasisSettingsBinding<float> FBIKNeckFlexionDamp = new("fbikneckflexiondamp", new BasisPlatformDefault<float>(0.5f));
         // Spine relax: crouch counterweight (hips shift back as the head drops)
         public static BasisSettingsBinding<float> FBIKMoveBodyBackWhenCrouching = new("fbikmovebodybackwhencrouching", new BasisPlatformDefault<float>(1f));
-        // Postural counterbalance: how far the pelvis travels BACK as the trunk folds forward, as a fraction
-        // of how far the neck has travelled forward. ~0.38 falls out of segment masses (keep the COM over the
-        // feet); 0 pins the pelvis, which is what made a look-down drive the chest down into the body.
-        public static BasisSettingsBinding<float> FBIKTrunkCounterbalance = new("fbiktrunkcounterbalance", new BasisPlatformDefault<float>(0.38f));
-        // Swing continuity: max elbow/knee swing speed (deg/s); lower = smoother, 0 = off
-        public static BasisSettingsBinding<float> FBIKSwingSmoothRate = new("fbikswingsmoothrate", new BasisPlatformDefault<float>(720f));
-        // On/off for the swing continuity above (off forces the rate to 0). Lets the elbow swing free.
-        public static BasisSettingsBinding<bool> FBIKElbowSwingEnabled = new("fbikelbowswingenabled", new BasisPlatformDefault<bool>(true));
-        // Spine relax: CCD solve smoothing + neck overbend cone limit
-        // _v2: default retuned 0.8 -> 1.0 against the mocap corpus. Full relax measured strictly better on
-        // every axis: spine-vs-human error 2.02 -> 1.86 cm mean / 9.29 -> 8.56 p95 (10 CMU clips), AND a
-        // quieter standing noise floor (worst-case neck step p95 0.224 -> 0.190 deg at 0.5 mm tracker
-        // noise) — the damping was buying nothing measurable. Key bumped so existing installs pick it up.
-        public static BasisSettingsBinding<float> FBIKSpineCCDRelax = new("fbikspineccdrelax_v2", new BasisPlatformDefault<float>(1.0f));
-        public static BasisSettingsBinding<float> FBIKNeckMaxConeDeg = new("fbikneckmaxconedeg", new BasisPlatformDefault<float>(45f));
-        // Spine CCD axial-twist allowance, graded lumbar (lower) -> cervical (neck). Lower lumbar = a sideways
-        // head reach bends instead of corkscrewing. Key bumped to _v2 to re-default the grading on existing installs.
-        public static BasisSettingsBinding<float> FBIKSpineTwistKeep = new("fbikspinetwistkeep_v2", new BasisPlatformDefault<float>(0.25f));
-        public static BasisSettingsBinding<float> FBIKSpineNeckTwistKeep = new("fbikspinenecktwistkeep", new BasisPlatformDefault<float>(0.9f));
-        // Mid-thoracic bend stiffness: scales down the swing of the middle spine joints (ends unaffected) so a
-        // lean curves at the flexible lumbar + cervical instead of kinking at one joint. 0 = uniform.
-        public static BasisSettingsBinding<float> FBIKThoracicBendStiffen = new("fbikthoracicbendstiffen", new BasisPlatformDefault<float>(0.3f));
-        // Width of the spine CCD's taut band as a fraction of hips->head length. Must exceed the sub-millimetre
-        // compressions an upright head commands through the neck-pivot lever, or the solver sits on its
-        // full-extension singularity.
-        public static BasisSettingsBinding<float> FBIKSpineTautBandFrac = new("fbikspinetautbandfrac", new BasisPlatformDefault<float>(0.015f));
-        // Lateral bend -> a little same-side axial rotation, so a sustained lean reads as a spinal coupling
-        // rather than a pure hinge.
-        public static BasisSettingsBinding<float> FBIKBendTwistCoupling = new("fbikbendtwistcoupling", new BasisPlatformDefault<float>(0.15f));
-        // Cap on how far the neck may lead a gaze ahead of the spine chain.
-        public static BasisSettingsBinding<float> FBIKNeckGazeFollowMaxDeg = new("fbikneckgazefollowmaxdeg", new BasisPlatformDefault<float>(18f));
-        // Ceiling on the posterior pelvic shift, as a fraction of T-pose spine length.
-        public static BasisSettingsBinding<float> FBIKTrunkCounterbalanceMaxFrac = new("fbiktrunkcounterbalancemaxfrac", new BasisPlatformDefault<float>(0.45f));
-        // Chest-as-secondary-IK-target (Anatomy > Chest IK Target): pull weight, iterations, head-restore sweeps
-        // per iteration, the cap on the spine's positional pull, and the distance past which a chest target is
-        // treated as a glitching tracker and ignored.
-        public static BasisSettingsBinding<float> FBIKChestIkWeight = new("fbikchestikweight", new BasisPlatformDefault<float>(0.5f));
-        public static BasisSettingsBinding<float> FBIKChestIkIterations = new("fbikchestikiterations", new BasisPlatformDefault<float>(8f));
-        public static BasisSettingsBinding<float> FBIKChestIkHeadRestoreSweeps = new("fbikchestikheadrestoresweeps", new BasisPlatformDefault<float>(2f));
-        public static BasisSettingsBinding<float> FBIKChestPosPullMaxDeg = new("fbikchestpospullmaxdeg", new BasisPlatformDefault<float>(20f));
-        public static BasisSettingsBinding<float> FBIKChestPullMaxDist = new("fbikchestpullmaxdist", new BasisPlatformDefault<float>(0.5f));
-        // Chest share of the arm-swing torso follow; the upper chest takes the remainder.
-        public static BasisSettingsBinding<float> FBIKChestFollowChestShare = new("fbikchestfollowchestshare", new BasisPlatformDefault<float>(0.6f));
-        // One Euro parameters for a knee whose pole comes from a tracker: a higher floor than the standing path,
-        // and 4x the beta so real shin motion isn't lagged.
-        public static BasisSettingsBinding<float> FBIKTrackedKneeSwivelMinCutoffHz = new("fbiktrackedkneeswivelmincutoffhz", new BasisPlatformDefault<float>(1.5f));
-        public static BasisSettingsBinding<float> FBIKTrackedKneeSwivelBeta = new("fbiktrackedkneeswivelbeta", new BasisPlatformDefault<float>(0.20f));
-        public static BasisSettingsBinding<float> FBIKTrackedKneeSwivelDerivCutoffHz = new("fbiktrackedkneeswivelderivcutoffhz", new BasisPlatformDefault<float>(1.0f));
-        // Spine relax: arm-swing chest follow (only when no chest tracker)
-        public static BasisSettingsBinding<float> FBIKChestArmSwingFactor = new("fbikchestarmswingfactor", new BasisPlatformDefault<float>(0.3f));
-        public static BasisSettingsBinding<float> FBIKChestArmSwingMaxDeg = new("fbikchestarmswingmaxdeg", new BasisPlatformDefault<float>(15f));
-        // Arm twist DISTRIBUTION STRENGTH (1 = fully even: each twist bone takes a share equal to its position
-        // along the bone -> linear roll gradient; 0 = no twist bone, roll piles up at the wrist). Key bumped to
-        // _v2 because the meaning changed from a raw roll fraction (old 0.5/0.3) to a position-scaled strength.
-        public static BasisSettingsBinding<float> FBIKLowerArmTwistFraction = new("fbiklowerarmtwistfraction_v2", new BasisPlatformDefault<float>(1f));
-        public static BasisSettingsBinding<float> FBIKUpperArmTwistFraction = new("fbikupperarmtwistfraction_v2", new BasisPlatformDefault<float>(1f));
 
-        // Anatomy — IK refinements modeled on real biomechanics. Persistence keys are versioned
-        // (_v2) so existing installs with the old off-by-default values saved pick up the new
-        // on-by-default behavior.
-        public static BasisSettingsBinding<bool> FBIKAnatDifferentialStiffness = new("fbikanatdiffstiffness_v2", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<bool> FBIKAnatShoulderSlide = new("fbikanatshoulderslide_v2", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<bool> FBIKAnatCervicalLordosis = new("fbikanatcervicallordosis_v2", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<bool> FBIKAnatPelvicTwistRouting = new("fbikanatpelvictwistrouting_v2", new BasisPlatformDefault<bool>(true));
         // The anatomical range-of-motion envelope on every solved vertebra (BasisSpineAnatomy). ON by
         // default: the lumbar spine, the upper chest and the neck previously had NO per-joint limit at all
         // once the spine CCD ran, and nothing anywhere limited axial rotation. That is not a safe fallback
         // to keep, it is a measured defect.
-        // Key bumped to _v3: the _v2 rename shipped this false alongside the deliberate FBIKChestIKTarget
-        // disable, so every install that ran that build has false pinned on disk and a value-only change
-        // would not reach them.
-        public static BasisSettingsBinding<bool> FBIKSpineAnatomicalRom = new("fbikspineanatomicalrom_v3", new BasisPlatformDefault<bool>(true));
-        // The chest becomes a real (secondary) IK target instead of a free FK consequence of the head
-        // solve. Placed by the lower spine, with the head restored by the upper joints so it is never
-        // traded away.
-        // ON by default. Measured: pooled spine 0.471 vs 2.181 cm and UpperChest/Neck 3.2x better with a
-        // chest tracker; chest POSITION goes 3.23 -> 0.29 cm. Without a chest tracker it is marginal but
-        // harmless.
-        // ⚠ HISTORY, so this is not "fixed" back and forth a third time: it was ON, the _v2 rename shipped it
-        // false, and it stayed false because in-headset it CRANED THE NECK -- having passed every position
-        // test first. That is the precedent that makes a corpus number alone insufficient here. It is being
-        // re-enabled now because the head CCD's drag on a tracked chest was separately root-caused and fixed
-        // (ReassertTrackedChest, 0.402 -> 0.125 deg per deg of gaze), which is the most likely cause of the
-        // craning. If the neck cranes again in a headset, THAT is the finding -- turn this off and say so,
-        // rather than compensating for it somewhere downstream.
-        // Key bumped _v2 -> _v3 because a value-only change cannot reach installs that already ran the build
-        // which pinned false on disk -- exactly why FBIKSpineAnatomicalRom above is _v3.
-        public static BasisSettingsBinding<bool> FBIKChestIKTarget = new("fbikchestiktarget_v3", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<bool> FBIKLegSwivelSmoothing = new("fbiklegswivelsmoothing", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<bool> FBIKTrackerBendNormal = new("fbiktrackerbendnormal", new BasisPlatformDefault<bool>(true));
 
         public static BasisSettingsBinding<bool> FBIKBodyFit = new("fbikbodyfit", new BasisPlatformDefault<bool>(true));
 
@@ -1618,50 +1938,19 @@ namespace Basis.BasisUI
         // in a Burst job overlapping Simulate, instead of evaluating the Animator on the main thread.
         // Only engages on avatars wearing the stock controller; custom animators keep the Animator path.
         public static BasisSettingsBinding<bool> FBIKJobLocomotion = new("fbikjoblocomotion", new BasisPlatformDefault<bool>(true));
-        public static BasisSettingsBinding<float> FBIKBodyFitMaxDeviation = new("fbikbodyfitmaxdeviation", new BasisPlatformDefault<float>(Basis.IK.BasisBodyFitCore.DefaultMaxDeviation));
+        public static BasisSettingsBinding<float> FBIKBodyFitMaxDeviation = new("fbikbodyfitmaxdeviation_v3", new BasisPlatformDefault<float>(Basis.IK.BasisBodyFitCore.DefaultMaxDeviation));
 
-        // Cervical lordosis pitch coupling: when AnatCervicalLordosis is on, the base 5° forward
-        // bend gets extra angle proportional to head pitch-down. 0 = constant 5°; positive = more
-        // bend when looking at the floor, less (down to zero) when looking up.
-        public static BasisSettingsBinding<float> FBIKLordosisPitchGainDeg = new("fbiklordosispitchgaindeg", new BasisPlatformDefault<float>(8f));
-        // Cervical lordosis shaping (see ApplyCervicalLordosis): neutral-pose base bend + neck/upperChest
-        // split, head pitch clamp, and the extreme-look window that drives extra spine roll plus
-        // hips/chest counter-translation. Horizontal/Down maxima are in meters. Only used when
-        // Cervical Lordosis (Anatomy) is on.
-        public static BasisSettingsBinding<float> FBIKLordosisBaseDeg = new("fbiklordosisbasedeg", new BasisPlatformDefault<float>(5f));
-        public static BasisSettingsBinding<float> FBIKLordosisNeckShare = new("fbiklordosisneckshare", new BasisPlatformDefault<float>(0.65f));
-        public static BasisSettingsBinding<float> FBIKLordosisMaxHeadPitchDeg = new("fbiklordosismaxheadpitchdeg", new BasisPlatformDefault<float>(80f));
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeStartDeg = new("fbiklordosisextremestartdeg", new BasisPlatformDefault<float>(50f));
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeFullDeg = new("fbiklordosisextremefulldeg", new BasisPlatformDefault<float>(80f));
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeRollForwardMaxDeg = new("fbiklordosisextremerollforwardmaxdeg", new BasisPlatformDefault<float>(10f));
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeRollBackwardMaxDeg = new("fbiklordosisextremerollbackwardmaxdeg", new BasisPlatformDefault<float>(4f));
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeHipsHorizontalMax = new("fbiklordosisextremehipshorizontalmax", new BasisPlatformDefault<float>(0.025f));
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeChestHorizontalMax = new("fbiklordosisextremechesthorizontalmax", new BasisPlatformDefault<float>(0.04f));
-        // The look-UP half of the pair above. A deep look-down sits the whole body back; a deep look-up is an
-        // ARCH, and in an arch the pelvis leads and the sternum stays over or behind it -- so the chest gets a
-        // much smaller number than the hips here, where on the look-down side it gets a larger one. Mirroring
-        // the look-down values put the chest 4 cm in front of the hips' 2.5 cm, i.e. out in front of the body.
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeHipsHorizontalLookUp = new("fbiklordosisextremehipshorizontallookup", new BasisPlatformDefault<float>(0.025f));
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeChestHorizontalLookUp = new("fbiklordosisextremechesthorizontallookup", new BasisPlatformDefault<float>(0.010f));
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeHipsDownMax = new("fbiklordosisextremehipsdownmax", new BasisPlatformDefault<float>(0.015f));
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeChestDownMax = new("fbiklordosisextremechestdownmax", new BasisPlatformDefault<float>(0.025f));
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeHipsDownLookUp = new("fbiklordosisextremehipsdownlookup", new BasisPlatformDefault<float>(0.0005f));
-        public static BasisSettingsBinding<float> FBIKLordosisExtremeChestDownLookUp = new("fbiklordosisextremechestdownlookup", new BasisPlatformDefault<float>(0.001f));
-
-        // Arm vs height ratio (arm-distance IK mode): when enabled, the player's arm span is
-        // derived from eye height * ratio instead of the T-pose measurement, so reach can be
-        // dialed in per avatar (fixes "stubby arms"). Ratio is arm span / eye height (~1.0).
-        public static BasisSettingsBinding<bool> FBIKArmHeightRatioEnabled = new("fbikarmheightratioenabled", new BasisPlatformDefault<bool>(false));
-        public static BasisSettingsBinding<float> FBIKArmHeightRatio = new("fbikarmheightratio", new BasisPlatformDefault<float>(1.05f));
+        // The player's arm span is always estimated from eye height with this ratio; it is never measured,
+        // since a T-pose reading depends on straight, level arms that nothing can verify without elbow
+        // trackers. Half the hand-to-hand span / eye height, so span = eye height * 2 * ratio.
+        // Range in BasisCalibrationMath.ArmRatioMin/Max.
+        public static BasisSettingsBinding<float> ArmRatio = new("armratio", new BasisPlatformDefault<float>(BasisCalibrationMath.DefaultArmRatio));
 
         // Desktop only. The head pitches about the base of the neck, so looking down carries the eye FORWARD --
         // the swing an HMD makes for free, which desktop used to pin away. Strength 1 = the avatar's own
         // neck->eye geometry; lower it if the camera travel feels like too much.
         public static BasisSettingsBinding<bool> DesktopHeadSwingEnabled = new("desktopheadswingenabled", new BasisPlatformDefault<bool>(true));
         public static BasisSettingsBinding<float> DesktopHeadSwingStrength = new("desktopheadswingstrength", new BasisPlatformDefault<float>(1f));
-        // Looking up is not the mirror of looking down: the thoracic spine takes most of it, so the skull does
-        // not slide back over the shoulders anything like as far as the raw neck geometry claims.
-        public static BasisSettingsBinding<float> DesktopHeadSwingBackward = new("desktopheadswingbackward", new BasisPlatformDefault<float>(0.35f));
 
         // ---------------- VIRTUAL SPINE (no torso tracker) ----------------
         // Per-axis cascade fractions of head-relative pitch/roll that the synthesized chest and
@@ -1689,14 +1978,24 @@ namespace Basis.BasisUI
         // was removed in favor of a hard-coded counterbalance/pendulum model in the virtual spine
         // driver — see BasisLocalVirtualSpineDriver.ComputeRealisticHipsXZ.)
         // How much of the gaze-induced eye swing is removed before the pelvis stance leash sees it. The leash
-        // estimates WHERE THE USER IS STANDING and tracks the eye, which is the only yaw-invariant point -- but
-        // the eye is not PITCH-invariant: a head pitches about the base of the neck, so a look-up carries the
-        // HMD ~8 cm backward and a look-down carries it forward, with the feet planted. The leash follows fast
-        // enough to adopt that in about a frame, so the pelvis rode the gaze and walked out from under the
-        // player. 1 = remove the whole modelled swing and leash only real travel; 0 = the old behaviour.
-        // Uses DesktopHeadSwingBackward for the look-up share, so the VR and desktop halves of the same model
-        // cannot drift apart. If a deep look-DOWN starts feeling different, this is the number to turn down.
+        // estimates WHERE THE USER IS STANDING and it tracks the HMD -- but the HMD is not a body-fixed point
+        // in EITHER axis, because the head swings about the base of the neck and the HMD sits a hand's width
+        // in front of that pivot. A look-up carries it ~8 cm backward and a look-down forward; a head TURN
+        // sweeps it sideways through a ~9 cm arc. The leash follows fast enough to adopt all of that in about
+        // a frame, with the feet planted, so the pelvis rode the gaze and walked out from under the player --
+        // sideways as "the hips jut out left and right", forward/back as a pelvis that wanders on a glance.
+        //
+        // This removes both halves, and it must remove both halves of each: the PITCH swing is modelled
+        // (BasisDesktopEye.HeadSwingBackward supplies the desktop look-up share), while the YAW arc is cancelled
+        // exactly -- the reference is carried back onto
+        // the neck, the pivot the head actually turns about, and the pelvis's own anchor arm is re-measured
+        // from that same pivot so the two cancel algebraically at any yaw. Both ends move together on this
+        // one number, which is why it is one number. 1 = leash only real travel; 0 = the old behaviour.
+        // If a deep look-DOWN starts feeling different, this is the number to turn down.
         public static BasisSettingsBinding<float> VSpineGazeSwingRemoval = new("vspinegazeswingremoval", new BasisPlatformDefault<float>(1f));
+        // Learn the arm the HMD really nods on instead of trusting the avatar's authored eye-to-head
+        // offset, which is a rendering offset and has no reason to match the wearer's neck.
+        public static BasisSettingsBinding<bool> VSpineNodPivotEstimate = new("vspinenodpivotestimate", new BasisPlatformDefault<bool>(true));
         public static BasisSettingsBinding<float> VSpineHipsForwardBias = new("vspinehipsforwardbias_v2", new BasisPlatformDefault<float>(0f));
 
         // Spine compression: the synthesized hips Y is neck - rigid spine length, so lowering the head
@@ -1726,18 +2025,21 @@ namespace Basis.BasisUI
         // The two knobs above are consulted ONLY when this is off.
         public static BasisSettingsBinding<bool> VSpinePostureModel = new("vspineposturemodel", new BasisPlatformDefault<bool>(true));
 
-        // Torso yaw "play": degrees the head can turn before the synthesized chest/spine/hips begin
-        // following. The torso holds inside this cone, catches up once the head leaves it, then the
-        // cone re-centers when the head stops. 0 = follow immediately (legacy behavior).
-        public static BasisSettingsBinding<float> VSpineTorsoYawDeadzoneDeg = new("vspinetorsoyawdeadzonedeg", new BasisPlatformDefault<float>(45f));
+        // Torso yaw "play": the hard limit. Past this many degrees of head turn the synthesized
+        // chest/spine/hips are dragged rigidly so they stay exactly this far behind the head.
+        // Applies to desktop and VR alike. 0 = torso follows the head immediately.
+        public static BasisSettingsBinding<float> VSpineTorsoYawDeadzoneDeg = new("vspinetorsoyawdeadzonedeg", new BasisPlatformDefault<float>(50f));
 
-        // How quickly the torso eases into/out of following once it leaves the deadzone cone (slerp
-        // dt scaling, like the rotation speeds). Lower = softer blend, higher = snappier.
+        // Torso yaw soft zone: past this many degrees (but before the hard limit above) the torso starts
+        // easing toward the head, settling this far behind it. Set it at or above the hard limit to disable.
+        public static BasisSettingsBinding<float> VSpineTorsoYawSoftZoneDeg = new("vspinetorsoyawsoftzonedeg", new BasisPlatformDefault<float>(35f));
+
+        // How quickly the torso eases inside the soft band (same speed scale as the rotation speeds).
+        public static BasisSettingsBinding<float> VSpineTorsoYawSoftFollowSpeed = new("vspinetorsoyawsoftfollowspeed", new BasisPlatformDefault<float>(3f));
+
+        // How quickly the torso eases back to face the head while locomoting (slerp dt scaling, like
+        // the rotation speeds). Lower = softer, higher = snappier.
         public static BasisSettingsBinding<float> VSpineTorsoYawBlendSpeed = new("vspinetorsoyawblendspeed", new BasisPlatformDefault<float>(8f));
-
-        // Off forces the yaw deadzone to 0 in VR (torso follows immediately); on uses the configured
-        // VSpineTorsoYawDeadzoneDeg cone in VR too. Desktop always uses the configured value.
-        public static BasisSettingsBinding<bool> VSpineTorsoYawPlayInVR = new("vspinetorsoyawplayinvr", new BasisPlatformDefault<bool>(false));
 
 
         // ---------------- TRACKER PAIRING (virtual midpoint) ----------------
@@ -1753,6 +2055,12 @@ namespace Basis.BasisUI
         // ("vive_tracker_waist", ...). Off by default: most people never set those roles (or
         // leave stale ones), and a wrong announced role is forced with no geometric check.
         public static BasisSettingsBinding<bool> TrustSteamVRRoles = new("trackerlinking_truststeamvrroles", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> SteamVRNewestSdk = new("steamvr_newestsdk", new BasisPlatformDefault<bool>(false));
+        // Drop the trackers hand-tracking software publishes (HANDL, VRLINKQ_Hand_Left, ...) from
+        // full-body calibration — see BasisIgnoredCalibrationTrackers. Off by default: the match is
+        // on device name alone, so a real body tracker that happens to share one of those names
+        // would silently stop calibrating with no way to tell why.
+        public static BasisSettingsBinding<bool> IgnoreHandTrackingDevices = new("trackerlinking_ignorehandtracking", new BasisPlatformDefault<bool>(false));
         // Confidence falloff for a tracker that's spiking relative to its own
         // recent baseline. weight = 1 / (1 + max(surprise - 1, 0)^2 * penalty).
         // Higher = more aggressive shift to the steadier half on a glitch.
@@ -1799,15 +2107,16 @@ namespace Basis.BasisUI
             other = true,
             windows = false,
         });
-        public static BasisSettingsBinding<bool> NPHoverMenuOnly = new("np_hovermenuonly", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> NPHoverMenuOnly = new("np_hovermenuonly_v2", new BasisPlatformDefault<bool>(true));
         public static BasisSettingsBinding<float> NPSize = new("np_size", new BasisPlatformDefault<float>(1f));
         public static BasisSettingsBinding<float> NPTransparency = new("np_transparency", new BasisPlatformDefault<float>(0.45f));
+        public static BasisSettingsBinding<float> NPSelectDistance = new("np_selectdistance", new BasisPlatformDefault<float>(5f));
         public static BasisSettingsBinding<float> ChatSize = new("chat_size", new BasisPlatformDefault<float>(1.5f));
 
         // ---------------- ADMIN ----------------
         public static BasisSettingsBinding<bool> AdminAutoRefreshPlayerList = new("admin_autorefresh_playerlist", new BasisPlatformDefault<bool>(true));
 
-        public static BasisSettingsBinding<bool> ShoutShowOnMenuBar = new("admin_shout_on_menubar", new BasisPlatformDefault<bool>(false));
+        public static BasisSettingsBinding<bool> AnnounceShowOnMenuBar = new("admin_announce_on_menubar", new BasisPlatformDefault<bool>(false));
 
         // Limiter
         public static BasisSettingsBinding<float> LimitThreshold = new("limitthreshold", new BasisPlatformDefault<float>(0.95f)); // pre-clip
@@ -1870,6 +2179,65 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<bool> UseMirrorQualityOverride = new("usemirrorqualityoverride", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<string> MirrorQuality = new("mirrorquality", new BasisPlatformDefault<string>("2048"));
 
+        // Everything below was hardcoded behind #if UNITY_ANDROID. It is the mobile mirror budget:
+        // cheaper defaults on a tile GPU, every one of them user changeable, and "Auto" always means
+        // whatever the mirror itself was authored with.
+        public static BasisSettingsBinding<float> MirrorLodBias = new("mirrorlodbias", new BasisPlatformDefault<float>
+        {
+            windows = 1f,
+            android = 0.75f,
+            ios = 0.75f,
+            linux = 1f,
+            other = 1f
+        });
+
+        public const string MirrorAuto = "Auto";
+
+        public static BasisSettingsBinding<string> MirrorResolutionCap = new("mirrorresolutioncap", new BasisPlatformDefault<string>
+        {
+            windows = MirrorAuto,
+            android = "768",
+            ios = "768",
+            linux = MirrorAuto,
+            other = MirrorAuto
+        });
+
+        public static BasisSettingsBinding<string> MirrorDepthBits = new("mirrordepthbits", new BasisPlatformDefault<string>
+        {
+            windows = MirrorAuto,
+            android = "16",
+            ios = "16",
+            linux = MirrorAuto,
+            other = MirrorAuto
+        });
+
+        public static BasisSettingsBinding<string> MirrorMsaaFloor = new("mirrormsaafloor", new BasisPlatformDefault<string>
+        {
+            windows = MirrorAuto,
+            android = "4",
+            ios = "4",
+            linux = MirrorAuto,
+            other = MirrorAuto
+        });
+
+        public static BasisSettingsBinding<bool> MirrorDepthPrecisionGuard = new("mirrordepthprecisionguard", new BasisPlatformDefault<bool>
+        {
+            windows = false,
+            android = true,
+            ios = true,
+            linux = false,
+            other = false
+        });
+
+        public static BasisSettingsBinding<bool> MirrorDistanceRateTiers = new("mirrordistanceratetiers", new BasisPlatformDefault<bool>
+        {
+            windows = false,
+            android = true,
+            ios = true,
+            linux = false,
+            other = false
+        });
+
         // ---------------- CAMERA CLIP OVERRIDE ----------------
         public static BasisSettingsBinding<bool> UseCameraClipOverride = new("usecameraclipoverride", new BasisPlatformDefault<bool>(false));
         public static BasisSettingsBinding<float> CameraClipNear = new("cameraclipnear", new BasisPlatformDefault<float>(0.01f));
@@ -1886,7 +2254,20 @@ namespace Basis.BasisUI
         /// We’ll initialize the language settings elsewhere.
         /// see <see cref="BasisLocalization.Initialize"/>
         /// </summary>
-        public static BasisSettingsBinding<string> Language = new("language", new BasisPlatformDefault<string>(string.Empty));
+        public static BasisSettingsBinding<string> Language = new("basislanguage", new BasisPlatformDefault<string>(string.Empty));
+
+        private static void ApplyContactSettings()
+        {
+            Basis.Scripts.Contacts.BasisContactSystem.ContactsFromOthers = ContactsFromOthers.RawValue;
+            Basis.Scripts.Contacts.BasisBodyHaptics.FromOthers = BodyHapticsFromOthers.RawValue;
+            Basis.Scripts.Contacts.BasisBodyHaptics.FromSelf = BodyHapticsFromSelf.RawValue;
+            Basis.Scripts.Contacts.BasisBodyHaptics.IntensityCap = BodyHapticsIntensity.RawValue;
+            Basis.Scripts.Contacts.BasisBodyHaptics.SetEnabled(BodyHaptics.RawValue);
+        }
+
+        private static void ContactSettingChanged(bool value) => ApplyContactSettings();
+
+        private static void ContactIntensityChanged(float value) => ApplyContactSettings();
 
         public static void LoadAll()
         {
@@ -1906,6 +2287,7 @@ namespace Basis.BasisUI
             SoundGrab.LoadBindingValue();
             SoundChat.LoadBindingValue();
             SoundMicrophone.LoadBindingValue();
+            SoundMicrophonePushToTalk.LoadBindingValue();
             SoundCamera.LoadBindingValue();
 
             MicrophoneVolume.LoadBindingValue();
@@ -1919,6 +2301,8 @@ namespace Basis.BasisUI
             DisableDirectConnections.LoadBindingValue();
             MicStartBehavior.LoadBindingValue();
             MicMuteBehavior.LoadBindingValue();
+            TalkToNoOne.LoadBindingValue();
+            ShoutMode.LoadBindingValue();
             UseAutomaticGain.LoadBindingValue();
             DenoiseMakeupDb.LoadBindingValue();
             DenoiseWet.LoadBindingValue();
@@ -1956,6 +2340,8 @@ namespace Basis.BasisUI
             SmoothTurnSpeed.LoadBindingValue();
             ScrollSpeed.LoadBindingValue();
             DesktopInputInVR.LoadBindingValue();
+            MovementSettle.LoadBindingValue();
+            MovementSettleTime.LoadBindingValue();
 
             // Avatar / IK / Body
             SelectedHeight.LoadBindingValue();
@@ -1981,21 +2367,27 @@ namespace Basis.BasisUI
             PoseLOD.LoadBindingValue();
             SelectedBone.LoadBindingValue();
             IKMode.LoadBindingValue();
-            IKLockMode.LoadBindingValue();
             CalibrationMirror.LoadBindingValue();
-            EnableArmToHeightBlend.LoadBindingValue();
-            ArmToHeightBlend.LoadBindingValue();
             SavedPlayerEyeHeight.LoadBindingValue();
-            SavedPlayerArmSpan.LoadBindingValue();
             AutoScaleEstimateEnabled.LoadBindingValue();
             ContinuousBodyMeasurement.LoadBindingValue();
+            RemeasureHeightOnCalibration.LoadBindingValue();
             StatedBodyHeight.LoadBindingValue();
             SitStand.LoadBindingValue();
             EnableFBT.LoadBindingValue();
+            RememberFullBodyCalibration.LoadBindingValue();
             TrackerVisuals.LoadBindingValue();
             EnableOSC.LoadBindingValue();
             EnableFaceTracking.LoadBindingValue();
             EnableEyeTracking.LoadBindingValue();
+            AutoDetectFaceTracking.LoadBindingValue();
+            AutoDetectEyeTracking.LoadBindingValue();
+            IdleFaceExpressions.LoadBindingValue();
+            EyeMaxLookAngleOverride.LoadBindingValue();
+            EyeMaxLookAngleOverrideDegrees.LoadBindingValue();
+            ApplyEyeMaxLookAngleOverride();
+            EyeMaxLookAngleOverride.OnChanged += _ => ApplyEyeMaxLookAngleOverride();
+            EyeMaxLookAngleOverrideDegrees.OnChanged += _ => ApplyEyeMaxLookAngleOverride();
             EyeTrackingPreferOsc.LoadBindingValue();
             FootIKEnabled.LoadBindingValue();
             DisableAnimationsInFBT.LoadBindingValue();
@@ -2010,32 +2402,136 @@ namespace Basis.BasisUI
             PlayspaceMoverFlip.LoadBindingValue();
             PlayspaceMoverFlipAngle.LoadBindingValue();
             PlayspaceMoverFlipAxis.LoadBindingValue();
+            PlayspaceGizmos.LoadBindingValue();
+            PlayspaceGizmoBoundary.LoadBindingValue();
+            PlayspaceGizmoOrigin.LoadBindingValue();
+            PlayspaceGizmoOffset.LoadBindingValue();
+            PlayspaceGizmoHands.LoadBindingValue();
+            PlayspaceGizmoReadouts.LoadBindingValue();
             EnableScriptedPlayerInput.LoadBindingValue();
 
             // Rendering / Graphics
             QualityLevel.LoadBindingValue();
             ShadowQuality.LoadBindingValue();
             HDRSupport.LoadBindingValue();
+            OpaqueDownsampling.LoadBindingValue();
             Antialiasing.LoadBindingValue();
+            UpscalerQuality.LoadBindingValue();
+            UpscalerSharpness.LoadBindingValue();
+            DlssModel.LoadBindingValue();
             DevVariableRateShading.LoadBindingValue();
+            DevGenericInputNames.LoadBindingValue();
             DevVariableRateShadingDesktop.LoadBindingValue();
+            DevGiDebugView.LoadBindingValue();
             VrsFovealInnerRadius.LoadBindingValue();
             VrsFovealOuterRadius.LoadBindingValue();
+            VrsContentAdaptive.LoadBindingValue();
+            GazeFoveateReflections.LoadBindingValue();
+            GazeFoveateFog.LoadBindingValue();
+            GazeFoveateGI.LoadBindingValue();
+            GazeFoveateRayTracedGI.LoadBindingValue();
             UseBloomOverride.LoadBindingValue();
             BloomIntensity.LoadBindingValue();
             UseVolumetricFogOverride.LoadBindingValue();
             VolumetricFogDensity.LoadBindingValue();
             VolumetricFogBakedAPV.LoadBindingValue();
+            VolumetricFogResolution.LoadBindingValue();
+            VolumetricFogMaxSteps.LoadBindingValue();
+            VolumetricFogBlurIterations.LoadBindingValue();
+            VolumetricFogTemporal.LoadBindingValue();
+            VolumetricFogFroxels.LoadBindingValue();
+            VolumetricFogAnalyticDepth.LoadBindingValue();
+            VolumetricFogScaleSteps.LoadBindingValue();
+            VolumetricFogSunTrims.LoadBindingValue();
+            VolumetricFogFroxelGrid.LoadBindingValue();
+            UseMotionBlurOverride.LoadBindingValue();
+            MotionBlurIntensity.LoadBindingValue();
+            MotionBlurClamp.LoadBindingValue();
+            MotionBlurQuality.LoadBindingValue();
+            MotionBlurMode.LoadBindingValue();
+            UseGlobalIllumination.LoadBindingValue();
+            GlobalIlluminationSolution.LoadBindingValue();
+            GlobalIlluminationMode.LoadBindingValue();
+            GlobalIlluminationSkinnedMeshes.LoadBindingValue();
+            GlobalIlluminationQuality.LoadBindingValue();
+            GlobalIlluminationResolution.LoadBindingValue();
+            GlobalIlluminationFallback.LoadBindingValue();
+            GlobalIlluminationPathTracerBackend.LoadBindingValue();
+            GlobalIlluminationPathTracerGpu.LoadBindingValue();
+            GlobalIlluminationPathTracerInProcess.LoadBindingValue();
+            GlobalIlluminationPathTracerRays.LoadBindingValue();
+            GlobalIlluminationPathTracerAvatarRays.LoadBindingValue();
+            GlobalIlluminationIgnoreBakedEmission.LoadBindingValue();
+            GlobalIlluminationLightmappedReceive.LoadBindingValue();
+            GlobalIlluminationIntensity.LoadBindingValue();
+            GlobalIlluminationSaturation.LoadBindingValue();
+            GlobalIlluminationObscurance.LoadBindingValue();
+            GlobalIlluminationRayLength.LoadBindingValue();
+            GlobalIlluminationCascadeOverride.LoadBindingValue();
+            GlobalIlluminationCascadeCount.LoadBindingValue();
+            GlobalIlluminationCascadeSpacing.LoadBindingValue();
+            GlobalIlluminationCascadeSteps.LoadBindingValue();
+            GlobalIlluminationCascadeMergeFix.LoadBindingValue();
+            GlobalIlluminationWorldSpace.LoadBindingValue();
+            GlobalIlluminationWorldLevels.LoadBindingValue();
+            GlobalIlluminationWorldVoxelSize.LoadBindingValue();
+            GlobalIlluminationTemporalResponse.LoadBindingValue();
+            GlobalIlluminationTemporalFilter.LoadBindingValue();
+            GlobalIlluminationWideBlur.LoadBindingValue();
+            GlobalIlluminationAlternateEyes.LoadBindingValue();
+            GlobalIlluminationWorldReflections.LoadBindingValue();
+            GlobalIlluminationRayReuse.LoadBindingValue();
+            GlobalIlluminationEmitters.LoadBindingValue();
+            GlobalIlluminationEmitterIntensity.LoadBindingValue();
+            GlobalIlluminationReflectionProbes.LoadBindingValue();
+            GlobalIlluminationMirrors.LoadBindingValue();
+            GlobalIlluminationSpecular.LoadBindingValue();
+            ReflectionsSolution.LoadBindingValue();
+            ReflectionsMode.LoadBindingValue();
+            GlobalIlluminationSpecularIntensity.LoadBindingValue();
+            GlobalIlluminationSpecularMaxRoughness.LoadBindingValue();
+            GlobalIlluminationSpecularRayLength.LoadBindingValue();
+            GlobalIlluminationSpecularFadeDistance.LoadBindingValue();
+            GlobalIlluminationLayers.LoadBindingValue();
+            GlobalIlluminationObscuranceRadius.LoadBindingValue();
+            GlobalIlluminationFadeDistance.LoadBindingValue();
+            GlobalIlluminationNormalBias.LoadBindingValue();
+            GlobalIlluminationDistanceBias.LoadBindingValue();
+            GlobalIlluminationBounceThreshold.LoadBindingValue();
+            GlobalIlluminationFireflyClamp.LoadBindingValue();
+
+            UseRayTracedAmbientOcclusion.LoadBindingValue();
+            AmbientOcclusionSolution.LoadBindingValue();
+            RayTracedAmbientOcclusionMode.LoadBindingValue();
+            RayTracedAmbientOcclusionQuality.LoadBindingValue();
+            RayTracedAmbientOcclusionIntensity.LoadBindingValue();
+            RayTracedAmbientOcclusionRadius.LoadBindingValue();
+            RayTracedAmbientOcclusionLayers.LoadBindingValue();
+            RayTracedAmbientOcclusionSkinnedMeshes.LoadBindingValue();
+            RayTracedAmbientOcclusionNormalBias.LoadBindingValue();
+            RayTracedAmbientOcclusionDistanceBias.LoadBindingValue();
+            RayTracedAmbientOcclusionFalloff.LoadBindingValue();
+            RayTracedAmbientOcclusionPower.LoadBindingValue();
+            RayTracedAmbientOcclusionFadeStart.LoadBindingValue();
+            RayTracedAmbientOcclusionFadeEnd.LoadBindingValue();
+            RayTracedAmbientOcclusionSpecularRelief.LoadBindingValue();
+            RayTracedAmbientOcclusionDirectStrength.LoadBindingValue();
+            RayTracedAmbientOcclusionDenoise.LoadBindingValue();
+            RayTracedAmbientOcclusionOtherCameras.LoadBindingValue();
+            RayTracedAmbientOcclusionApply.LoadBindingValue();
+            DevRtaoDebugView.LoadBindingValue();
+            DevRtaoDebugStage.LoadBindingValue();
             //UseRealtimeReflectionProbes.LoadBindingValue();
             //RealtimeReflectionProbeRate.LoadBindingValue();
             ShowGizmos.LoadBindingValue();
-            GizmoSkeletonLines.LoadBindingValue();
             GizmoCalibrationSpheres.LoadBindingValue();
             GizmoJiggleVisuals.LoadBindingValue();
+            GizmoAvatarProxy.LoadBindingValue();
             TrackerGizmos.LoadBindingValue();
             LinkedTrackerLines.LoadBindingValue();
             GizmoEyeGaze.LoadBindingValue();
             GizmoIKColliders.LoadBindingValue();
+            Basis.Scripts.Debugging.BasisIKSolveGizmoStages.LoadAll();
             GizmoPointerRay.LoadBindingValue();
             GizmoHintOffsets.LoadBindingValue();
             GizmoFootPlacement.LoadBindingValue();
@@ -2054,6 +2550,8 @@ namespace Basis.BasisUI
             GizmoNetworkPlayersBandwidth.LoadBindingValue();
             GizmoNetworkAdditionalInfo.LoadBindingValue();
             GizmoLabels.LoadBindingValue();
+            GizmoDrawOnTop.LoadBindingValue();
+            GizmoRenderInAllCameras.LoadBindingValue();
             EnableStatistics.LoadBindingValue();
             ShowVoiceRange.LoadBindingValue();
             AvatarDataDebugEnabled.LoadBindingValue();
@@ -2064,6 +2562,12 @@ namespace Basis.BasisUI
             DevShowCalibrationDebug.LoadBindingValue();
             DevAlwaysShowCalibration.LoadBindingValue();
             DumpCalibrationCsv.LoadBindingValue();
+            SpawnAnchorHandles.LoadBindingValue();
+            SpawnAnchorSeatOnSurface.LoadBindingValue();
+            SpawnAnchorPositionSnap.LoadBindingValue();
+            SpawnAnchorPositionSnapSize.LoadBindingValue();
+            SpawnAnchorRotationSnap.LoadBindingValue();
+            SpawnAnchorRotationSnapDegrees.LoadBindingValue();
             DisableLogging.LoadBindingValue();
             BasisDebug.LoggingDisabled = DisableLogging.RawValue;
             DisableLogging.OnChanged += value => BasisDebug.LoggingDisabled = value;
@@ -2081,7 +2585,14 @@ namespace Basis.BasisUI
             ShaderBlocklistPatterns.OnChanged += BasisShaderFallback.SetBlocklist;
             EnableGraphicsStatePrewarm.LoadBindingValue();
             BasisGraphicsStatePrewarm.Enabled = EnableGraphicsStatePrewarm.RawValue;
-            EnableGraphicsStatePrewarm.OnChanged += value => BasisGraphicsStatePrewarm.Enabled = value;
+            BasisGraphicsStateWarmPump.Apply(EnableGraphicsStatePrewarm.RawValue);
+            EnableGraphicsStatePrewarm.OnChanged += value => { BasisGraphicsStatePrewarm.Enabled = value; BasisGraphicsStateWarmPump.Apply(value); };
+            EnableStagedAvatarReveal.LoadBindingValue();
+            Basis.Scripts.Rendering.BasisAvatarPsoReveal.Apply(EnableStagedAvatarReveal.RawValue);
+            EnableStagedAvatarReveal.OnChanged += Basis.Scripts.Rendering.BasisAvatarPsoReveal.Apply;
+            PsoCacheSizeMb.LoadBindingValue();
+            BasisGraphicsStatePrewarm.MaxCacheBytes = (long)(PsoCacheSizeMb.RawValue * 1024f * 1024f);
+            PsoCacheSizeMb.OnChanged += value => BasisGraphicsStatePrewarm.MaxCacheBytes = (long)(value * 1024f * 1024f);
             ContentPoliceLogging.LoadBindingValue();
             ContentPoliceControl.VerboseLogging = ContentPoliceLogging.RawValue;
             ContentPoliceLogging.OnChanged += value => ContentPoliceControl.VerboseLogging = value;
@@ -2091,13 +2602,6 @@ namespace Basis.BasisUI
             DebugLogLevelFilter.LoadBindingValue();
             ApplyDebugLogLevelFilter(DebugLogLevelFilter.RawValue);
             DebugLogLevelFilter.OnChanged += ApplyDebugLogLevelFilter;
-            EnableStreamingMeta.LoadBindingValue();
-            StreamingMetaPort.LoadBindingValue();
-            // Bindings are now populated from disk. The streaming runtime bootstraps at
-            // AfterSceneLoad — before this runs — so its initial read saw the default (off),
-            // and LoadBindingValue does not fire OnChanged. Re-apply so the listener comes up
-            // on startup when the user already had it enabled, not only after a manual toggle.
-            BasisStreamingMetaRuntime.ApplyFromSettings();
             MemoryAllocation.LoadBindingValue();
             AvatarRangeIndicator.LoadBindingValue();
             HearingRangeIndicator.LoadBindingValue();
@@ -2113,10 +2617,17 @@ namespace Basis.BasisUI
             DynamicResolutionTargetFrameRate.LoadBindingValue();
             VSync.LoadBindingValue();
             VSyncCapFps.LoadBindingValue();
+            HeadsetRefreshRate.LoadBindingValue();
 
             // Mirror
             UseMirrorQualityOverride.LoadBindingValue();
             MirrorQuality.LoadBindingValue();
+            MirrorLodBias.LoadBindingValue();
+            MirrorResolutionCap.LoadBindingValue();
+            MirrorDepthBits.LoadBindingValue();
+            MirrorMsaaFloor.LoadBindingValue();
+            MirrorDepthPrecisionGuard.LoadBindingValue();
+            MirrorDistanceRateTiers.LoadBindingValue();
 
             // Camera Clip Override
             UseCameraClipOverride.LoadBindingValue();
@@ -2133,7 +2644,9 @@ namespace Basis.BasisUI
             UseAvatarSkinLod.LoadBindingValue();
             UseAvatarShadowLod.LoadBindingValue();
             UseAvatarVisibilityCull.LoadBindingValue();
+            ShowPerformanceBar.LoadBindingValue();
             UseGpuOcclusionCulling.LoadBindingValue();
+            Dx12Warning.LoadBindingValue();
             UseAvatarFarLod.LoadBindingValue();
             //AvatarFarLodDistance.LoadBindingValue();
             GlobalMeshLOD.LoadBindingValue();
@@ -2165,6 +2678,8 @@ namespace Basis.BasisUI
             JiggleColliderLodNearDistance.LoadBindingValue();
             JiggleColliderLodMidDistance.LoadBindingValue();
             JiggleColliderLodFarDistance.LoadBindingValue();
+            UseJiggleSimulationDistanceLod.LoadBindingValue();
+            JiggleSimulationLodDistance.LoadBindingValue();
             UsePerfLimitAnimators.LoadBindingValue();
             MaxPerfAnimators.LoadBindingValue();
             UsePerfLimitBones.LoadBindingValue();
@@ -2186,8 +2701,6 @@ namespace Basis.BasisUI
 
             // Networking
             AutoConnect.LoadBindingValue();
-            NetworkJitterBufferOverride.LoadBindingValue();
-            NetworkJitterBufferDepth.LoadBindingValue();
 
             // Device Swap Mode
             SwapMode.LoadBindingValue();
@@ -2201,13 +2714,25 @@ namespace Basis.BasisUI
 
             // Chat
             ChatDisabled.LoadBindingValue();
+            ChatMessageDuration.LoadBindingValue();
 
             // UI
             RememberMenuState.LoadBindingValue();
+            MenuTeleport.LoadBindingValue();
+            MenuTeleportDistance.LoadBindingValue();
             ShowDeveloperTab.LoadBindingValue();
+            ShowFrameTimeMs.LoadBindingValue();
             AvatarPreview.LoadBindingValue();
             AvatarPreviewMirror.LoadBindingValue();
-            CameraHud.LoadBindingValue();
+            AvatarPreviewFraming.LoadBindingValue();
+            AvatarPreviewPosition.LoadBindingValue();
+            AvatarPreviewRotation.LoadBindingValue();
+            AvatarPreviewMaxYaw.LoadBindingValue();
+            AvatarPreviewMaxPitch.LoadBindingValue();
+            AvatarPreviewSize.LoadBindingValue();
+            AvatarPreviewZoom.LoadBindingValue();
+            AvatarPreviewOffsetX.LoadBindingValue();
+            AvatarPreviewOffsetY.LoadBindingValue();
             LimitHandHeldCameraRate.LoadBindingValue();
             HandHeldCameraRenderHz.LoadBindingValue();
             LimitAvatarPreviewRate.LoadBindingValue();
@@ -2219,25 +2744,38 @@ namespace Basis.BasisUI
             MicrophoneIcon.LoadBindingValue();
             MicrophoneIconOffsetX.LoadBindingValue();
             MicrophoneIconOffsetY.LoadBindingValue();
-
-            // Photo metadata
-            PhotoMetadataTagging.LoadBindingValue();
-            PhotoEmbedCameraSettings.LoadBindingValue();
-            PhotoEmbedCaptureInfo.LoadBindingValue();
-            PhotoEmbedPhotographer.LoadBindingValue();
-            PhotoEmbedWorld.LoadBindingValue();
-            PhotoEmbedPersonDetails.LoadBindingValue();
+            MicrophoneIconLevelRing.LoadBindingValue();
 
             // Misc
             //FalseBinding.LoadBindingValue();
             //TrueBinding.LoadBindingValue();
             LimitThreshold.LoadBindingValue();
             LimitKnee.LoadBindingValue();
+            DepthOfFieldThreshold.LoadBindingValue();
+            LookAtPointerTriggerThreshold.LoadBindingValue();
+            FlyPitchTriggerThreshold.LoadBindingValue();
+            SnapInteractableThreshold.LoadBindingValue();
+            TriggerDownThreshold.LoadBindingValue();
+            TriggerDownJiggleThreshold.LoadBindingValue();
+            InteractableObject.LoadBindingValue();
+            InteractableObjectIsTriggered.LoadBindingValue();
+            InteractableObjectIsSecondaryTriggered.LoadBindingValue();
+
+            PlaySpaceTriggerThreshold.LoadBindingValue();
+            Calibrationtrigger.LoadBindingValue();
+            IsHoldDropTriggeredThreshold.LoadBindingValue();
+            triggerUpThreshold.LoadBindingValue();
             DisableSeats.LoadBindingValue();
             HideRemoteCameraPucks.LoadBindingValue();
             BasisNetworkPIPCameraDriver.SetHideRemoteCameraPucks(HideRemoteCameraPucks.RawValue);
             HideRemoteCameraPucks.OnChanged += BasisNetworkPIPCameraDriver.SetHideRemoteCameraPucks;
             DisablePropPickup.LoadBindingValue();
+            ExternalLinkRequests.LoadBindingValue();
+            AllowUntrustedScriptPermissions.LoadBindingValue();
+            ScriptModelTriangles.LoadBindingValue();
+            ScriptModelMemory.LoadBindingValue();
+            AllowUntrustedScriptPermissions.OnChanged -= BasisCilboxPermissions.UntrustedChanged;
+            AllowUntrustedScriptPermissions.OnChanged += BasisCilboxPermissions.UntrustedChanged;
             DisableVRAutoHold.LoadBindingValue();
             JiggleGrabInteractions.LoadBindingValue();
             Basis.Scripts.BasisSdk.Interactions.BasisJiggleGrabPermissions.MasterEnabled = JiggleGrabInteractions.RawValue;
@@ -2249,9 +2787,26 @@ namespace Basis.BasisUI
                     Basis.Scripts.BasisSdk.Interactions.BasisJiggleGrabDriver.ReleaseLocalGrabs();
                 }
             };
+            ContactsFromOthers.LoadBindingValue();
+            BodyHaptics.LoadBindingValue();
+            BodyHapticsFromOthers.LoadBindingValue();
+            BodyHapticsFromSelf.LoadBindingValue();
+            BodyHapticsIntensity.LoadBindingValue();
+            ApplyContactSettings();
+            ContactsFromOthers.OnChanged -= ContactSettingChanged;
+            ContactsFromOthers.OnChanged += ContactSettingChanged;
+            BodyHaptics.OnChanged -= ContactSettingChanged;
+            BodyHaptics.OnChanged += ContactSettingChanged;
+            BodyHapticsFromOthers.OnChanged -= ContactSettingChanged;
+            BodyHapticsFromOthers.OnChanged += ContactSettingChanged;
+            BodyHapticsFromSelf.OnChanged -= ContactSettingChanged;
+            BodyHapticsFromSelf.OnChanged += ContactSettingChanged;
+            BodyHapticsIntensity.OnChanged -= ContactIntensityChanged;
+            BodyHapticsIntensity.OnChanged += ContactIntensityChanged;
             UIHaptics.LoadBindingValue();
             UIClickPressThreshold.LoadBindingValue();
             UIClickReleaseThreshold.LoadBindingValue();
+            JoystickBindSweepSeconds.LoadBindingValue();
             DisableVRFingerTouch.LoadBindingValue();
             FingerTouchFinger.LoadBindingValue();
             FingerTouchHands.LoadBindingValue();
@@ -2279,7 +2834,6 @@ namespace Basis.BasisUI
             {
                 SmoothingGroupBindings group = FBIKSmoothingGroups[Index];
                 group.Preset.LoadBindingValue();
-                group.Custom.LoadBindingValue();
                 group.MinCutoff.LoadBindingValue();
                 group.Beta.LoadBindingValue();
                 group.Strength.LoadBindingValue();
@@ -2394,9 +2948,6 @@ namespace Basis.BasisUI
             FBIKLeftShoulderUseCalibration.LoadBindingValue();
             FBIKRightShoulderUseCalibration.LoadBindingValue();
 
-            // Global toggle
-            FBIKEuroAll.LoadBindingValue();
-
             // Calibration sphere scale (per bone)
             CalibSphereScaleHips.LoadBindingValue();
             CalibSphereScaleChest.LoadBindingValue();
@@ -2418,107 +2969,27 @@ namespace Basis.BasisUI
             FBIKCollisionsEnabled.LoadBindingValue();
             FBIKProtectElbow.LoadBindingValue();
             FBIKCollideTrackedElbow.LoadBindingValue();
-            FBIKWristAxialBound.LoadBindingValue();
-            FBIKElbowDrag.LoadBindingValue();
-            FBIKElbowDragHz.LoadBindingValue();
             FBIKChestRadius.LoadBindingValue();
             FBIKCollisionSkin.LoadBindingValue();
             FBIKHandRadius.LoadBindingValue();
             FBIKHandSkin.LoadBindingValue();
             FBIKShoulderSolveEnabled.LoadBindingValue();
-            FBIKShoulderShrug.LoadBindingValue();
-            FBIKShoulderRetraction.LoadBindingValue();
             FBIKShoulderElevation.LoadBindingValue();
             FBIKShoulderProtraction.LoadBindingValue();
-            FBIKMaxBendDeg.LoadBindingValue();
-            FBIKMaxChestDelta.LoadBindingValue();
-            FBIKButterflyKnees.LoadBindingValue();
-            FBIKButterflyKneeMaxOpenDeg.LoadBindingValue();
-            FBIKKneeFollowsFoot.LoadBindingValue();
-            FBIKKneeFootFollowUpright.LoadBindingValue();
-            FBIKKneeFootPoleHold.LoadBindingValue();
-            FBIKKneeFootPoleConditioning.LoadBindingValue();
-            FBIKTrackedKneeSwivelMinCutoffHz.LoadBindingValue();
-            FBIKTrackedKneeSwivelBeta.LoadBindingValue();
-            FBIKTrackedKneeSwivelDerivCutoffHz.LoadBindingValue();
-            FBIKShoulderCoupleRatio.LoadBindingValue();
-            FBIKShoulderMaxDeg.LoadBindingValue();
-            FBIKShoulderSlideStartDeg.LoadBindingValue();
-            FBIKShoulderSlideMaxDeg.LoadBindingValue();
-            FBIKShoulderSlideFraction.LoadBindingValue();
-            FBIKThoracicBendStiffen.LoadBindingValue();
-            FBIKSpineTautBandFrac.LoadBindingValue();
-            FBIKBendTwistCoupling.LoadBindingValue();
-            FBIKNeckGazeFollowMaxDeg.LoadBindingValue();
-            FBIKTrunkCounterbalanceMaxFrac.LoadBindingValue();
-            FBIKChestIkWeight.LoadBindingValue();
-            FBIKChestIkIterations.LoadBindingValue();
-            FBIKChestIkHeadRestoreSweeps.LoadBindingValue();
-            FBIKChestPosPullMaxDeg.LoadBindingValue();
-            FBIKChestPullMaxDist.LoadBindingValue();
-            FBIKChestFollowChestShare.LoadBindingValue();
-         //   FBIKNeuralPole.LoadBindingValue();
-            FBIKSpineAnatomicalRom.LoadBindingValue();
-            FBIKChestIKTarget.LoadBindingValue();
+            FBIKShoulderTrackerBlend.LoadBindingValue();
+            FBIKArmSwivelSmoothTime.LoadBindingValue();
+            FBIKArmSwivelMaxRate.LoadBindingValue();
+            FBIKElbowReachSoftness.LoadBindingValue();
+            FBIKKneeReachSoftness.LoadBindingValue();
             FBIKBodyFit.LoadBindingValue();
             FBIKJobLocomotion.LoadBindingValue();
             FBIKBodyFitMaxDeviation.LoadBindingValue();
-            FBIKSpineBendPitch.LoadBindingValue();
-            FBIKSpineBendYaw.LoadBindingValue();
-            FBIKSpineBendRoll.LoadBindingValue();
-            FBIKUpperChestBendPitch.LoadBindingValue();
-            FBIKUpperChestBendYaw.LoadBindingValue();
-            FBIKUpperChestBendRoll.LoadBindingValue();
-            FBIKHipHingeStartDeg.LoadBindingValue();
-            FBIKHipHingeMaxAddDeg.LoadBindingValue();
-            FBIKChestSpringHz.LoadBindingValue();
-            FBIKChestSpringDamping.LoadBindingValue();
-            FBIKSpineMaxForwardDeg.LoadBindingValue();
-            FBIKSpineMaxBackwardDeg.LoadBindingValue();
-            FBIKSpineMaxLateralDeg.LoadBindingValue();
-            FBIKSpineSquishBoost.LoadBindingValue();
-            FBIKSpineGazeFollow.LoadBindingValue();
-            FBIKNeckGazeFollow.LoadBindingValue();
             FBIKNeckExtensionDamp.LoadBindingValue();
+            FBIKNeckFlexionDamp.LoadBindingValue();
             FBIKMoveBodyBackWhenCrouching.LoadBindingValue();
-            FBIKTrunkCounterbalance.LoadBindingValue();
-            FBIKSwingSmoothRate.LoadBindingValue();
-            FBIKElbowSwingEnabled.LoadBindingValue();
-            FBIKSpineCCDRelax.LoadBindingValue();
-            FBIKNeckMaxConeDeg.LoadBindingValue();
-            FBIKSpineTwistKeep.LoadBindingValue();
-            FBIKSpineNeckTwistKeep.LoadBindingValue();
-            FBIKChestArmSwingFactor.LoadBindingValue();
-            FBIKChestArmSwingMaxDeg.LoadBindingValue();
-            FBIKLowerArmTwistFraction.LoadBindingValue();
-            FBIKUpperArmTwistFraction.LoadBindingValue();
-            FBIKArmHeightRatioEnabled.LoadBindingValue();
-            FBIKArmHeightRatio.LoadBindingValue();
+            ArmRatio.LoadBindingValue();
             DesktopHeadSwingEnabled.LoadBindingValue();
             DesktopHeadSwingStrength.LoadBindingValue();
-            DesktopHeadSwingBackward.LoadBindingValue();
-            FBIKAnatDifferentialStiffness.LoadBindingValue();
-            FBIKAnatShoulderSlide.LoadBindingValue();
-            FBIKAnatCervicalLordosis.LoadBindingValue();
-            FBIKAnatPelvicTwistRouting.LoadBindingValue();
-            FBIKLegSwivelSmoothing.LoadBindingValue();
-            FBIKTrackerBendNormal.LoadBindingValue();
-            FBIKLordosisPitchGainDeg.LoadBindingValue();
-            FBIKLordosisBaseDeg.LoadBindingValue();
-            FBIKLordosisNeckShare.LoadBindingValue();
-            FBIKLordosisMaxHeadPitchDeg.LoadBindingValue();
-            FBIKLordosisExtremeStartDeg.LoadBindingValue();
-            FBIKLordosisExtremeFullDeg.LoadBindingValue();
-            FBIKLordosisExtremeRollForwardMaxDeg.LoadBindingValue();
-            FBIKLordosisExtremeRollBackwardMaxDeg.LoadBindingValue();
-            FBIKLordosisExtremeHipsHorizontalMax.LoadBindingValue();
-            FBIKLordosisExtremeChestHorizontalMax.LoadBindingValue();
-            FBIKLordosisExtremeHipsHorizontalLookUp.LoadBindingValue();
-            FBIKLordosisExtremeChestHorizontalLookUp.LoadBindingValue();
-            FBIKLordosisExtremeHipsDownMax.LoadBindingValue();
-            FBIKLordosisExtremeChestDownMax.LoadBindingValue();
-            FBIKLordosisExtremeHipsDownLookUp.LoadBindingValue();
-            FBIKLordosisExtremeChestDownLookUp.LoadBindingValue();
             VSpineChestPitchFrac.LoadBindingValue();
             VSpineChestRollFrac.LoadBindingValue();
             VSpineSpinePitchFrac.LoadBindingValue();
@@ -2529,17 +3000,21 @@ namespace Basis.BasisUI
             VSpineHipsRotationSpeed.LoadBindingValue();
             VSpineHipsForwardBias.LoadBindingValue();
             VSpineGazeSwingRemoval.LoadBindingValue();
+            VSpineNodPivotEstimate.LoadBindingValue();
             VSpineHipsCompressionStrength.LoadBindingValue();
             VSpineHipsMaxDropMeters.LoadBindingValue();
             VSpinePostureModel.LoadBindingValue();
             VSpineTorsoYawDeadzoneDeg.LoadBindingValue();
+            VSpineTorsoYawSoftZoneDeg.LoadBindingValue();
+            VSpineTorsoYawSoftFollowSpeed.LoadBindingValue();
             VSpineTorsoYawBlendSpeed.LoadBindingValue();
-            VSpineTorsoYawPlayInVR.LoadBindingValue();
 
             // Tracker pairing
             TrackerLinkingAdvancedVisible.LoadBindingValue();
             TrackerLinkingConnectorVisible.LoadBindingValue();
             TrustSteamVRRoles.LoadBindingValue();
+            SteamVRNewestSdk.LoadBindingValue();
+            IgnoreHandTrackingDevices.LoadBindingValue();
             PairingSurprisePenalty.LoadBindingValue();
             PairingSurpriseClamp.LoadBindingValue();
             PairingEmaFloor.LoadBindingValue();
@@ -2558,11 +3033,12 @@ namespace Basis.BasisUI
             NPHoverMenuOnly.LoadBindingValue();
             NPSize.LoadBindingValue();
             NPTransparency.LoadBindingValue();
+            NPSelectDistance.LoadBindingValue();
             ChatSize.LoadBindingValue();
 
             // Admin
             AdminAutoRefreshPlayerList.LoadBindingValue();
-            ShoutShowOnMenuBar.LoadBindingValue();
+            AnnounceShowOnMenuBar.LoadBindingValue();
 
             // Remote Player Audio
             RAMinDistance.LoadBindingValue();
@@ -2602,8 +3078,7 @@ namespace Basis.BasisUI
             RAReflections.LoadBindingValue();
             RAReflectionsMixLevel.LoadBindingValue();
             RAApplyHRTFToReflections.LoadBindingValue();
-            RAJitterBufferDepth.LoadBindingValue();
-            RAClipBufferScalar.LoadBindingValue();
+            RAWorldReflectionPlayers.LoadBindingValue();
             RAVoiceToneShaping.LoadBindingValue();
 
             // UI Style Palette
@@ -2645,17 +3120,103 @@ namespace Basis.BasisUI
             RaycastLineWidth.LoadBindingValue();
             RaycastLineColor.LoadBindingValue();
             HighlightColor.LoadBindingValue();
+            FavouriteSettings.LoadBindingValue();
             PickupLineColor.LoadBindingValue();
+            PerformanceBarDetailed.LoadBindingValue();
+            GraphicsApi.LoadBindingValue();
+            QuestControllerFix.LoadBindingValue();
+            FBIKSmoothPresetHead.LoadBindingValue();
+            FBIKSmoothMinCutoffHead.LoadBindingValue();
+            FBIKSmoothBetaHead.LoadBindingValue();
+            FBIKSmoothStrengthHead.LoadBindingValue();
+            FBIKSmoothPosHzHead.LoadBindingValue();
+            FBIKSmoothRotHzHead.LoadBindingValue();
+            FBIKSmoothPresetHands.LoadBindingValue();
+            FBIKSmoothMinCutoffHands.LoadBindingValue();
+            FBIKSmoothBetaHands.LoadBindingValue();
+            FBIKSmoothStrengthHands.LoadBindingValue();
+            FBIKSmoothPosHzHands.LoadBindingValue();
+            FBIKSmoothRotHzHands.LoadBindingValue();
+            FBIKSmoothPresetElbows.LoadBindingValue();
+            FBIKSmoothMinCutoffElbows.LoadBindingValue();
+            FBIKSmoothBetaElbows.LoadBindingValue();
+            FBIKSmoothStrengthElbows.LoadBindingValue();
+            FBIKSmoothPosHzElbows.LoadBindingValue();
+            FBIKSmoothRotHzElbows.LoadBindingValue();
+            FBIKSmoothPresetChest.LoadBindingValue();
+            FBIKSmoothMinCutoffChest.LoadBindingValue();
+            FBIKSmoothBetaChest.LoadBindingValue();
+            FBIKSmoothStrengthChest.LoadBindingValue();
+            FBIKSmoothPosHzChest.LoadBindingValue();
+            FBIKSmoothRotHzChest.LoadBindingValue();
+            FBIKSmoothPresetHips.LoadBindingValue();
+            FBIKSmoothMinCutoffHips.LoadBindingValue();
+            FBIKSmoothBetaHips.LoadBindingValue();
+            FBIKSmoothStrengthHips.LoadBindingValue();
+            FBIKSmoothPosHzHips.LoadBindingValue();
+            FBIKSmoothRotHzHips.LoadBindingValue();
+            FBIKSmoothPresetKnees.LoadBindingValue();
+            FBIKSmoothMinCutoffKnees.LoadBindingValue();
+            FBIKSmoothBetaKnees.LoadBindingValue();
+            FBIKSmoothStrengthKnees.LoadBindingValue();
+            FBIKSmoothPosHzKnees.LoadBindingValue();
+            FBIKSmoothRotHzKnees.LoadBindingValue();
+            FBIKSmoothPresetFeet.LoadBindingValue();
+            FBIKSmoothMinCutoffFeet.LoadBindingValue();
+            FBIKSmoothBetaFeet.LoadBindingValue();
+            FBIKSmoothStrengthFeet.LoadBindingValue();
+            FBIKSmoothPosHzFeet.LoadBindingValue();
+            FBIKSmoothRotHzFeet.LoadBindingValue();
 
             // Holds its binding privately (JSON blob, not a plain primitive) — reload
             // through its own accessor so a pre-load touch can't pin the default blocklist.
             Basis.Scripts.Avatar.BasisContentTagFilter.ReloadBinding();
+
+            AdoptKnownArmDefaults();
 
             // Subscribers that read RawValue (Apply* in OnSettingsFinishedChanges)
             // ran during Initialize before bindings were refreshed from the file —
             // re-notify so they pick up the loaded values.
             BasisSettingsSystem.NotifyFinishedChanges();
         }
+        public const string ArmDefaultsAdoptedKey = "fbikarmdefaults_v2";
+        public static void AdoptKnownArmDefaults()
+        {
+            if (BasisSettingsSystem.HasSaveData(ArmDefaultsAdoptedKey))
+            {
+                return;
+            }
+            AdoptKnownDefault(FBIKShoulderElevation, 0.4f);
+            AdoptKnownDefault(FBIKShoulderProtraction, 0.3f);
+            BasisSettingsSystem.SaveBool(ArmDefaultsAdoptedKey, true);
+        }
+        static void AdoptKnownDefault(BasisSettingsBinding<float> binding, params float[] superseded)
+        {
+            float shipped = binding.DefaultValue.GetDefault();
+            bool hasStored = BasisSettingsSystem.HasSaveData(binding.BindingKey);
+            float stored = hasStored ? BasisSettingsSystem.LoadFloat(binding.BindingKey, shipped) : shipped;
+            if (TryAdoptKnownDefault(hasStored, stored, shipped, superseded, out float value))
+            {
+                binding.SetValue(value);
+            }
+        }
+        public static bool TryAdoptKnownDefault(bool hasStored, float stored, float shipped, float[] superseded, out float value)
+        {
+            value = shipped;
+            if (!hasStored || !DefaultDiffers(stored, shipped) || superseded == null)
+            {
+                return false;
+            }
+            for (int i = 0; i < superseded.Length; i++)
+            {
+                if (!DefaultDiffers(stored, superseded[i]))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        static bool DefaultDiffers(float a, float b) => a - b > 1e-4f || b - a > 1e-4f;
 
         public static void ApplyDebugLogTagFilter(string value)
         {
@@ -2672,6 +3233,11 @@ namespace Basis.BasisUI
             {
                 BasisDebug.TagFilter = null;
             }
+        }
+
+        public static void ApplyEyeMaxLookAngleOverride()
+        {
+            Basis.Scripts.BasisSdk.Players.BasisLocalEyeDriverData.SetUserMaxLookAngle(EyeMaxLookAngleOverride.RawValue, EyeMaxLookAngleOverrideDegrees.RawValue);
         }
 
         public static void ApplyDebugLogLevelFilter(string value)

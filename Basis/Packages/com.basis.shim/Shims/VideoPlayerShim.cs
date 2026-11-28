@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using UnityEngine;
 using Cilbox;
 using UnityEngine.Video;
@@ -7,7 +8,8 @@ using System.Collections;
 
 namespace Basis.Shims
 {
-    public class VideoPlayerShim : CilboxShim
+    [AutoStaticsCleanup]
+    public partial class VideoPlayerShim : CilboxShim
     {
         private const float PendingUrlTimeoutSeconds = 20f;
 
@@ -253,16 +255,7 @@ namespace Basis.Shims
                                     BasisTrustedUrls.Add(uri.Scheme + "://" + uri.Host + "/*");
                                     break;
                                 case BasisMenuURLPromptPanel.RememberChoiceScope.Domain:
-                                    string[] parts = uri.Host.Split('.');
-                                    string domain;
-                                    if(parts.Length >= 2)
-                                    {
-                                        domain = parts[parts.Length - 2] + "." + parts[parts.Length - 1];
-                                    } else
-                                    {
-                                        domain = uri.Host;
-                                    }
-                                    BasisTrustedUrls.Add(uri.Scheme + "://*." + domain + "/*");
+                                    BasisTrustedUrls.AddDomain(uri);
                                     break;
                             }
                         }

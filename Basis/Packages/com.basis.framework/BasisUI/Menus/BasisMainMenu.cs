@@ -1,15 +1,19 @@
+using System;
 using Basis.BasisUI.Styling;
 using Basis.BTween;
 using Basis.Scripts.Drivers;
 using Basis.Scripts.UI.UI_Panels;
 using TMPro;
+using Unity.Scripting.LifecycleManagement;
 using UnityEngine;
 using UnityEngine.UI;
 
 namespace Basis.BasisUI
 {
-    public class BasisMainMenu : BasisMenuBase<BasisMainMenu>
+    [AutoStaticsCleanup]
+    public partial class BasisMainMenu : BasisMenuBase<BasisMainMenu>
     {
+        public static event Action<bool> OpenStateChanged;
 
         public const string MenuTitleKey = "menu.main.title";
         public static string MenuTitle => BasisLocalization.Get(MenuTitleKey);
@@ -314,7 +318,6 @@ namespace Basis.BasisUI
 
         private void OnLoadingProgressChanged(string display, float percentage, bool active)
         {
-            BasisDebug.Log($"[LoadingBarRoute] menu received '{display}' {percentage} active:{active} area:{(_tooltipCanvasGroup != null ? _tooltipCanvasGroup.gameObject.activeInHierarchy.ToString() : "null")}");
             _progressDisplay = display;
             _progressPercentage = percentage;
             _progressActive = active;
@@ -344,7 +347,6 @@ namespace Basis.BasisUI
                 return;
             }
 
-            BasisDebug.Log($"[LoadingBarRoute] ApplyTooltip '{text}' fill:{progressPercentage} alpha:{_tooltipCanvasGroup.alpha}");
             KillTooltipTween();
             _tooltipCanvasGroup.gameObject.SetActive(true);
             if (_tooltipEdge != null) _tooltipEdge.color = _tooltipEdgeColor;
@@ -426,30 +428,104 @@ namespace Basis.BasisUI
                 BasisMenuPromptRestore.Capture();
                 Instance.Release();
             }
+            IsTemporarilyHidden = false;
+            _hiddenToggleRequested = null;
 
             Instance = new BasisMainMenu();
             BasisMenuPromptRestore.SetOwner(Instance.MenuObjectInstance);
             BasisCursorManagement.UnlockCursor(nameof(BasisMainMenu));
             SetMicrophoneIconHudVisible(false);
             BasisMenuStateMemory.WasOpen = true;
+            OpenStateChanged?.Invoke(true);
         }
-        public static void OpenWithProvider(string ProviderTitle)
+        public static void OpenWithProvider(string ProviderTitle) => OpenWithProvider(FindProvider(ProviderTitle));
+
+        public static void OpenWithProvider(BasisMenuActionProvider<BasisMainMenu> provider)
         {
             Open();
-            int count = BasisMainMenu.Providers.Count;
+            // Landing on a named provider is deliberate navigation, not a prompt displacing a
+            // page, so there is nothing to put back. Dropping the snapshot Open just took stops
+            // the next in-menu confirmation from being restored onto the page we came from.
+            BasisMenuPromptRestore.Clear();
+            provider?.RunAction();
+        }
+
+        public static BasisMenuActionProvider<BasisMainMenu> FindProvider(string title)
+        {
+            int count = Providers.Count;
             for (int Index = 0; Index < count; Index++)
             {
-                BasisMenuActionProvider<BasisMainMenu> provider = BasisMainMenu.Providers[Index];
-                if (provider.Title == ProviderTitle)
+                BasisMenuActionProvider<BasisMainMenu> provider = Providers[Index];
+                if (provider != null && provider.Title == title)
                 {
-                    provider.RunAction();
-                    return;
+                    return provider;
                 }
+            }
+            return null;
+        }
+
+        public static BasisMenuActionProvider<BasisMainMenu> ActivePanelProvider
+        {
+            get
+            {
+                if (!Instance || !Instance.ActiveMenu)
+                {
+                    return null;
+                }
+                return Instance.ActiveProvider ?? FindProvider(Instance.ActiveMenu.Data.Title);
+            }
+        }
+
+        /// <summary>
+        /// True while the open menu is hidden from view (e.g. during calibration) but still alive,
+        /// so its active page and that page's state survive until it is shown again.
+        /// </summary>
+        public static bool IsTemporarilyHidden { get; private set; }
+        private static Action _hiddenToggleRequested;
+
+        /// <summary>
+        /// Hide the whole open menu without releasing it. While hidden, the menu toggle input
+        /// shows the menu again and invokes <paramref name="onToggleWhileHidden"/> instead of closing it.
+        /// </summary>
+        public static void HideTemporarily(Action onToggleWhileHidden)
+        {
+            if (!Instance || !Instance.MenuObjectInstance)
+            {
+                return;
+            }
+
+            HideTooltip();
+            _hiddenToggleRequested = onToggleWhileHidden;
+            IsTemporarilyHidden = true;
+            Instance.MenuObjectInstance.gameObject.SetActive(false);
+        }
+
+        /// <summary>Show a menu hidden by <see cref="HideTemporarily"/> again.</summary>
+        public static void RestoreFromHide()
+        {
+            if (!IsTemporarilyHidden)
+            {
+                return;
+            }
+
+            IsTemporarilyHidden = false;
+            _hiddenToggleRequested = null;
+            if (Instance && Instance.MenuObjectInstance)
+            {
+                Instance.MenuObjectInstance.gameObject.SetActive(true);
             }
         }
 
         public static void Toggle()
         {
+            if (Instance && IsTemporarilyHidden)
+            {
+                Action onToggle = _hiddenToggleRequested;
+                RestoreFromHide();
+                onToggle?.Invoke();
+                return;
+            }
+
             if (Instance)
             {
                 Close();
@@ -471,10 +547,13 @@ namespace Basis.BasisUI
             BasisMenuPromptRestore.Clear();
             Instance.Release();
             Instance = null;
+            IsTemporarilyHidden = false;
+            _hiddenToggleRequested = null;
             BasisCursorManagement.LockCursor(nameof(BasisMainMenu));
             BasisUILoadingBar.SetHudSuppressed(false);
             SetMicrophoneIconHudVisible(true);
             BasisMenuStateMemory.WasOpen = false;
+            OpenStateChanged?.Invoke(false);
         }
 
         private static void SetMicrophoneIconHudVisible(bool visible)
@@ -533,22 +612,8 @@ namespace Basis.BasisUI
         /// </summary>
         private static string ResolvePanelOffsetKey(string title, BasisMenuActionProvider<BasisMainMenu> provider)
         {
-            if (provider != null)
-            {
-                return provider.GetType().Name;
-            }
-
-            int count = Providers.Count;
-            for (int Index = 0; Index < count; Index++)
-            {
-                BasisMenuActionProvider<BasisMainMenu> candidate = Providers[Index];
-                if (candidate != null && candidate.Title == title)
-                {
-                    return candidate.GetType().Name;
-                }
-            }
-
-            return title;
+            provider ??= FindProvider(title);
+            return provider != null ? provider.GetType().Name : title;
         }
 
         public static void CloseActivePanel()

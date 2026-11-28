@@ -9,7 +9,7 @@ namespace Basis.Scripts.Networking.NetworkedAvatar
     public static class BasisNetworkAvatarDecompressor
     {
         /// <summary>Structural bounds for a wire scale; the server owns the policy limits.</summary>
-        public const float MinNetworkScale = 0.01f;
+        public const float MinNetworkScale = 0.0001f;
         public const float MaxNetworkScale = 1000f;
 
 
@@ -56,11 +56,21 @@ namespace Basis.Scripts.Networking.NetworkedAvatar
                     effectiveIntervalSec = Basis.Network.Core.BasisNetworkCommons.DecodeAvatarIntervalMs(syncMessage.interval, serverDefaultMs) / 1000.0;
                 }
 
-                if (TryCreateAvatarBuffer(data, ref offset, effectiveIntervalSec, q, out BasisAvatarBuffer avatarBuffer))
+                if (!math.isfinite(effectiveIntervalSec))
                 {
-                    avatarBuffer.Sequence = syncMessage.sequence;
-                    EnqueueAndProcessAdditionalData(baseReceiver, avatarBuffer, syncMessage.avatarSerialization);
+                    BasisDebug.LogError($"non finite data found in Decompression Stage, bailing.", BasisDebug.LogTag.Remote);
+                    return;
                 }
+
+                // Streaming poses are bit-unpacked by the receiver's own compute pass (parallel,
+                // off the frame thread) rather than here: server-relayed packets are handled on the
+                // main thread inside TickTransports, where the per-packet unpack was a per-player
+                // main-thread cost. Only a byte copy happens on this thread now.
+                BasisAvatarBuffer avatarBuffer = BasisAvatarBufferPool.Get();
+                avatarBuffer.SetRawPayload(data, expected, (byte)q, effectiveIntervalSec);
+                avatarBuffer.Sequence = syncMessage.sequence;
+                baseReceiver.EnqueueRawAvatarPayload(avatarBuffer);
+                ProcessAdditionalData(baseReceiver, syncMessage.avatarSerialization);
             }
             else
             {
@@ -75,34 +85,87 @@ namespace Basis.Scripts.Networking.NetworkedAvatar
                 throw new ArgumentException("Cannot serialize initial avatar data.");
             }
 
+            if (TryDecodeSpawnPose(avatarSerialization, out BasisAvatarBuffer avatarBuffer))
+            {
+                EnqueueAndProcessAdditionalData(baseReceiver, avatarBuffer, avatarSerialization);
+            }
+        }
+
+        /// <summary>
+        /// Pure decode half of the spawn pose: validates the payload and unpacks it into a pooled
+        /// buffer. Touches no receiver and no Unity API, so the avatar load thread runs it while
+        /// the receiver itself does not exist yet — pair with <see cref="ApplyDecodedSpawnPose"/>
+        /// once the main thread has built the receiver.
+        /// </summary>
+        public static bool TryDecodeSpawnPose(LocalAvatarSyncMessage avatarSerialization, out BasisAvatarBuffer avatarBuffer)
+        {
+            avatarBuffer = null;
             byte[] data = avatarSerialization.array;
-            int length = data.Length;
+            if (data == null)
+            {
+                return false;
+            }
 
             BasisAvatarBitPacking.BitQuality q = (BasisAvatarBitPacking.BitQuality)avatarSerialization.DataQualityLevel;
             if (!BasisAvatarBitPacking.IsValidQuality(q))
             {
                 BasisDebug.LogError($"Invalid avatar quality level {avatarSerialization.DataQualityLevel}", BasisDebug.LogTag.Networking);
-                return;
+                return false;
             }
-            int expected = BasisAvatarBitPacking.ConvertToSize(q);
 
-            if (length >= expected)
-            {
-                int offset = 0;
-                if (TryCreateAvatarBuffer(data, ref offset, 0.01f, q, out BasisAvatarBuffer avatarBuffer))
-                {
-                    EnqueueAndProcessAdditionalData(baseReceiver, avatarBuffer, avatarSerialization);
-                }
-            }
-            else
+            if (data.Length < BasisAvatarBitPacking.ConvertToSize(q))
             {
                 BasisDebug.LogError("Data did not have enough for AvatarsyncMessage", BasisDebug.LogTag.Networking);
+                return false;
             }
+
+            int offset = 0;
+            return TryCreateAvatarBuffer(data, ref offset, 0.01f, q, out avatarBuffer);
+        }
+
+        /// <summary>
+        /// Hands a buffer produced by <see cref="TryDecodeSpawnPose"/> to a freshly built receiver
+        /// and runs the additional-data dispatch that needed the receiver to exist.
+        /// </summary>
+        public static void ApplyDecodedSpawnPose(BasisNetworkReceiver baseReceiver, BasisAvatarBuffer avatarBuffer, LocalAvatarSyncMessage avatarSerialization)
+        {
+            if (avatarBuffer == null)
+            {
+                return;
+            }
+            EnqueueAndProcessAdditionalData(baseReceiver, avatarBuffer, avatarSerialization);
+        }
+
+        /// <summary>
+        /// Unpacks a payload staged by <see cref="BasisAvatarBuffer.SetRawPayload"/> into the same
+        /// buffer. Thread-safe (pure decode, no Unity API); called from the receiver's compute pass.
+        /// Returns false when the payload is malformed, leaving the buffer for the caller to release.
+        /// </summary>
+        internal static bool TryDecodeRawPayload(BasisAvatarBuffer buffer)
+        {
+            byte[] data = buffer.RawPayload;
+            if (data == null || buffer.RawLength <= 0)
+            {
+                return false;
+            }
+            int offset = 0;
+            return TryDecodeInto(buffer, data, ref offset, buffer.SecondsInterval, (BasisAvatarBitPacking.BitQuality)buffer.RawQuality);
         }
 
         private static bool TryCreateAvatarBuffer(byte[] data, ref int offset, double secondsInterval, BasisAvatarBitPacking.BitQuality quality, out BasisAvatarBuffer basisAvatarBuffer)
         {
+            basisAvatarBuffer = BasisAvatarBufferPool.Get();
+            if (TryDecodeInto(basisAvatarBuffer, data, ref offset, secondsInterval, quality))
+            {
+                return true;
+            }
+            BasisAvatarBufferPool.Release(basisAvatarBuffer);
             basisAvatarBuffer = null;
+            return false;
+        }
+
+        private static bool TryDecodeInto(BasisAvatarBuffer basisAvatarBuffer, byte[] data, ref int offset, double secondsInterval, BasisAvatarBitPacking.BitQuality quality)
+        {
             int startOffset = offset;
 
             if (!math.isfinite(secondsInterval))
@@ -111,8 +174,6 @@ namespace Basis.Scripts.Networking.NetworkedAvatar
             }
 
             secondsInterval = math.clamp(secondsInterval, 1e-3, 1.0);
-
-            basisAvatarBuffer = BasisAvatarBufferPool.Get();
 
             // Position: 3 × int24 millimetres at every quality
             if (!BasisUnityBitPackerExtensionsUnsafe.TryReadPosition(ref data, ref offset, out basisAvatarBuffer.Position))
@@ -178,11 +239,6 @@ namespace Basis.Scripts.Networking.NetworkedAvatar
 
         Fail:
             offset = startOffset;
-            if (basisAvatarBuffer != null)
-            {
-                BasisAvatarBufferPool.Release(basisAvatarBuffer);
-                basisAvatarBuffer = null;
-            }
             BasisDebug.LogError($"non finite data found in Decompression Stage, bailing.", BasisDebug.LogTag.Remote);
             return false;
         }
@@ -190,9 +246,14 @@ namespace Basis.Scripts.Networking.NetworkedAvatar
         private static void EnqueueAndProcessAdditionalData(BasisNetworkReceiver baseReceiver, BasisAvatarBuffer avatarBuffer, LocalAvatarSyncMessage message)
         {
             baseReceiver.EnQueueAvatarBuffer(avatarBuffer);
+            ProcessAdditionalData(baseReceiver, message);
+        }
 
+        private static void ProcessAdditionalData(BasisNetworkReceiver baseReceiver, LocalAvatarSyncMessage message)
+        {
             if (message.AdditionalAvatarDataSize > 0 && message.AdditionalAvatarDatas != null)
             {
+                int additionalCount = math.min(message.AdditionalAvatarDataSize, message.AdditionalAvatarDatas.Length);
                 System.Threading.Interlocked.Increment(ref BasisAdditionalDataDiagnostics.ReceiverFramesWithAdditional);
                 BasisAdditionalDataDebugCapture.RecordReceiverFrame(baseReceiver.playerId);
 
@@ -213,7 +274,7 @@ namespace Basis.Scripts.Networking.NetworkedAvatar
                 // thread-safe queue, but this dispatch is a direct call into gameplay code.
                 if (BasisNetworkManagement.IsMainThread())
                 {
-                    DispatchAdditionalData(baseReceiver, message.AdditionalAvatarDatas, message.AdditionalAvatarDataSize);
+                    DispatchAdditionalData(baseReceiver, message.AdditionalAvatarDatas, additionalCount);
                 }
                 else
                 {
@@ -221,7 +282,7 @@ namespace Basis.Scripts.Networking.NetworkedAvatar
                     // are pool-reused and overwritten by the next deserialize on this thread, so
                     // the snapshot has to own its payload bytes to stay stable across the hand-off.
                     System.Threading.Interlocked.Increment(ref BasisAdditionalDataDiagnostics.ReceiverMarshaledToMainThread);
-                    int size = message.AdditionalAvatarDataSize;
+                    int size = additionalCount;
                     var snapshot = new AdditionalAvatarData[size];
                     for (int Index = 0; Index < size; Index++)
                     {

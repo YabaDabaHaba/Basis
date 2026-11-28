@@ -53,7 +53,7 @@ namespace Basis.BasisUI
                 },
                 BasisMenuPanel.PanelStyles.Page);
             BoundButton?.BindActiveStateToAddressablesInstance(panel);
-            panel.OnInstanceReleased += CancelActiveCalibration;
+            panel.OnInstanceReleased += OnPanelReleased;
 
             RectTransform container = panel.Descriptor.ContentParent;
 
@@ -106,6 +106,8 @@ namespace Basis.BasisUI
                 };
             }
 
+            SettingsProviderIK.CreateRememberCalibrationControls(container);
+
             // Seated/standing stays out front: it is the one mode that changes what every other
             // control below is even doing.
             var seatedModeDropdown = PanelDropdown.CreateNewEntry(container);
@@ -116,6 +118,42 @@ namespace Basis.BasisUI
                 new List<string> { "settings.bodyTracking.seatedMode.standing", "settings.bodyTracking.seatedMode.seated" });
             seatedModeDropdown.AssignBinding(BasisSettingsDefaults.SitStand);
             NarrowDropdownForPanel(seatedModeDropdown);
+
+            // How the avatar is sized against the player, by eye height or by arms, with
+            // the arm ratio right under it. Auto picks arms in 3-point and eye height in full body.
+            var scalingModeDropdown = PanelDropdown.CreateNewEntry(container);
+            scalingModeDropdown.Descriptor.SetTitle(BasisLocalization.Get("settings.bodyTracking.ikMode"));
+            scalingModeDropdown.Descriptor.SetTooltip(BasisLocalization.Get("settings.bodyTracking.ikMode.tooltip"));
+            scalingModeDropdown.AssignLocalizedEntries(
+                new List<string> { "Auto", "Eye Height", "Arm Distance", "Best Fit" },
+                new List<string> { "settings.bodyTracking.ikMode.auto", "settings.bodyTracking.ikMode.eyeHeight", "settings.bodyTracking.ikMode.armDistance", "settings.bodyTracking.ikMode.bestFit" },
+                new List<string> { "settings.bodyTracking.ikMode.auto.tooltip", "settings.bodyTracking.ikMode.eyeHeight.tooltip", "settings.bodyTracking.ikMode.armDistance.tooltip", "settings.bodyTracking.ikMode.bestFit.tooltip" });
+            scalingModeDropdown.AssignBinding(BasisSettingsDefaults.IKMode);
+            NarrowDropdownForPanel(scalingModeDropdown);
+
+            PanelSlider armRatioSlider = SettingsProviderIK.CreateArmRatioSlider(container);
+
+            // The mode is moot in seated mode (a fixed height is used). The arm ratio only matters
+            // when arms take part in the sizing, so it hides when Eye Height alone is chosen.
+            void UpdateScalingControls()
+            {
+                bool isSeated = seatedModeDropdown.Value == SettingsProviderIK.SeatedMode_Seated;
+                scalingModeDropdown.SetInteractable(!isSeated,
+                    isSeated ? BasisLocalization.Get("settings.bodyTracking.ikMode.disabledSeated") : null);
+                if (armRatioSlider != null)
+                {
+                    bool eyeHeightOnly = string.Equals(scalingModeDropdown.Value, "eye height", StringComparison.OrdinalIgnoreCase);
+                    armRatioSlider.gameObject.SetActive(!eyeHeightOnly);
+                }
+            }
+            void UpdateScalingControlsAndLayout()
+            {
+                UpdateScalingControls();
+                layout.ForceRebuild();
+            }
+            seatedModeDropdown.OnValueChanged += _ => UpdateScalingControlsAndLayout();
+            scalingModeDropdown.OnValueChanged += _ => UpdateScalingControlsAndLayout();
+            UpdateScalingControls();
 
             // Avatar scale
             var customScaleToggle = PanelToggle.CreateNewEntry(container);
@@ -143,38 +181,6 @@ namespace Basis.BasisUI
             // Collapsed by default so the panel is a Calibrate button, a Measure Me button and a mode.
             // The report lives in there, so drop the previous panel's reference whether or not the
             // section rebuilds it.
-            _reportGroup = null;
-            PanelSlider armToHeightSlider = null;
-            PanelSectionToggleHelpers.CreateCollapsibleFlatSection(
-                container,
-                BasisLocalization.Get("ui.advanced"),
-                () => armToHeightSlider = BuildAdvancedSection(container, layout, seatedModeDropdown),
-                false,
-                visible =>
-                {
-                    // The section restores every row it owns; the ratio slider is only meant to be
-                    // up while its toggle is on, so re-apply that after an expand.
-                    if (visible && armToHeightSlider != null)
-                    {
-                        armToHeightSlider.gameObject.SetActive(BasisSettingsDefaults.EnableArmToHeightBlend.RawValue);
-                    }
-                    layout.ForceRebuild();
-                });
-        }
-
-        /// <summary>Builds the advanced rows into <paramref name="container"/> and returns the
-        /// Arm To Height Ratio slider, whose visibility the section has to re-apply on expand.</summary>
-        private PanelSlider BuildAdvancedSection(RectTransform container, PanelElementDescriptor layout, PanelDropdown seatedModeDropdown)
-        {
-            // Calibration quality report — filled in after a calibration completes.
-            _reportGroup = null;
-            if (BasisSettingsDefaults.DevShowCalibrationDebug.RawValue)
-            {
-                _reportGroup = PanelElementDescriptor.CreateNew(PanelElementDescriptor.ElementStyles.Group, container);
-                _reportGroup.SetTitle(BasisLocalization.Get("calibration.report.title"));
-                _reportGroup.SetDescription(BasisCalibrationQualityReport.HasReport ? BasisCalibrationQualityReport.Summary : BasisLocalization.Get("calibration.report.empty"));
-            }
-
             // The single most reliable measurement available, and the only one a permanently-seated
             // player has: their own answer.
             var heightField = PanelTextField.CreateNewEntry(container);
@@ -183,13 +189,25 @@ namespace Basis.BasisUI
             heightField.SetValueWithoutNotify(BasisStatedHeight.FormatCompact(BasisStatedHeight.Meters));
             heightField.OnValueChanged += text => OnStatedHeightEntered(heightField, text);
 
-            var scalingModeDropdown = PanelDropdown.CreateNewEntry(container);
-            scalingModeDropdown.Descriptor.SetTitle(BasisLocalization.Get("settings.bodyTracking.ikMode"));
-            scalingModeDropdown.Descriptor.SetTooltip(BasisLocalization.Get("settings.bodyTracking.ikMode.tooltip"));
-            scalingModeDropdown.AssignLocalizedEntries(
-                new List<string> { "Auto", "Eye Height", "Arm Distance" },
-                new List<string> { "settings.bodyTracking.ikMode.auto", "settings.bodyTracking.ikMode.eyeHeight", "settings.bodyTracking.ikMode.armDistance" });
-            scalingModeDropdown.AssignBinding(BasisSettingsDefaults.IKMode);
+            _reportGroup = null;
+            PanelSectionToggleHelpers.CreateCollapsibleFlatSection(
+                container,
+                BasisLocalization.Get("ui.advanced"),
+                () => BuildAdvancedSection(container),
+                false,
+                _ => layout.ForceRebuild());
+        }
+
+        private void BuildAdvancedSection(RectTransform container)
+        {
+            // Calibration quality report — filled in after a calibration completes.
+            _reportGroup = null;
+            if (BasisSettingsDefaults.DevShowCalibrationDebug.RawValue)
+            {
+                _reportGroup = PanelElementDescriptor.CreateNew(PanelElementDescriptor.ElementStyles.Group, container);
+                _reportGroup.SetTitle(BasisLocalization.Get("calibration.report.title"));
+                _reportGroup.SetDescription(BasisCalibrationQualityReport.HasReport ? BasisCalibrationQualityReport.BuildSummary() : BasisLocalization.Get("calibration.report.empty"));
+            }
 
             // Keep observing the player's real size while they play instead of trusting the pose they
             // happened to be in when an avatar loaded (VR only; see BasisBodyEvidenceSampler).
@@ -198,59 +216,12 @@ namespace Basis.BasisUI
             continuousMeasureToggle.Descriptor.SetTooltip(BasisLocalization.Get("settings.calibration.continuousBodyMeasurement.tooltip"));
             continuousMeasureToggle.AssignBinding(BasisSettingsDefaults.ContinuousBodyMeasurement);
 
-            // Arm To Height Ratio: scale by a percentage between the two measurements instead of a single
-            // scaling mode. Overrides the Avatar Scaling Mode dropdown while enabled (VR only).
-            var armToHeightToggle = PanelToggle.CreateNewEntry(container);
-            armToHeightToggle.Descriptor.SetTitle(BasisLocalization.Get("settings.calibration.armToHeightRatio"));
-            armToHeightToggle.Descriptor.SetTooltip(BasisLocalization.Get("settings.calibration.armToHeightRatio.tooltip"));
-            armToHeightToggle.AssignBinding(BasisSettingsDefaults.EnableArmToHeightBlend);
-
-            var armToHeightSlider = PanelSlider.CreateAndBind(
-                container,
-                PanelSlider.SliderSettings.Advanced(BasisLocalization.Get("settings.calibration.armToHeightRatio"),
-                    BasisCalibrationMath.ArmToHeightBlendMin, BasisCalibrationMath.ArmToHeightBlendMax,
-                    false, 2, ValueDisplayMode.percentageFromZero),
-                BasisSettingsDefaults.ArmToHeightBlend);
-
-            var spineLockModeDropdown = PanelDropdown.CreateNewEntry(container);
-            spineLockModeDropdown.Descriptor.SetTitle(BasisLocalization.Get("settings.bodyTracking.spineLockMode"));
-            spineLockModeDropdown.Descriptor.SetTooltip(BasisLocalization.Get("settings.bodyTracking.spineLockMode.tooltip"));
-            spineLockModeDropdown.AssignLocalizedEntries(
-                new List<string> { "Lock Hips", "Lock Head", "Lock Both" },
-                new List<string> { "settings.bodyTracking.spineLock.hips", "settings.bodyTracking.spineLock.head", "settings.bodyTracking.spineLock.both" });
-            spineLockModeDropdown.AssignBinding(BasisSettingsDefaults.IKLockMode);
-
-            // Slim calibration panel: inset each dropdown control's left edge so its label isn't squished.
-            NarrowDropdownForPanel(scalingModeDropdown);
-            NarrowDropdownForPanel(spineLockModeDropdown);
-
-            // Avatar Scaling Mode is moot in seated mode (a fixed height is used) and while the
-            // Arm To Height Ratio blend replaces it, so disable it there.
-            void UpdateScalingModeInteractable()
-            {
-                bool isSeated = seatedModeDropdown.DropdownComponent.options[seatedModeDropdown.DropdownComponent.value].text == SettingsProviderIK.SeatedMode_Seated;
-                bool blendActive = BasisSettingsDefaults.EnableArmToHeightBlend.RawValue;
-                scalingModeDropdown.SetInteractable(!isSeated && !blendActive,
-                    isSeated ? BasisLocalization.Get("settings.bodyTracking.ikMode.disabledSeated")
-                    : blendActive ? "Disabled while Arm To Height Ratio is enabled." : null);
-            }
-            seatedModeDropdown.OnValueChanged += _ => UpdateScalingModeInteractable();
-            UpdateScalingModeInteractable();
-
-            if (armToHeightSlider != null)
-            {
-                armToHeightSlider.Descriptor.SetTooltip(BasisLocalization.Get("settings.calibration.armToHeightRatio.slider.tooltip"));
-                armToHeightSlider.gameObject.SetActive(BasisSettingsDefaults.EnableArmToHeightBlend.RawValue);
-            }
-            armToHeightToggle.OnValueChanged += enabled =>
-            {
-                if (armToHeightSlider != null)
-                {
-                    armToHeightSlider.gameObject.SetActive(enabled);
-                }
-                UpdateScalingModeInteractable();
-                layout.ForceRebuild();
-            };
+            // Off: calibrating keeps the current body size instead of re-measuring it, so binding
+            // trackers doesn't rescale the world and shift the view.
+            var remeasureOnCalibrateToggle = PanelToggle.CreateNewEntry(container);
+            remeasureOnCalibrateToggle.Descriptor.SetTitle(BasisLocalization.Get("settings.calibration.remeasureHeightOnCalibration"));
+            remeasureOnCalibrateToggle.Descriptor.SetTooltip(BasisLocalization.Get("settings.calibration.remeasureHeightOnCalibration.tooltip"));
+            remeasureOnCalibrateToggle.AssignBinding(BasisSettingsDefaults.RemeasureHeightOnCalibration);
 
             // Lock-in guides toggle (shrinking spheres + foot-forward guide while calibrating).
             if (BasisSettingsDefaults.DevShowCalibrationDebug.RawValue)
@@ -261,8 +232,6 @@ namespace Basis.BasisUI
                 lockInGuidesToggle.SetValueWithoutNotify(BasisCalibrationLockInVisualizer.Enabled);
                 lockInGuidesToggle.OnValueChanged += value => BasisCalibrationLockInVisualizer.Enabled = value;
             }
-
-            return armToHeightSlider;
         }
 
         private static string FormatScaleMeters(float meters) => meters.ToString("0.##") + " m";
@@ -293,16 +262,11 @@ namespace Basis.BasisUI
             Calibrate();
         }
 
-        /// <summary>
-        /// Re-measures the player from scratch without the T-pose ritual. Everything observed so far is
-        /// dropped — that is the point: the high-water estimate can only rise, so if it is wrong (a bad
-        /// tracking episode, or someone else in the headset) discarding it is the only way out.
-        /// </summary>
         private void OnMeasureMeClicked()
         {
             BasisBodyEvidenceSampler.ResetEvidence();
+            BasisHeightDriver.BeginMeasureWindow();
             BasisHeightDriver.HasGenuinePlayerEyeHeight = false;
-            BasisHeightDriver.HasGenuinePlayerArmSpan = false;
             BasisHeightDriver.CapturePlayerHeight();
             BasisHeightDriver.ApplyScaleAndHeight();
 
@@ -310,7 +274,8 @@ namespace Basis.BasisUI
                 BasisLocalization.Get("calibration.measureMe"),
                 BasisLocalization.Get("calibration.measureMe.prompt"),
                 AddressableAssets.Sprites.Information,
-                BasisNotificationStatus.Accepted);
+                BasisNotificationStatus.Accepted,
+                BasisNotificationCategory.Avatar);
         }
 
         private void OnStatedHeightEntered(PanelTextField field, string text)
@@ -336,15 +301,11 @@ namespace Basis.BasisUI
             ReapplyAfterSizeChange();
         }
 
-        /// <summary>
-        /// A stated height only ever FILLS IN for a missing measurement, so it cannot take effect while
-        /// a stale one is still marked genuine. Dropping that flag lets the normal capture path decide
-        /// afresh which source wins.
-        /// </summary>
         private void ReapplyAfterSizeChange()
         {
             BasisHeightDriver.HasGenuinePlayerEyeHeight = false;
             BasisHeightDriver.CapturePlayerHeight(recaptureEyeHeight: false);
+            SMModuleSitStand.RefreshSeatedLift();
             BasisHeightDriver.ApplyScaleAndHeight();
         }
 
@@ -367,6 +328,10 @@ namespace Basis.BasisUI
             localplayer.LocalAvatarDriver.PutAvatarIntoTPose();
             BasisCalibrationLockInVisualizer.Begin();
             SubscribeToTriggers();
+
+            // Get the whole menu out of the way while the player T-poses. It comes back once the
+            // calibration is applied, or when the menu button is pressed, which cancels it.
+            BasisMainMenu.HideTemporarily(CancelActiveCalibration);
         }
 
         // The wait-for-confirmation label must say HOW to confirm: VR completes by pulling both
@@ -420,18 +385,24 @@ namespace Basis.BasisUI
             _rightHand = null;
         }
 
-        private void CancelActiveCalibration()
+        private void OnPanelReleased()
         {
-            UnsubscribeAll();
-            BasisCalibrationLockInVisualizer.End();
-            _leftPressed = false;
-            _rightPressed = false;
+            CancelActiveCalibration();
 
             // The cutout mirror is owned by this panel: closing the panel takes it down.
             if (BasisCalibrationMirrorService.Available)
             {
                 BasisCalibrationMirrorService.Provider.Hide();
             }
+        }
+
+        private void CancelActiveCalibration()
+        {
+            UnsubscribeAll();
+            BasisCalibrationLockInVisualizer.End();
+            BasisMainMenu.RestoreFromHide();
+            _leftPressed = false;
+            _rightPressed = false;
 
             if (BasisLocalPlayer.Instance == null)
             {
@@ -473,10 +444,10 @@ namespace Basis.BasisUI
             if (_leftHand != null && _rightHand != null)
             {
                 if (device == _leftHand)
-                    _leftPressed = (trigger >= 0.9f);
+                    _leftPressed = (trigger >= BasisTriggerPressure.Calibrationtrigger);
 
                 if (device == _rightHand)
-                    _rightPressed = (trigger >= 0.9f);
+                    _rightPressed = (trigger >= BasisTriggerPressure.Calibrationtrigger);
 
                 if (_leftPressed && _rightPressed)
                     OnTriggersConfirmed();
@@ -485,7 +456,7 @@ namespace Basis.BasisUI
             }
 
             // Fallback: any device trigger pressed
-            if (trigger >= 0.9f)
+            if (trigger >= BasisTriggerPressure.Calibrationtrigger)
             {
                 OnTriggersConfirmed();
             }
@@ -508,6 +479,7 @@ namespace Basis.BasisUI
 
             UnsubscribeAll();
             BasisCalibrationLockInVisualizer.End();
+            BasisMainMenu.RestoreFromHide();
             BasisAvatarIKStageCalibration.FullBodyCalibration();
             BasisUINeedsVisibleTrackers.Remove(BasisLocalPlayer.Instance);
             Button.Descriptor.SetTitle(BasisLocalization.Get("calibration.calibrate"));
@@ -515,8 +487,8 @@ namespace Basis.BasisUI
             BasisCalibrationQualityReport.Capture();
             if (_reportGroup != null)
             {
-                _reportGroup.SetTitle(BasisCalibrationQualityReport.HasReport ? $"Calibration Report  —  {BasisCalibrationQualityReport.Grade}" : "Calibration Report");
-                _reportGroup.SetDescription(BasisCalibrationQualityReport.HasReport ? BasisCalibrationQualityReport.Summary : "Calibration report unavailable.");
+                _reportGroup.SetTitle(BasisCalibrationQualityReport.HasReport ? $"{BasisLocalization.Get("calibration.report.title")}  —  {BasisCalibrationQualityReport.Grade}" : BasisLocalization.Get("calibration.report.title"));
+                _reportGroup.SetDescription(BasisCalibrationQualityReport.HasReport ? BasisCalibrationQualityReport.BuildSummary() : BasisLocalization.Get("calibration.report.unavailable"));
             }
         }
 
@@ -571,11 +543,6 @@ namespace Basis.BasisUI
             BoundButton.gameObject.SetActive(show);
         }
 
-        /// <summary>
-        /// True when at least one real or simulated full-body tracker is present that isn't
-        /// camera/optical (MediaPipe) tracking. Webcam trackers flag themselves via
-        /// <see cref="BasisInput.IsCameraTracked"/> and are excluded here.
-        /// </summary>
         private static bool HasNonCameraBodyTrackers()
         {
             BasisDeviceManagement manager = BasisDeviceManagement.Instance;

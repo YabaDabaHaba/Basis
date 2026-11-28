@@ -17,7 +17,8 @@ namespace Basis.BasisUI
             BasisDataStoreItemKeys.ItemKey item,
             BundledContentHolder.NetworkType networkType = BundledContentHolder.NetworkType.Local,
             bool persistence = false,
-            bool modifyScale = false
+            bool modifyScale = false,
+            bool saveToServer = false
         )
         {
             DialogBox<bool> contentLoadingDialogBox = DialogBox<bool>.Create(panel, new Vector2(830, 150),
@@ -39,9 +40,13 @@ namespace Basis.BasisUI
             }
 
             ContentLoader.LibraryLoadProgress.OnProgressReport += OnProgress;
+            BasisUILoadingBar.SetDisplaySuppressed(true);
             try
             {
-                await LoadSelectedItem(item, networkType, persistence, modifyScale);
+                Task loadTask = LoadSelectedItem(item, networkType, persistence, modifyScale, saveToServer);
+                await Task.WhenAny(loadTask, contentLoadingDialogBox.WaitAsync());
+                BasisUILoadingBar.SetDisplaySuppressed(false);
+                await loadTask;
             }
             catch (Exception ex)
             {
@@ -50,6 +55,7 @@ namespace Basis.BasisUI
             finally
             {
                 ContentLoader.LibraryLoadProgress.OnProgressReport -= OnProgress;
+                BasisUILoadingBar.SetDisplaySuppressed(false);
             }
 
             // Close the loading dialog

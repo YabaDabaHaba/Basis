@@ -1,4 +1,5 @@
 using Basis.Network.Core.Compression;
+using Basis.Scripts.Common;
 using Basis.Scripts.Networking.NetworkedAvatar;
 using NUnit.Framework;
 using Unity.Collections;
@@ -342,6 +343,16 @@ namespace Basis.Tests.Sync
             var decoded = new NativeArray<quaternion>(BasisBoneRotationCompression.SyncBoneCount, Allocator.TempJob);
             var fingersIn = new NativeArray<float2>(BasisBoneRotationCompression.FingerChannelCount, Allocator.TempJob);
             var fingersOut = new NativeArray<float2>(BasisBoneRotationCompression.FingerChannelCount, Allocator.TempJob);
+            var dofNative = new NativeArray<byte>(boneCount, Allocator.TempJob);
+            var axisANative = new NativeArray<byte>(boneCount, Allocator.TempJob);
+            var axisBNative = new NativeArray<byte>(boneCount, Allocator.TempJob);
+            var rangeANative = new NativeArray<float>(boneCount, Allocator.TempJob);
+            var rangeBNative = new NativeArray<float>(boneCount, Allocator.TempJob);
+            NativeArray<byte>.Copy(BasisBoneRotationCompression.BONE_DOF, dofNative, boneCount);
+            NativeArray<byte>.Copy(BasisBoneRotationCompression.BONE_AXIS_A, axisANative, boneCount);
+            NativeArray<byte>.Copy(BasisBoneRotationCompression.BONE_AXIS_B, axisBNative, boneCount);
+            NativeArray<float>.Copy(BasisBoneRotationCompression.BONE_RANGE_A, rangeANative, boneCount);
+            NativeArray<float>.Copy(BasisBoneRotationCompression.BONE_RANGE_B, rangeBNative, boneCount);
 
             try
             {
@@ -381,6 +392,14 @@ namespace Basis.Tests.Sync
                     FingerPercentages = fingersIn,
                     CurlBits = BasisBoneRotationCompression.CurlBits(quality),
                     SplayBits = BasisBoneRotationCompression.SplayBits(quality),
+                    BoneDof = dofNative,
+                    BoneAxisA = axisANative,
+                    BoneAxisB = axisBNative,
+                    BoneRangeA = rangeANative,
+                    BoneRangeB = rangeBNative,
+                    HingeBitCount = BasisBoneRotationCompression.HingeBits(quality),
+                    TwistBitCount = BasisBoneRotationCompression.TwistBits(quality),
+                    SingleAxisBitCount = BasisBoneRotationCompression.SingleAxisBits(quality),
                 }.Run();
 
                 byte[] wire = packet.ToArray();
@@ -408,6 +427,164 @@ namespace Basis.Tests.Sync
                 current.Dispose(); encodePre.Dispose(); encodePost.Dispose(); outDeltas.Dispose();
                 bpcNative.Dispose(); maxComp.Dispose(); packet.Dispose(); decoded.Dispose();
                 fingersIn.Dispose(); fingersOut.Dispose();
+                dofNative.Dispose(); axisANative.Dispose(); axisBNative.Dispose();
+                rangeANative.Dispose(); rangeBNative.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// The Burst encode job and the managed CompressBoneRotations must emit bit-identical
+        /// packets — the round-trip test above cannot catch a divergence because it re-encodes
+        /// with the same implementation it decoded from. Also asserts the restricted-DOF slots
+        /// (v52: elbows/knees/shoulders/wrists/ankles as hinge+twist angles, toes as one angle)
+        /// reconstruct anatomically-plausible poses within their quantization step.
+        /// </summary>
+        [Test]
+        public void BurstEncode_BitMatchesManagedEncode_AndRestrictedJointsRoundTrip()
+        {
+            int boneCount = BasisBoneRotationCompression.WireBoneSlotCount;
+            var quality = BasisAvatarBitPacking.BitQuality.High;
+
+            var current = new NativeArray<quaternion>(boneCount, Allocator.TempJob);
+            var identityOps = new NativeArray<quaternion>(boneCount, Allocator.TempJob);
+            var outDeltas = new NativeArray<quaternion>(boneCount, Allocator.TempJob);
+            var bpcNative = new NativeArray<byte>(boneCount, Allocator.TempJob);
+            var maxComp = new NativeArray<float>(boneCount, Allocator.TempJob);
+            var packet = new NativeArray<byte>(BasisBoneRotationCompression.RotationBytes(quality), Allocator.TempJob);
+            var fingersIn = new NativeArray<float2>(BasisBoneRotationCompression.FingerChannelCount, Allocator.TempJob);
+            var fingersOut = new NativeArray<float2>(BasisBoneRotationCompression.FingerChannelCount, Allocator.TempJob);
+            var decoded = new NativeArray<quaternion>(BasisBoneRotationCompression.SyncBoneCount, Allocator.TempJob);
+            var dofNative = new NativeArray<byte>(boneCount, Allocator.TempJob);
+            var axisANative = new NativeArray<byte>(boneCount, Allocator.TempJob);
+            var axisBNative = new NativeArray<byte>(boneCount, Allocator.TempJob);
+            var rangeANative = new NativeArray<float>(boneCount, Allocator.TempJob);
+            var rangeBNative = new NativeArray<float>(boneCount, Allocator.TempJob);
+            NativeArray<byte>.Copy(BasisBoneRotationCompression.BONE_DOF, dofNative, boneCount);
+            NativeArray<byte>.Copy(BasisBoneRotationCompression.BONE_AXIS_A, axisANative, boneCount);
+            NativeArray<byte>.Copy(BasisBoneRotationCompression.BONE_AXIS_B, axisBNative, boneCount);
+            NativeArray<float>.Copy(BasisBoneRotationCompression.BONE_RANGE_A, rangeANative, boneCount);
+            NativeArray<float>.Copy(BasisBoneRotationCompression.BONE_RANGE_B, rangeBNative, boneCount);
+
+            try
+            {
+                float3 Axis(int code) => new float3(code == 0 ? 1f : 0f, code == 1 ? 1f : 0f, code == 2 ? 1f : 0f);
+
+                Seed(909u);
+                byte[] bpc = BasisBoneRotationCompression.GetBpcTable(quality);
+                for (int slot = 0; slot < boneCount; slot++)
+                {
+                    identityOps[slot] = quaternion.identity;
+                    bpcNative[slot] = bpc[slot];
+                    maxComp[slot] = BasisBoneRotationCompression.MAX_COMPONENT[slot];
+
+                    // Generic-space pose the slot's encoding can represent: restricted slots get an
+                    // in-range two-axis rotation, full slots a bounded random rotation.
+                    int dof = BasisBoneRotationCompression.BONE_DOF[slot];
+                    if (dof == 3)
+                    {
+                        float maxHalf = math.degrees(math.asin(math.min(1f, maxComp[slot])));
+                        current[slot] = AxisAngle(new float3(Next(), Next(), Next()), Next() * 0.85f * maxHalf);
+                    }
+                    else
+                    {
+                        quaternion hinge = quaternion.AxisAngle(
+                            Axis(BasisBoneRotationCompression.BONE_AXIS_A[slot]),
+                            Next() * 0.9f * BasisBoneRotationCompression.BONE_RANGE_A[slot]);
+                        current[slot] = dof == 2
+                            ? math.mul(hinge, quaternion.AxisAngle(
+                                Axis(BasisBoneRotationCompression.BONE_AXIS_B[slot]),
+                                Next() * 0.9f * BasisBoneRotationCompression.BONE_RANGE_B[slot]))
+                            : hinge;
+                    }
+                }
+
+                new BasisBoneDeltaAndCompressJob
+                {
+                    CurrentLocalRotations = current,
+                    EncodePre = identityOps,
+                    EncodePost = identityOps,
+                    BitsPerComponent = bpcNative,
+                    MaxComponent = maxComp,
+                    OutputBuffer = packet,
+                    RotationByteOffset = 0,
+                    BoneCount = boneCount,
+                    BoneDeltas = outDeltas,
+                    FingerPercentages = fingersIn,
+                    CurlBits = BasisBoneRotationCompression.CurlBits(quality),
+                    SplayBits = BasisBoneRotationCompression.SplayBits(quality),
+                    BoneDof = dofNative,
+                    BoneAxisA = axisANative,
+                    BoneAxisB = axisBNative,
+                    BoneRangeA = rangeANative,
+                    BoneRangeB = rangeBNative,
+                    HingeBitCount = BasisBoneRotationCompression.HingeBits(quality),
+                    TwistBitCount = BasisBoneRotationCompression.TwistBits(quality),
+                    SingleAxisBitCount = BasisBoneRotationCompression.SingleAxisBits(quality),
+                }.Run();
+
+                byte[] burstWire = packet.ToArray();
+
+                var managedWire = new byte[burstWire.Length];
+                int managedOffset = 0;
+                BasisBoneRotationUtils.CompressBoneRotations(outDeltas, fingersIn, quality, managedWire, ref managedOffset);
+
+                // Field-by-field, allowing a single quantization step: the managed encoder runs
+                // trig through double-precision Math while Burst uses float math, so a value that
+                // lands within one ulp of a step boundary may legally round apart. Any real
+                // divergence (wrong axis, sign, layout) is off by orders of magnitude more.
+                var fieldOffsets = new int[BasisBoneRotationCompression.RotationFieldCount];
+                BasisBoneRotationCompression.BuildRotationFieldOffsets(quality, fieldOffsets);
+                int hingeBits = BasisBoneRotationCompression.HingeBits(quality);
+                int twistBits = BasisBoneRotationCompression.TwistBits(quality);
+                for (int slot = 0; slot < boneCount; slot++)
+                {
+                    int width = BasisBoneRotationCompression.BoneFieldWidth(quality, slot);
+                    int posA = fieldOffsets[slot], posB = fieldOffsets[slot];
+                    ulong fromBurst = BasisBoneRotationCompression.ReadBits(burstWire, ref posA, width);
+                    ulong fromManaged = BasisBoneRotationCompression.ReadBits(managedWire, ref posB, width);
+                    if (BasisBoneRotationCompression.BONE_DOF[slot] == 2)
+                    {
+                        long hB = (long)(fromBurst & ((1UL << hingeBits) - 1UL));
+                        long hM = (long)(fromManaged & ((1UL << hingeBits) - 1UL));
+                        long tB = (long)(fromBurst >> hingeBits), tM = (long)(fromManaged >> hingeBits);
+                        Assert.That(math.abs(hB - hM), Is.LessThanOrEqualTo(1), $"slot {slot} hinge diverged between encoders");
+                        Assert.That(math.abs(tB - tM), Is.LessThanOrEqualTo(1), $"slot {slot} twist diverged between encoders");
+                    }
+                    else if (BasisBoneRotationCompression.BONE_DOF[slot] == 1)
+                    {
+                        Assert.That(math.abs((long)fromBurst - (long)fromManaged), Is.LessThanOrEqualTo(1),
+                            $"slot {slot} angle diverged between encoders");
+                    }
+                    else
+                    {
+                        Assert.That(fromManaged, Is.EqualTo(fromBurst),
+                            $"slot {slot} smallest-three diverged between encoders");
+                    }
+                }
+
+                int offset = 0;
+                BasisBoneRotationUtils.DecompressBoneRotations(burstWire, quality, ref decoded, ref fingersOut, ref offset);
+
+                for (int slot = 0; slot < boneCount; slot++)
+                {
+                    int dof = BasisBoneRotationCompression.BONE_DOF[slot];
+                    // Half a quantization step per transmitted angle, in degrees, with slack.
+                    float bound = dof == 3 ? 0.2f
+                        : dof == 2 ? math.degrees(
+                            BasisBoneRotationCompression.BONE_RANGE_A[slot] / ((1 << BasisBoneRotationCompression.HingeBits(quality)) - 1)
+                            + BasisBoneRotationCompression.BONE_RANGE_B[slot] / ((1 << BasisBoneRotationCompression.TwistBits(quality)) - 1)) + 0.05f
+                        : math.degrees(
+                            BasisBoneRotationCompression.BONE_RANGE_A[slot] / ((1 << BasisBoneRotationCompression.SingleAxisBits(quality)) - 1)) + 0.05f;
+                    Assert.That(AngleBetween(decoded[slot], current[slot]), Is.LessThan(bound),
+                        $"slot {slot} (dof {dof}) reconstructed outside its quantization bound");
+                }
+            }
+            finally
+            {
+                current.Dispose(); identityOps.Dispose(); outDeltas.Dispose(); bpcNative.Dispose();
+                maxComp.Dispose(); packet.Dispose(); fingersIn.Dispose(); fingersOut.Dispose();
+                decoded.Dispose(); dofNative.Dispose(); axisANative.Dispose(); axisBNative.Dispose();
+                rangeANative.Dispose(); rangeBNative.Dispose();
             }
         }
 
@@ -728,6 +905,91 @@ namespace Basis.Tests.Sync
         }
 
         /// <summary>
+        /// The two rest quantities calibration records for a rig whose skeleton hangs off the
+        /// animator root through <paramref name="chain"/> (an <c>Armature</c> node, a Z-up
+        /// conversion) and whose anatomy points along <paramref name="basis"/> in root space.
+        /// </summary>
+        static BasisTransformMapping RigMapping(quaternion chain, quaternion basis, quaternion hipsRestLocal)
+        {
+            BasisTransformMapping mapping = new BasisTransformMapping();
+            mapping.TposeLocal[HumanBodyBones.Hips] = new BasisCalibratedCoords(Vector3.zero, hipsRestLocal);
+            // F is what a T-pose capture reads back off the root, so the chain above the hips is
+            // already inside it — which is the whole reason F and T differ.
+            mapping.TposeFromRoot[HumanBodyBones.Hips] =
+                new BasisCalibratedCoords(Vector3.zero, math.mul(chain, hipsRestLocal));
+            mapping.AvatarForwards = math.mul(basis, new float3(0f, 0f, 1f));
+            mapping.AvatarUpwards = math.mul(basis, new float3(0f, 1f, 0f));
+            return mapping;
+        }
+
+        /// <summary>
+        /// The root pose the remote pipeline derives is the hips' PARENT, and the animator root is
+        /// not the anatomical frame either — so on some perfectly legal rigs it is not a facing at
+        /// all. Nothing in the rendered avatar shows it (hips are applied in world space), which
+        /// left the follow camera as the only consumer, framing those people from behind.
+        /// </summary>
+        [Test]
+        public void DerivedRoot_ReadsAsFacingOnlyOnceTheRigConstantsAreDividedOut()
+        {
+            quaternion hipsRestLocal = AxisAngle(new float3(1, 0, 0), -8f);
+            quaternion worldFacing = AxisAngle(new float3(0, 1, 0), 37f);
+            quaternion flipped = AxisAngle(new float3(0, 1, 0), 180f);
+            quaternion zUp = AxisAngle(new float3(1, 0, 0), -90f);
+
+            (string Name, quaternion Chain, quaternion Basis)[] rigs =
+            {
+                ("hips straight off a +Z root", quaternion.identity, quaternion.identity),
+                ("model authored facing -Z", quaternion.identity, flipped),
+                ("Armature node rotated -90 about X", zUp, zUp),
+                ("both at once", zUp, math.mul(zUp, flipped)),
+            };
+
+            foreach ((string Name, quaternion Chain, quaternion Basis) rig in rigs)
+            {
+                BasisTransformMapping mapping = RigMapping(rig.Chain, rig.Basis, hipsRestLocal);
+
+                // What ApplyRootAndScaleJob writes: the received hips world pose with the live hips
+                // local rotation divided back out, which lands on the hips' parent.
+                quaternion derivedRoot = math.mul(worldFacing, rig.Chain);
+                quaternion anatomical = math.mul(worldFacing, rig.Basis);
+
+                quaternion corrected = math.mul(derivedRoot,
+                    BasisGenericBoneRotationUtils.GetDerivedRootToCharacterBasis(mapping));
+
+                Assert.That(AngleBetween(corrected, anatomical), Is.LessThan(0.01f),
+                    $"{rig.Name}: corrected root must face where the avatar faces");
+
+                if (AngleBetween(rig.Chain, rig.Basis) > 1f)
+                {
+                    Assert.That(AngleBetween(derivedRoot, anatomical), Is.GreaterThan(170f),
+                        $"{rig.Name}: this rig is only interesting because the raw root is the wrong " +
+                        "way round — if it stops being, the correction above is proving nothing");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Half a measurement must not move an avatar that reads correctly today: every incomplete
+        /// case degrades to the raw root frame, which is the behaviour that was already there.
+        /// </summary>
+        [Test]
+        public void DerivedRootCorrection_IsIdentityWithoutBothHipsRestRotations()
+        {
+            Assert.That(AngleDeg(BasisGenericBoneRotationUtils.GetDerivedRootToCharacterBasis(null)),
+                Is.LessThan(0.01f), "no mapping at all");
+
+            Assert.That(AngleDeg(BasisGenericBoneRotationUtils.GetDerivedRootToCharacterBasis(new BasisTransformMapping())),
+                Is.LessThan(0.01f), "a mapping calibration has not filled in yet");
+
+            // RecordPoses stores a bone the rig does not have as an all-zero coords pair.
+            BasisTransformMapping absent = new BasisTransformMapping();
+            absent.TposeLocal[HumanBodyBones.Hips] = default;
+            absent.TposeFromRoot[HumanBodyBones.Hips] = default;
+            Assert.That(AngleDeg(BasisGenericBoneRotationUtils.GetDerivedRootToCharacterBasis(absent)),
+                Is.LessThan(0.01f), "an all-zero coords pair is not a rotation");
+        }
+
+        /// <summary>
         /// The wire format changed meaning without changing shape — same fields, same bits, same
         /// bytes — so a v45 peer and a v46 peer would happily parse each other's packets and both
         /// render nonsense. Only the version gate stops that, which makes the bump part of the
@@ -757,18 +1019,160 @@ namespace Basis.Tests.Sync
         public void PacketSize_IsUnchangedByTheRepresentation()
         {
             // Conjugation is an isometry of SO(3), so the generic-space remap cannot alter any
-            // bone's bit cost. v47 DID move the total — by dropping the finger rotations entirely,
-            // which is a change of CONTENT, not of axes — so what this pins is the explicit bone
-            // region, the only part a change of representation could have disturbed.
-            byte[] bpc = BasisBoneRotationCompression.GetBpcTable(BasisAvatarBitPacking.BitQuality.High);
+            // bone's bit cost. v47 moved the total by dropping finger rotations, and v52 moved it
+            // again by shipping restricted-DOF joints as angles — both are changes of CONTENT.
+            // What this pins is the current explicit bone region so a drift is deliberate:
+            // 9 x (2 + 3*12) three-DOF slots + 10 x (13 + 12) hinge/twist slots + 2 x 7 toe slots.
             int boneBits = 0;
             for (int slot = 0; slot < BasisBoneRotationCompression.WireBoneSlotCount; slot++)
-                boneBits += 2 + 3 * bpc[slot];
+                boneBits += BasisBoneRotationCompression.BoneFieldWidth(BasisAvatarBitPacking.BitQuality.High, slot);
 
-            Assert.That(boneBits, Is.EqualTo(756), "explicit bone region must not move for a change of axes");
+            Assert.That(boneBits, Is.EqualTo(606), "explicit bone region must only move deliberately");
             Assert.That(BasisBoneRotationCompression.RotationBytes(BasisAvatarBitPacking.BitQuality.High),
-                Is.EqualTo(112), "High rotation block: 756 bone bits + 140 finger bits = 896 = 112 bytes");
+                Is.EqualTo(94), "High rotation block: 606 bone bits + 140 finger bits = 746 = 94 bytes");
             Assert.That(BasisBoneRotationCompression.SyncBoneCount, Is.EqualTo(51));
+        }
+
+        // ---------- where the avatar's front is ----------
+
+        /// <summary>
+        /// A T-posed humanoid standing on the origin facing +Z, in the root-local frame
+        /// <see cref="BasisTransformMapping.TposeFromRoot"/> stores. Bones the caller nulls out are
+        /// dropped, which is how RecordPoses represents a rig that does not carry them.
+        /// </summary>
+        private static BasisTransformMapping TposedRig(bool toes = true, bool eyes = true, bool mirroredLabels = false,
+            bool leaningHead = false)
+        {
+            BasisTransformMapping rig = new BasisTransformMapping();
+
+            void Bone(HumanBodyBones bone, float x, float y, float z) =>
+                rig.TposeFromRoot[bone] = new BasisCalibratedCoords
+                {
+                    position = new Vector3(x, y, z),
+                    rotation = Quaternion.identity,
+                };
+
+            Bone(HumanBodyBones.Hips, 0f, 0.95f, 0f);
+            Bone(HumanBodyBones.Spine, 0f, 1.05f, 0f);
+            Bone(HumanBodyBones.Chest, 0f, 1.20f, 0f);
+            Bone(HumanBodyBones.Neck, 0f, 1.45f, 0f);
+            Bone(HumanBodyBones.Head, leaningHead ? 0.02f : 0f, 1.55f, leaningHead ? 0.03f : 0f);
+
+            float legSide = mirroredLabels ? -0.09f : 0.09f;
+            Bone(HumanBodyBones.LeftUpperLeg, -legSide, 0.90f, 0f);
+            Bone(HumanBodyBones.RightUpperLeg, legSide, 0.90f, 0f);
+            Bone(HumanBodyBones.LeftFoot, -legSide, 0.08f, 0f);
+            Bone(HumanBodyBones.RightFoot, legSide, 0.08f, 0f);
+
+            if (toes)
+            {
+                Bone(HumanBodyBones.LeftToes, -legSide, 0.03f, 0.12f);
+                Bone(HumanBodyBones.RightToes, legSide, 0.03f, 0.12f);
+            }
+
+            if (eyes)
+            {
+                Bone(HumanBodyBones.LeftEye, -0.03f, 1.60f, 0.08f);
+                Bone(HumanBodyBones.RightEye, 0.03f, 1.60f, 0.08f);
+            }
+
+            return rig;
+        }
+
+        /// <summary>Turns a rig round inside its own root, the way an armature authored facing -Z sits.</summary>
+        private static BasisTransformMapping TurnedAround(BasisTransformMapping rig)
+        {
+            BasisTransformMapping turned = new BasisTransformMapping();
+            foreach (var pair in rig.TposeFromRoot)
+            {
+                turned.TposeFromRoot[pair.Key] = new BasisCalibratedCoords
+                {
+                    position = new Vector3(-pair.Value.position.x, pair.Value.position.y, -pair.Value.position.z),
+                    rotation = pair.Value.rotation,
+                };
+            }
+            return turned;
+        }
+
+        private static Vector3 Facing(BasisTransformMapping rig)
+        {
+            Assert.That(BasisTransformMapping.TryComputeForwardUpFromTpose(
+                rig, out Vector3 forward, out Vector3 up, out Vector3 right), Is.True,
+                "the rig carries hips, a spine and legs - the geometry is readable");
+            Assert.That(up.y, Is.GreaterThan(0.99f), "up must come out of the spine");
+            Assert.That(Vector3.Dot(forward, up), Is.EqualTo(0f).Within(1e-3f), "forward must be level");
+            Assert.That(Vector3.Dot(right, up), Is.EqualTo(0f).Within(1e-3f), "right must be level");
+            return forward;
+        }
+
+        [Test]
+        public void ACanonicalRig_FacesItsOwnPlusZ()
+        {
+            Assert.That(Vector3.Dot(Facing(TposedRig()), Vector3.forward), Is.GreaterThan(0.99f));
+        }
+
+        [Test]
+        public void ARigAuthoredTurnedAround_ReadsItsOwnFrontNotItsRootsFront()
+        {
+            Assert.That(Vector3.Dot(Facing(TurnedAround(TposedRig())), Vector3.back), Is.GreaterThan(0.99f));
+        }
+
+        /// <summary>
+        /// The Left/Right humanoid bones are assignments a rigger makes, and a mirrored model gets
+        /// them the wrong way round often enough to matter. Deriving the front from right x up used
+        /// to hand those avatars a back-to-front basis, so the follow camera filmed them from
+        /// behind: the toes are the measurement that does not care which leg is called which.
+        /// </summary>
+        [Test]
+        public void AMirroredRigStillReadsItsFrontFromItsToes()
+        {
+            Assert.That(Vector3.Dot(Facing(TposedRig(mirroredLabels: true)), Vector3.forward), Is.GreaterThan(0.99f));
+        }
+
+        [Test]
+        public void ARigWithNoToes_ReadsItsFrontFromItsEyes()
+        {
+            Assert.That(Vector3.Dot(Facing(TposedRig(toes: false)), Vector3.forward), Is.GreaterThan(0.99f));
+            Assert.That(Vector3.Dot(Facing(TurnedAround(TposedRig(toes: false))), Vector3.back), Is.GreaterThan(0.99f));
+        }
+
+        /// <summary>
+        /// Nothing anterior left to measure, so the legs are all there is. Correctly labelled they
+        /// give the right answer; this is the one shape a mirrored rig cannot be rescued from.
+        /// </summary>
+        [Test]
+        public void ARigWithNeitherToesNorEyes_FallsBackToTheLegs()
+        {
+            Assert.That(Vector3.Dot(Facing(TposedRig(toes: false, eyes: false)), Vector3.forward),
+                Is.GreaterThan(0.99f));
+        }
+
+        /// <summary>
+        /// A head bone is a couple of centimetres off the hips on plenty of rigs, and head minus
+        /// hips is vertical: flatten it and what is left is that couple of centimetres of nothing,
+        /// which used to be normalised into a heading and swung the follow camera round by tens of
+        /// degrees. It is not a facing measurement and is no longer read as one.
+        /// </summary>
+        [Test]
+        public void AnOffAxisHeadBone_IsNotMistakenForAHeading()
+        {
+            Assert.That(Vector3.Dot(Facing(TposedRig(toes: false, eyes: false, leaningHead: true)), Vector3.forward),
+                Is.GreaterThan(0.99f));
+        }
+
+        /// <summary>The basis the wire and the camera actually consume, built off that forward.</summary>
+        [Test]
+        public void TheCharacterBasis_TurnsARigsOwnFrontIntoPlusZ()
+        {
+            BasisTransformMapping rig = TurnedAround(TposedRig());
+            Assert.That(BasisTransformMapping.TryComputeForwardUpFromTpose(
+                rig, out Vector3 forward, out Vector3 up, out _), Is.True);
+
+            quaternion basis = BasisGenericBoneRotationUtils.GetCharacterBasis(forward, up);
+            Vector3 front = math.mul(basis, new float3(0f, 0f, 1f));
+
+            Assert.That(Vector3.Dot(front, Vector3.back), Is.GreaterThan(0.99f),
+                "the basis maps canonical +Z onto where this rig's front actually points");
         }
     }
 }

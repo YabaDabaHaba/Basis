@@ -3,6 +3,11 @@
     "rootNamespace": "Basis.MediaPipe.Tests",
     "references": [
         "BasisMediaPipe",
+        "Basis Framework",
+        "BasisSDK",
+        "Basis.Framework.Sync.Tests",
+        "Unity.Mathematics",
+        "Unity.Collections",
         "UnityEngine.TestRunner"
     ],
     "includePlatforms": [

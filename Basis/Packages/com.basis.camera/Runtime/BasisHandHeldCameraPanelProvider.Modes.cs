@@ -1,81 +1,115 @@
 using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.UI;
+using CameraSettings = BasisHandHeldCameraUI.CameraSettings;
 
 namespace Basis.BasisUI.HandHeldCamera
 {
     /// <summary>
-    /// The mode picker and the section colouring it drives.
+    /// The mode picker and the settings readout.
     ///
-    /// <para>The panel carries sixteen sections across the six tabs behind this one, which is more
-    /// than anyone can hold in their head at once. A mode narrows that down twice over: it says
-    /// what the camera is for, and it paints every section with the part that section plays — set
-    /// by this mode, yours to set, or doing nothing here. Nothing is disabled; a control that has
-    /// been coloured "does nothing" still works, it just tells you first.</para>
+    /// <para>The page also reads the whole settings file back as text, which is the only place in
+    /// the panel where every value is visible at once.</para>
     /// </summary>
     public partial class BasisHandHeldCameraPanelProvider
     {
-        private PanelDropdown _modeDropdown;
-        private BasisCameraMode? _lastShownMode;
-
         /// <summary>
-        /// One tintable section: the header bar and the card of rows under it. Both are tinted so a
-        /// collapsed section still carries its colour — collapsed is when the colour is doing the
-        /// most work, because the rows that would otherwise explain the section are not on screen.
+        /// Panel ticks between refreshes of the settings readout.
+        ///
+        /// <para>It needs the whole settings file harvested off the live camera, which is the same
+        /// work a save does — cheap, but not free, and not worth doing sixty or ninety times a
+        /// second to notice a slider moved. Four times a second is faster than anyone can read a
+        /// value change.</para>
         /// </summary>
-        private sealed class SectionTintTarget
-        {
-            public BasisCameraPanelSection Kind;
-            public Image Header;
-            public Image Card;
+        private const int ModeCheckInterval = 15;
 
-            // The colour the palette gave each graphic, captured the first time it is tinted. The
-            // applied colour is kept alongside so an outside write — the user recolouring the UI
-            // palette re-runs every style component — can be spotted and the baseline retaken,
-            // rather than the tint being layered onto itself until the section turns to mud.
-            public Color HeaderBaseline;
-            public Color CardBaseline;
-            public Color HeaderApplied;
-            public Color CardApplied;
-            public bool HasBaseline;
-        }
+        private PanelDropdown _modeDropdown;
 
-        private readonly List<SectionTintTarget> _sectionTints = new List<SectionTintTarget>();
+        // The dropdown's rows, in its own order: the value each one stores.
+        private readonly List<string> _modeValues = new List<string>();
+
+        /// <summary>What the page is currently showing, so an unchanged tick repaints nothing.</summary>
+        private string _lastShownKey;
+
+        private int _modeCheckCountdown;
+
+        // The settings readout.
+        private PanelSectionToggle _readoutSection;
+        private PanelElementDescriptor _readoutGroup;
+        private PanelElementDescriptor _readoutCard;
 
         /// <summary>
-        /// The Mode tab: one row, the picker. Its description is the selected mode's own, so the
-        /// page says what you are in and what that means without repeating either.
+        /// Lines in the readout as it currently stands. The text is rewritten four times a second
+        /// but its shape almost never moves — the same rows, with different numbers in them — so
+        /// this is what separates "a value changed" from "the card is now a different height",
+        /// which is the only one of the two that is worth reflowing the page for.
+        /// </summary>
+        private int _readoutLineCount = -1;
+
+        /// <summary>
+        /// This tab's own scroll content, held so a reflow can be aimed at it directly.
+        ///
+        /// <para>The readout is rewritten on the tick whichever tab is on screen, so it cannot use
+        /// the panel's <c>ActivePageContent()</c> — from another tab that is a rect the readout is
+        /// not inside, and walking out of a chain looking for it would rebuild every layout group
+        /// between here and the canvas.</para>
+        /// </summary>
+        private RectTransform _modePageContent;
+
+        /// <summary>
+        /// The Mode tab: the picker, then the settings readout.
         ///
         /// <para>A page of its own rather than a row in the navigation column. That column is 350
         /// wide while the labelled dropdown prefab reserves 500 for its control alone, so the row
         /// overhung the column and its own label collapsed to nothing behind the control; moving the
         /// label to its own card fixed the width but left the picker past the bottom of a column
         /// that does not scroll.</para>
+        ///
+        /// <para>The picker sits loose above the readout because it is what the page is for, and
+        /// everything below it is about the mode it names. The readout is collapsible like every
+        /// other section in this panel and starts folded: it is fifty rows long, so open it is a wall
+        /// the rest of the page sits underneath, and closed it is a reference you open when you want
+        /// it. With menu-state memory on, it then reopens the way the user last left it.</para>
         /// </summary>
         private void BuildModeTab(RectTransform parent)
         {
+            _modePageContent = parent;
+
             _modeDropdown = PanelDropdown.CreateNewEntry(parent);
             _modeDropdown.Descriptor.SetTitle(BasisLocalization.Get("camera.modePreset"));
-            // A tooltip, not a line of the page. What modes are for is read once; what the current
-            // one does is read every time, and only one of the two earns the space under the row.
-            _modeDropdown.Descriptor.SetTooltip(BasisLocalization.Get("camera.modePreset.description"));
-            // The dropdown's value is the localization key, not the translated text: two modes that
-            // happened to translate to the same words would otherwise be indistinguishable to the
-            // value lookup, and the selection would follow the language.
-            List<string> keys = BuildModeKeys();
-            _modeDropdown.AssignLocalizedEntries(keys, keys);
+            BuildModeList();
             _modeDropdown.OnValueChanged = _ => OnModeSelected();
+
+            _readoutSection = PanelSectionToggle.CreateNewEntry(parent);
+            _readoutGroup = PanelSectionToggleHelpers.CreateCollapsibleContentGroup(
+                _readoutSection, parent, BasisLocalization.Get("camera.userMode.readout"), false);
+            BuildSettingsReadout(_readoutGroup.ContentParent);
+            PanelSectionToggleHelpers.FinalizeCollapsibleGroup(
+                _readoutSection, _readoutGroup, false, OnSectionExpanded);
         }
 
-        private static List<string> BuildModeKeys()
+        /// <summary>
+        /// Fills the dropdown with the built-in modes.
+        ///
+        /// <para>Values are the localization keys, never the text on the row:
+        /// <see cref="PanelDropdown"/> resolves a selection by string-matching the entry, so two
+        /// modes that translate alike would both resolve to the first match.</para>
+        /// </summary>
+        private void BuildModeList()
         {
-            List<string> keys = new List<string>();
+            if (_modeDropdown == null) return;
+
+            _modeValues.Clear();
+            List<string> labels = new List<string>();
+
             for (int Index = 0; Index < BasisCameraModes.Ordered.Length; Index++)
             {
-                keys.Add(BasisCameraModes.Get(BasisCameraModes.Ordered[Index]).TitleKey);
+                BasisCameraModeDescriptor descriptor = BasisCameraModes.Get(BasisCameraModes.Ordered[Index]);
+                _modeValues.Add(descriptor.TitleKey);
+                labels.Add(BasisLocalization.Get(descriptor.TitleKey));
             }
 
-            return keys;
+            _modeDropdown.AssignEntries(new List<string>(_modeValues), labels);
+            _lastShownKey = null;
         }
 
         private void OnModeSelected()
@@ -106,146 +140,158 @@ namespace Basis.BasisUI.HandHeldCamera
         }
 
         /// <summary>
-        /// Files every built section for tinting. Called once the tabs are built, since the section
-        /// and group handles are assigned as each tab is populated.
+        /// Reflows one of this tab's sections after its content changed height.
+        ///
+        /// <para>uGUI layout groups do not follow a child that grew, and the group's own root is
+        /// measured by its parent before its content has resized — so the rebuild has to run
+        /// outward from the rows that actually changed, innermost first, stopping at this page.
+        /// </para>
         /// </summary>
-        private void RegisterSectionTints()
+        private void RebuildModeLayout(PanelElementDescriptor group)
         {
-            _sectionTints.Clear();
+            if (group == null || _modePageContent == null) return;
 
-            AddSectionTint(BasisCameraPanelSection.Actions, _actionSection, _actionGroup);
-            AddSectionTint(BasisCameraPanelSection.Lens, _lensSection, _lensGroup);
-            AddSectionTint(BasisCameraPanelSection.DepthOfField, _dofSection, _dofGroup);
-            AddSectionTint(BasisCameraPanelSection.Colour, _colorSection, _colorGroup);
-            AddSectionTint(BasisCameraPanelSection.Effects, _effectsSection, _effectsGroup);
-            AddSectionTint(BasisCameraPanelSection.Output, _outputSection, _outputGroup);
-            AddSectionTint(BasisCameraPanelSection.Follow, _followSection, _followGroup);
-            AddSectionTint(BasisCameraPanelSection.Cinematic, _cinematicSection, _cinematicGroup);
-            AddSectionTint(BasisCameraPanelSection.Composition, _compositionSection, _compositionGroup);
-            AddSectionTint(BasisCameraPanelSection.Orbit, _orbitSection, _orbitGroup);
-            AddSectionTint(BasisCameraPanelSection.Noise, _noiseSection, _noiseGroup);
-            AddSectionTint(BasisCameraPanelSection.Dolly, _dollySection, _dollyGroup);
-            AddSectionTint(BasisCameraPanelSection.Background, _backgroundSection, _backgroundGroup);
-            AddSectionTint(BasisCameraPanelSection.Layers, _layersSection, _layersGroup);
-            AddSectionTint(BasisCameraPanelSection.Performance, _performanceSection, _performanceGroup);
-            AddSectionTint(BasisCameraPanelSection.Gizmos, _gizmoSection, _gizmoGroup);
+            PanelElementDescriptor.RebuildLayoutChain(group.ContentParent, _modePageContent);
         }
 
-        private void AddSectionTint(
-            BasisCameraPanelSection kind,
-            PanelSectionToggle section,
-            PanelElementDescriptor group)
+        // ---------- The settings, as text ----------
+
+        private void BuildSettingsReadout(RectTransform content)
         {
-            Image header = section != null && section.Descriptor != null
-                ? section.Descriptor.ElementBaseImage
-                : null;
-            Image card = group != null ? group.ElementBaseImage : null;
+            _readoutCard = PanelElementDescriptor.CreateNew(
+                PanelElementDescriptor.ElementStyles.Group, content);
 
-            // Not every element prefab ships a background graphic, and a section can be absent
-            // entirely on a platform that compiles its contents out.
-            if (header == null && card == null) return;
-
-            _sectionTints.Add(new SectionTintTarget { Kind = kind, Header = header, Card = card });
+            // The section header already names it, and the card has fifty rows to fit — so it
+            // gives back both reservations it would otherwise hold beside a title it does not
+            // have, and the text gets the width of the page instead of what is left of it.
+            _readoutCard.SetTitle(string.Empty);
+            if (_readoutCard.IconBackground != null) _readoutCard.IconBackground.SetActive(false);
+            ReleaseControlSlot(_readoutCard);
         }
 
         /// <summary>
-        /// Repaints every section for the given mode. Safe to call every tick: each graphic is only
-        /// written when its colour is not already the one this method last chose.
+        /// Writes the harvested file out into the readout, with the rows that have left the mode
+        /// coloured. <see cref="PanelElementDescriptor"/> drops a description identical to the one
+        /// already showing, so a camera nobody is touching costs one string compare rather than a
+        /// text layout.
+        ///
+        /// <para>The comparison is against <see cref="BasisHandHeldCamera.ComparedMode"/> rather
+        /// than the camera's current mode, because the two only differ once something has been
+        /// changed — which is the only time there is anything to colour.</para>
         /// </summary>
-        private void ApplySectionTints(BasisCameraMode mode)
+        private void RefreshReadout(CameraSettings live)
         {
-            for (int Index = 0; Index < _sectionTints.Count; Index++)
+            if (_readoutCard == null || _activeCamera == null || live == null) return;
+
+            string text = BasisCameraSettingsReadout.Build(
+                live,
+                (int)_activeCamera.PinSpace,
+                _activeCamera.MetaData,
+                _activeCamera.CompareToMode(_activeCamera.ComparedMode));
+
+            _readoutCard.SetRichDescription(text);
+
+            // A changed number leaves the card exactly as tall as it was, and reflowing the page
+            // four times a second for that would be most of what this tab costs. Only a change in
+            // how many rows there are can move the height, and that is what is watched.
+            int lines = CountLines(text);
+            if (lines == _readoutLineCount) return;
+
+            _readoutLineCount = lines;
+            RebuildModeLayout(_readoutGroup);
+        }
+
+        private static int CountLines(string text)
+        {
+            int lines = 1;
+            for (int Index = 0; Index < text.Length; Index++)
             {
-                SectionTintTarget target = _sectionTints[Index];
-
-                // Sections are destroyed with the panel and rebuilt on the next open, so a stale
-                // entry here means a rebuild raced this tick rather than anything being wrong.
-                if (target.Header == null && target.Card == null) continue;
-
-                if (!target.HasBaseline)
-                {
-                    if (target.Header != null) target.HeaderBaseline = target.Header.color;
-                    if (target.Card != null) target.CardBaseline = target.Card.color;
-                    target.HasBaseline = true;
-                }
-
-                TintGraphic(target.Header, mode, target.Kind, ref target.HeaderBaseline, ref target.HeaderApplied);
-                TintGraphic(target.Card, mode, target.Kind, ref target.CardBaseline, ref target.CardApplied);
+                if (text[Index] == '\n') lines++;
             }
+
+            return lines;
         }
 
-        private static void TintGraphic(
-            Image image,
-            BasisCameraMode mode,
-            BasisCameraPanelSection section,
-            ref Color baseline,
-            ref Color applied)
+        /// <summary>The mode in control.</summary>
+        private BasisCameraModeDescriptor ResolveActiveDescriptor()
         {
-            if (image == null) return;
+            if (_activeCamera == null) return BasisCameraModes.Get(BasisCameraMode.Custom);
 
-            // Anything other than what was written last time came from outside this panel — a
-            // palette change is the one that happens in practice — so that colour is the new
-            // baseline. Without this the tint would be blended on top of the previous tint.
-            if (image.color != applied) baseline = image.color;
-
-            Color tinted = BasisCameraModes.TintFor(mode, section, baseline);
-            if (image.color != tinted) image.color = tinted;
-            applied = tinted;
+            return BasisCameraModes.Get(_activeCamera.CameraMode);
         }
 
         /// <summary>
-        /// Brings the dropdown, the blurb and the section colours in line with the camera's mode.
-        /// Change-gated on the mode, because the tints are a per-section write and the description
-        /// is a text layout — neither is worth redoing on a tick that changed nothing.
+        /// Brings the dropdown and the blurb in line with the camera's mode. Change-gated on which
+        /// mode is showing, because the description is a text layout — not worth redoing on a tick
+        /// that changed nothing.
         /// </summary>
         private void RefreshModeVisuals(bool force = false)
         {
             if (_activeCamera == null) return;
 
-            BasisCameraMode mode = _activeCamera.CameraMode;
-            if (!force && _lastShownMode == mode) return;
-            _lastShownMode = mode;
+            BasisCameraModeDescriptor descriptor = ResolveActiveDescriptor();
+            string key = descriptor.TitleKey;
 
-            BasisCameraModeDescriptor descriptor = BasisCameraModes.Get(mode);
+            if (!force && _lastShownKey == key) return;
+
+            // Not while it is open: moving the selection out from under an expanded dropdown
+            // scrolls it and highlights a different row mid-choice.
+            bool expanded = _modeDropdown?.DropdownComponent != null &&
+                            _modeDropdown.DropdownComponent.IsExpanded;
 
             if (_modeDropdown != null)
             {
-                if (System.Array.IndexOf(BasisCameraModes.Ordered, mode) >= 0)
+                if (!expanded && _modeValues.Contains(key))
                 {
-                    _modeDropdown.SetValueWithoutNotify(descriptor.TitleKey);
+                    _modeDropdown.SetValueWithoutNotify(key);
                 }
 
-                // The row's own description, not a card under it: the control already names the
-                // mode, so a second copy of the name and a second paragraph said nothing new.
-                _modeDropdown.Descriptor.SetDescription(BasisLocalization.Get(descriptor.DescriptionKey));
+                // A tooltip, not a line of the page: the control already names the mode, so the
+                // paragraph about it is worth a hover but not the height under every row.
+                _modeDropdown.Descriptor.SetTooltip(BasisLocalization.Get(descriptor.DescriptionKey));
             }
 
-            ApplySectionTints(mode);
+            // Only recorded once the control actually shows it. Caching a key the dropdown was too
+            // busy to take would leave the picker naming the mode before last, permanently.
+            _lastShownKey = expanded ? null : key;
         }
 
         /// <summary>
         /// Per-tick half: re-derives the mode from the live camera so a setting changed anywhere —
-        /// this panel, the prop's own HUD, or another mode's controls — moves the label to Custom,
-        /// and re-asserts the tints so an outside repaint cannot leave the page half-coloured.
+        /// this panel, the prop's own HUD, or another mode's controls — moves the label to Custom.
         /// </summary>
         private void TickModeState()
         {
             if (_activeCamera == null) return;
 
-            if (_activeCamera.RefreshCameraMode())
+            bool changed = _activeCamera.RefreshCameraMode();
+
+            if (--_modeCheckCountdown <= 0)
             {
-                RefreshModeVisuals(force: true);
-                return;
+                _modeCheckCountdown = ModeCheckInterval;
+                if (_activeCamera.HandHeld != null) RefreshReadout(_activeCamera.HandHeld.CaptureSettings());
             }
 
-            ApplySectionTints(_activeCamera.CameraMode);
+            if (changed) RefreshModeVisuals(force: true);
         }
 
         private void ClearModeReferences()
         {
+            ClearBodyReferences();
+
             _modeDropdown = null;
-            _lastShownMode = null;
-            _sectionTints.Clear();
+            _lastShownKey = null;
+            _modeValues.Clear();
+            _modeCheckCountdown = 0;
+
+            _readoutSection = null;
+            _readoutGroup = null;
+            _readoutCard = null;
+            _modePageContent = null;
+
+            // The card is rebuilt empty on the next open, so a remembered count would skip the one
+            // write that actually changes its height — going from nothing to fifty rows.
+            _readoutLineCount = -1;
         }
     }
 }

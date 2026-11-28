@@ -3,16 +3,23 @@
     "rootNamespace": "",
     "references": [
         "Unity.Mathematics",
-        "LiteNetLib",
         "BasisNetworkCore",
         "BasisDebug",
         "Cilbox",
         "BasisEventDriver",
         "BasisSDK",
         "Basis Framework",
+        "SteamAudioUnity",
+        "glTFast",
+        "BasisCommon",
+        "BasisSettings",
         "BasisMediaPlayer",
         "BasisSDKEditor",
-        "HVR.Basis.Comms"
+        "BasisEditor",
+        "HVR.Basis.Comms",
+        "BasisExamples",
+        "Unity.InputSystem",
+        "Unity.TextMeshPro"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],
@@ -21,6 +28,12 @@
     "precompiledReferences": [],
     "autoReferenced": true,
     "defineConstraints": [],
-    "versionDefines": [],
+    "versionDefines": [
+        {
+            "name": "com.basis.examples",
+            "expression": "",
+            "define": "BASIS_HAS_EXAMPLES"
+        }
+    ],
     "noEngineReferences": false
 }

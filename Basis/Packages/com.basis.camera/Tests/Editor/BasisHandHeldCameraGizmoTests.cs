@@ -121,5 +121,31 @@ namespace Basis.Tests.Camera
             Assert.That(gizmos.IsLayerEnabled(BasisCameraGizmoLayers.PinState), Is.True);
             Assert.That(gizmos.Layers, Is.EqualTo(BasisCameraGizmoLayers.PinState));
         }
+
+        [Test]
+        public void GizmosDefaultToALayerTheCaptureCameraCannotSee()
+        {
+            // Gizmos are debug drawing for whoever is operating the thing they describe. Sharing a
+            // layer with the world puts every one of them — tracker markers, IK probes, the dolly
+            // track, this camera's own frustum — into every photo, 360 and video frame the handheld
+            // camera takes. Pinning the two together means moving either one fails here first.
+            // BasisGizmoManager.RenderInAllCameras is the one thing allowed to ask for the world's
+            // layer, so this pins the default it starts from rather than whatever it is set to now.
+            bool originalAllCameras = BasisGizmoManager.RenderInAllCameras;
+            int originalLayer = BasisGizmoManager.RenderLayer;
+            try
+            {
+                BasisGizmoManager.RenderInAllCameras = false;
+                Assert.That(BasisGizmoManager.DefaultRenderLayer, Is.EqualTo(BasisCameraCaptureLayers.Marker),
+                    "Gizmos must default to the layer the capture camera culls.");
+                Assert.That(BasisGizmoManager.RenderLayer, Is.EqualTo(BasisCameraCaptureLayers.Marker),
+                    "Nothing should have moved the shared gizmo layer off its default.");
+            }
+            finally
+            {
+                BasisGizmoManager.RenderInAllCameras = originalAllCameras;
+                BasisGizmoManager.RenderLayer = originalLayer;
+            }
+        }
     }
 }

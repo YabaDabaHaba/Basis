@@ -1,3 +1,4 @@
+using System;
 using JetBrains.Annotations;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -31,6 +32,9 @@ namespace Basis.BasisUI
         /// </summary>
         protected virtual Selectable InteractableTarget => null;
 
+        /// <summary>True while the pointer is over this control.</summary>
+        public bool PointerInside => _pointerInside;
+
         /// <summary>True when this control has no Selectable, or its Selectable is interactable.</summary>
         public bool IsInteractable
         {
@@ -47,9 +51,60 @@ namespace Basis.BasisUI
         /// </summary>
         public virtual bool HasResetDefault => false;
 
+        public virtual bool HasPanelOptions => HasResetDefault;
+
+        public virtual string BoundSettingKey => null;
+
+        public string ShareTitleKey { get; set; }
+
+        /// <summary>Key of a toggle registered with <see cref="BasisSettingFavourites.RegisterLive"/>, so a control with no settings binding can still be favourited.</summary>
+        public string LiveFavouriteKey { get; set; }
+
+        public virtual bool CanShareSetting => false;
+
+        public virtual bool TryGetShareValue(out string type, out string value, out string display)
+        {
+            type = null;
+            value = null;
+            display = null;
+            return false;
+        }
+
+        public virtual bool TryReadShareValue(string type, string value, out string shared, out string current, out bool unchanged)
+        {
+            shared = null;
+            current = null;
+            unchanged = false;
+            return false;
+        }
+
+        public virtual bool TryApplyShareValue(string type, string value) => false;
+
         /// <summary>Asks to reset this control to its default. No-op unless the control supports it.</summary>
         public virtual void RequestReset()
         {
+        }
+
+        /// <summary>
+        /// Writes this control's default straight in, with no window and no question. The gesture on
+        /// a single control asks first; a section reset has already asked once for the whole section,
+        /// so its rows are written rather than each opening a confirmation of its own.
+        /// </summary>
+        public virtual void ApplyResetToDefault()
+        {
+        }
+
+        /// <summary>
+        /// Describes how this control's bound setting currently differs from its default, for the
+        /// panel Reset dialogue's list of what a page reset would change. False when the control
+        /// has no settings binding or its value already is the default.
+        /// </summary>
+        public virtual bool TryDescribeSettingChange(out string label, out string currentText, out string defaultText)
+        {
+            label = null;
+            currentText = null;
+            defaultText = null;
+            return false;
         }
 
         /// <summary>
@@ -68,6 +123,15 @@ namespace Basis.BasisUI
         }
 
         /// <summary>
+        /// Optional lazy source for the hover tooltip, checked before the descriptor's own text.
+        /// The bar only reads a tooltip when the pointer arrives, so a row whose text changes
+        /// continuously (live distances, "joined Xs ago") can supply it here instead of pushing a
+        /// freshly formatted string through <see cref="PanelElementDescriptor.SetTooltip"/> every
+        /// tick — that per-tick string is work nobody ever sees.
+        /// </summary>
+        public Func<string> TooltipProvider;
+
+        /// <summary>
         /// Text shown in the hover tooltip bar. While disabled with a reason, that reason is
         /// shown so a greyed-out control explains itself. Otherwise prefers the element's
         /// description, falling back to its title — controls like toggles/sliders/dropdowns
@@ -78,6 +142,11 @@ namespace Basis.BasisUI
             get
             {
                 if (!IsInteractable && !string.IsNullOrEmpty(_disabledReason)) return _disabledReason;
+                if (TooltipProvider != null)
+                {
+                    string live = TooltipProvider();
+                    if (!string.IsNullOrEmpty(live)) return live;
+                }
                 if (!Descriptor) return null;
                 if (!string.IsNullOrEmpty(Descriptor.Tooltip)) return Descriptor.Tooltip;
                 return string.IsNullOrEmpty(Descriptor.Description) ? Descriptor.Title : Descriptor.Description;
@@ -87,19 +156,35 @@ namespace Basis.BasisUI
         /// <summary>
         /// What the tooltip bar actually shows: the control's own text, plus the reset gesture
         /// while there is a default to go back to. Nothing else advertises that gesture, and a
-        /// hover is the moment it is about to be useful.
+        /// hover is the moment it is about to be useful. A joystick bind being armed — or already
+        /// holding this control — takes that spot instead, since it is the more immediate offer.
         /// </summary>
-        private string HoverTooltipText
+        protected virtual string HoverTooltipText
         {
             get
             {
                 string text = TooltipText;
-                if (!HasResetDefault || !IsInteractable) return text;
+                if (!IsInteractable) return text;
 
-                string hint = BasisPanelResetGesture.HintText;
+                string hint = BasisPanelJoystickBind.HintFor(this);
+                if (string.IsNullOrEmpty(hint))
+                {
+                    if (!HasPanelOptions) return text;
+                    hint = BasisPanelResetGesture.Hint(this is PanelButton);
+                }
                 if (string.IsNullOrEmpty(hint)) return text;
                 return string.IsNullOrEmpty(text) ? hint : $"{text} — {hint}";
             }
+        }
+
+        /// <summary>
+        /// Re-pushes this control's tooltip into the bar, for controls whose text changes while
+        /// the pointer is still on them — a dropdown moving between its open options, say.
+        /// </summary>
+        protected void RefreshHoverTooltip()
+        {
+            if (!_pointerInside) return;
+            BasisMainMenu.ShowTooltip(HoverTooltipText);
         }
 
         public virtual void OnPointerEnter(PointerEventData eventData)

@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -6,7 +7,6 @@ using Basis.Scripts.Avatar;
 using Basis.Scripts.BasisSdk;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Networking;
-using Unity.Profiling;
 using UnityEngine;
 
 /// <summary>
@@ -21,7 +21,8 @@ using UnityEngine;
 /// avatar replaces the loading dummy. It also fronts the player while their real avatar
 /// downloads, has no build for this platform, or failed to load.
 /// </summary>
-public static class BasisAvatarFarLOD
+[AutoStaticsCleanup]
+public static partial class BasisAvatarFarLOD
 {
     /// <summary>Master switch. When false, players without a real avatar show the loading dummy.</summary>
     public static bool Enabled;
@@ -42,10 +43,8 @@ public static class BasisAvatarFarLOD
     // Tick runs under the transmit marker, which reports one number for the whole loop. These
     // separate the budgeted swaps — the only work here that costs milliseconds — from the
     // per-player flag reconciliation, so a spike says which one it was.
-    static readonly ProfilerMarker sMarkerFarInstall = new ProfilerMarker("BasisDriver.Network.Transmit.FarLodInstall");
-    static readonly ProfilerMarker sMarkerFarReload = new ProfilerMarker("BasisDriver.Network.Transmit.FarLodReload");
 
-    private static readonly System.Diagnostics.Stopwatch sTransitionClock = new System.Diagnostics.Stopwatch();
+    [NoAutoStaticsCleanup] private static readonly System.Diagnostics.Stopwatch sTransitionClock = new System.Diagnostics.Stopwatch();
     private static long sTransitionBudgetTicks = long.MaxValue;
 
     /// <summary>
@@ -62,6 +61,10 @@ public static class BasisAvatarFarLOD
     /// </summary>
     public static void BeginTickBudget()
     {
+        // Retires far avatar versions whose last wearer went away. Deliberately here and not in
+        // the release itself: that runs inside Unity's destruction pass, where the prototype and
+        // its holder cannot be reliably destroyed. See DrainPendingTeardowns.
+        BasisFarAvatarBuilder.DrainPendingTeardowns();
         sTransitionClock.Reset();
         sTransitionBudgetTicks = (long)(MaxTransitionMillisecondsPerTick * (System.Diagnostics.Stopwatch.Frequency / 1000.0));
         sTickUnscaledTime = Time.unscaledTime;
@@ -78,7 +81,7 @@ public static class BasisAvatarFarLOD
     private static void ChargedReload(BasisRemotePlayer remote)
     {
         sTransitionClock.Start();
-        using (sMarkerFarReload.Auto())
+        using (BasisNetworkMarkers.TransmitFarLodReload.Auto())
         {
             remote.ReloadAvatar();
         }
@@ -138,7 +141,7 @@ public static class BasisAvatarFarLOD
         {
             transitionBudget--;
             sTransitionClock.Start();
-            using (sMarkerFarReload.Auto())
+            using (BasisNetworkMarkers.TransmitFarLodReload.Auto())
             {
                 BasisAvatarFactory.RemoveOldAvatarAndLoadFallback(remote, Vector3.zero, Quaternion.identity);
             }
@@ -204,7 +207,7 @@ public static class BasisAvatarFarLOD
                 {
                     bool installed;
                     sTransitionClock.Start();
-                    using (sMarkerFarInstall.Auto())
+                    using (BasisNetworkMarkers.TransmitFarLodInstall.Auto())
                     {
                         installed = BasisFarAvatarBuilder.TryInstall(remote);
                     }
@@ -225,7 +228,7 @@ public static class BasisAvatarFarLOD
             ChargedReload(remote);
         }
         else if (!wantsFar && !wearingFar && !remote.IsConsideredFallBackAvatar && !remote.IsLoadingAnAvatar &&
-                 ((!remote.InAvatarRange && !remote.AlwaysShowAvatar) || remote.HasFailedAvatarLoadGlobally))
+                 ((!remote.InAvatarRange && !remote.AvatarAlwaysLoaded) || remote.HasFailedAvatarLoadGlobally))
         {
             // A real avatar was kept up for a pending far install whose payload then died
             // (refused parse / cleared) — without this it would stay loaded past the range
@@ -241,7 +244,7 @@ public static class BasisAvatarFarLOD
             // one of the gates is refusing; name it instead of sitting silent. The master
             // switch being off is a setting, not a refusal — no warning for it.
             remote.FarLodNextFetchRetryTime = sTickUnscaledTime + 10f;
-            BasisDebug.LogWarning($"Far avatar for {remote.DisplayName} has a payload but is gated: enabled={Enabled} blocked={remote.IsEffectivelyBlocked} alwaysShow={remote.AlwaysShowAvatar}", BasisDebug.LogTag.Avatar);
+            BasisDebug.LogWarning($"Far avatar for {remote.DisplayName} has a payload but is gated: enabled={Enabled} blocked={remote.IsEffectivelyBlocked} alwaysShow={remote.AvatarAlwaysLoaded}", BasisDebug.LogTag.Avatar);
         }
     }
 
@@ -249,7 +252,7 @@ public static class BasisAvatarFarLOD
     /// Should this player be wearing the far avatar right now? No avatar-range check beyond
     /// the InAvatarRange flag: the far avatar IS the beyond-range representation, so a range
     /// of zero simply means everyone wears their far avatar; UseAvatarFarLod off is the
-    /// switch that drops players to the loading dummy instead. For AlwaysShowAvatar players
+    /// switch that drops players to the loading dummy instead. For always-loaded players
     /// the far avatar only bridges downloads and dead loads.
     /// </summary>
     public static bool WantsFarAvatar(BasisRemotePlayer remote)
@@ -257,7 +260,7 @@ public static class BasisAvatarFarLOD
         bool wantsFar = Enabled &&
             !remote.IsEffectivelyBlocked && remote.HasFarLodPayload &&
             (!remote.InAvatarRange || remote.HasFailedAvatarLoadGlobally || remote.IsLoadingAnAvatar);
-        if (remote.AlwaysShowAvatar && !remote.IsLoadingAnAvatar && !remote.HasFailedAvatarLoadGlobally)
+        if (remote.AvatarAlwaysLoaded && !remote.IsLoadingAnAvatar && !remote.HasFailedAvatarLoadGlobally)
         {
             wantsFar = false;
         }
@@ -275,7 +278,7 @@ public static class BasisAvatarFarLOD
         return Enabled &&
             !remote.IsEffectivelyBlocked && remote.HasFarLodPayload &&
             (!remote.InAvatarRange || remote.HasFailedAvatarLoadGlobally) &&
-            !(remote.AlwaysShowAvatar && !remote.HasFailedAvatarLoadGlobally);
+            !(remote.AvatarAlwaysLoaded && !remote.HasFailedAvatarLoadGlobally);
     }
 
     /// <summary>
@@ -306,7 +309,6 @@ public static class BasisAvatarFarLOD
         }
         if (string.IsNullOrEmpty(connector.FarLodBase64))
         {
-            BasisDebug.Log($"Avatar bee for {remote.DisplayName} carries no far avatar payload — staying on the fallback.", BasisDebug.LogTag.Avatar);
             // Remember that this source was inspected and had nothing — stops the transmit
             // tick's fetch retry from re-reading a known payload-less bee forever.
             remote.FarLodOverrideSource = source;
@@ -328,7 +330,7 @@ public static class BasisAvatarFarLOD
         }
     }
 
-    private static readonly SemaphoreSlim sConnectorFetchGate = new SemaphoreSlim(4);
+    [NoAutoStaticsCleanup] private static readonly SemaphoreSlim sConnectorFetchGate = new SemaphoreSlim(4);
 
     /// <summary>
     /// Fetches just the bee connector (two ranged requests, no bundle download) for a player

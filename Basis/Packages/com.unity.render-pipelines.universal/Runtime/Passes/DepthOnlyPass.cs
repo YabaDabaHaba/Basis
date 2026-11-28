@@ -53,7 +53,7 @@ namespace UnityEngine.Rendering.Universal.Internal
 
         private static void ExecutePass(RasterCommandBuffer cmd, RendererList rendererList)
         {
-            using (new ProfilingScope(cmd, ProfilingSampler.Get(URPProfileId.DepthPrepass)))
+            using (new ProfilingScope(cmd, URPProfilingSamplers.DepthPrepass))
             {
                 cmd.DrawRendererList(rendererList);
             }
@@ -61,6 +61,7 @@ namespace UnityEngine.Rendering.Universal.Internal
 
         private class PassData
         {
+            internal System.IntPtr basisVrs;
             internal RendererListHandle rendererList;
         }
 
@@ -95,32 +96,20 @@ namespace UnityEngine.Rendering.Universal.Internal
                 if (cameraData.xr.enabled)
                 {
                     builder.EnableFoveatedRasterization(cameraData.xr.supportsFoveatedRendering && cameraData.xrUniversal.canFoveateIntermediatePasses);
-                    // Apply MultiviewRenderRegionsCompatible flag only to the peripheral view in Quad Views
-                    if (cameraData.xr.multipassId == 0)
+                    // Multiview render regions are incompatible with the inner (foveal) pass in Quad View
+                    if (!cameraData.xr.isQuadViewInnerPass)
                     {
                         builder.SetExtendedFeatureFlags(ExtendedFeatureFlags.MultiviewRenderRegionsCompatible);
                     }
                 }
 
-#if !UNITY_ANDROID
-                // Basis VRS injection: match the opaque pass's shading rate so depth priming
-                // stays consistent for cutout / per-fragment-depth shaders. Skipped on XR
-                // hardware foveation so we never override native foveated rendering.
-                if (frameData.Contains<UniversalShadingRateData>())
-                {
-                    var basisVrs = frameData.Get<UniversalShadingRateData>();
-                    bool xrFoveated = cameraData.xr.enabled && cameraData.xr.supportsFoveatedRendering;
-                    if (basisVrs.isValid && basisVrs.shadingRateImage.IsValid() && !xrFoveated)
-                    {
-                        builder.SetShadingRateImageAttachment(basisVrs.shadingRateImage);
-                        builder.SetShadingRateCombiner(ShadingRateCombinerStage.Fragment, ShadingRateCombiner.Override);
-                    }
-                }
-#endif
+                passData.basisVrs = UniversalShadingRateData.TryBind(builder, frameData);
 
                 builder.SetRenderFunc(static (PassData data, RasterGraphContext context) =>
                 {
+                    UniversalShadingRateData.BeginNative(context.cmd, data.basisVrs);
                     ExecutePass(context.cmd, data.rendererList);
+                    UniversalShadingRateData.EndNative(context.cmd, data.basisVrs);
                 });
             }
         }

@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Scripts.BasisSdk.Helpers;
 using Basis.Scripts.BasisSdk.Players;
@@ -8,80 +9,38 @@ using UnityEngine;
 using Basis.IK;
 namespace Basis.Scripts.Device_Management.Devices.Desktop
 {
-    /// <summary>
-    /// Provides simulated eye-tracking input for desktop mode.
-    /// Handles look rotation via mouse input, device initialization, and integration with avatar drivers.
-    /// </summary>
-    public class BasisDesktopEye : BasisInput
+    [AutoStaticsCleanup]
+    public partial class BasisDesktopEye : BasisInput
     {
-        /// <summary>
-        /// Reference to the active Unity <see cref="Camera"/> used for eye input simulation.
-        /// </summary>
         public Camera Camera;
 
-        /// <summary>
-        /// Singleton instance for global access to the desktop eye input.
-        /// </summary>
         public static BasisDesktopEye Instance;
 
         [Header("Rotation")]
 
-        /// <summary>
-        /// Current pitch rotation (X axis).
-        /// </summary>
         public float rotationPitch;
 
-        /// <summary>
-        /// Current yaw rotation (Y axis).
-        /// </summary>
         public float rotationYaw;
 
-        /// <summary>
-        /// Minimum clamped pitch angle.
-        /// </summary>
         public float minimumPitch = -89f;
 
-        /// <summary>
-        /// Maximum clamped pitch angle.
-        /// </summary>
         public float maximumPitch = 80;
 
         [Header("Mouse/Look")]
-        /// <summary>
-        /// Stores look input delta from the mouse or input system.
-        /// </summary>
         public Vector2 LookRotationVector = Vector2.zero;
         private readonly BasisLocks.LockContext LookRotationLock = BasisLocks.GetContext(BasisLocks.LookRotation);
 
-        /// <summary>
-        /// Tracks whether eye-related event subscriptions are active.
-        /// </summary>
         public bool HasEyeEvents = false;
 
-        /// <summary>
-        /// Local X position offset for the simulated eye.
-        /// </summary>
         public float X;
 
-        /// <summary>
-        /// Local Z position offset for the simulated eye.
-        /// </summary>
+        public float Y;
+
         public float Z;
 
-        /// <summary>
-        /// Screen-center aim reticle. The quad lives under the local camera so it
-        /// tracks aim for free; lifecycle is driven by <see cref="Initialize"/> and
-        /// <see cref="OnDestroy"/>. Toggle via <c>Reticle.SetEnabled(bool)</c>.
-        /// </summary>
         [Header("Reticle")]
         public BasisDesktopReticle Reticle = new BasisDesktopReticle();
 
-        /// <summary>
-        /// Initializes the eye input system for desktop usage.
-        /// Sets device coordinates, hooks into player events, and prepares tracking roles.
-        /// </summary>
-        /// <param name="ID">Identifier for this input device (default "Desktop Eye").</param>
-        /// <param name="subSystems">Name of the subsystem responsible for initialization (default "BasisDesktopManagement").</param>
         public void Initialize(string ID = "Desktop Eye", string subSystems = "BasisDesktopManagement")
         {
             BasisDebug.Log("Initializing Avatar Eye", BasisDebug.LogTag.Input);
@@ -89,12 +48,12 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             if (BasisLocalPlayer.Instance.LocalAvatarDriver != null)
             {
                 BasisDebug.Log($"Using Configured Height {BasisHeightDriver.SelectedScaledPlayerHeight}", BasisDebug.LogTag.Input);
-                ScaledDeviceCoord.position = new Vector3(X, BasisHeightDriver.SelectedScaledPlayerHeight, Z);
+                ScaledDeviceCoord.position = new Vector3(X, BasisHeightDriver.SelectedScaledPlayerHeight + Y, Z);
             }
             else
             {
                 BasisDebug.Log($"Using Fallback Height {BasisHeightDriver.FallbackHeightInMeters}", BasisDebug.LogTag.Input);
-                ScaledDeviceCoord.position = new Vector3(X, BasisHeightDriver.FallbackHeightInMeters, Z);
+                ScaledDeviceCoord.position = new Vector3(X, BasisHeightDriver.FallbackHeightInMeters + Y, Z);
             }
 
             ScaledDeviceCoord.rotation = Quaternion.identity;
@@ -136,10 +95,6 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             }
         }
 
-        /// <summary>
-        /// Handles updates when the cursor state changes (locked or free).
-        /// Adjusts <see cref="LookRotationLock"/> accordingly.
-        /// </summary>
         private void OnCursorStateChange(CursorLockMode cursor, bool newCursorVisible)
         {
             BasisDebug.Log("cursor changed to : " + cursor + " | Cursor Visible : " + newCursorVisible, BasisDebug.LogTag.Input);
@@ -162,9 +117,6 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             Reticle?.SetFocused(cursor == CursorLockMode.Locked);
         }
 
-        /// <summary>
-        /// Cleans up event subscriptions when destroyed.
-        /// </summary>
         public new void OnDestroy()
         {
             if (HasEyeEvents)
@@ -181,10 +133,6 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             base.OnDestroy();
         }
 
-        /// <summary>
-        /// Re-initializes player-specific references (camera, avatar driver, and input bindings).
-        /// Called on local avatar change.
-        /// </summary>
         public void PlayerInitialized()
         {
             BasisLocalInputActions.DesktopEyeInput = this;
@@ -198,30 +146,16 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             }
         }
 
-        /// <summary>
-        /// Removes avatar change subscriptions when disabled.
-        /// </summary>
         public void OnDisable()
         {
             BasisLocalPlayer.OnLocalAvatarChanged -= PlayerInitialized;
         }
 
-        /// <summary>
-        /// Updates the look rotation input vector.
-        /// Called externally by input actions.
-        /// </summary>
-        /// <param name="delta">Mouse or input delta vector.</param>
         public void SetLookRotationVector(Vector2 delta)
         {
             LookRotationVector = delta;
         }
 
-        /// <summary>
-        /// Applies yaw/pitch rotation based on the given input vector.
-        /// Handles mouse-look simulation for the eye.
-        /// Note: This is relative to the player's non-head rotation. The final camera rotation is that, combined with this eye rotation.
-        /// </summary>
-        /// <param name="lookVector">Delta vsector from input system.</param>
         public void HandleLookRotation(Vector2 lookVector)
         {
             if (!isActiveAndEnabled || LookRotationLock)
@@ -233,10 +167,6 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             rotationPitch -= lookVector.y * SMModuleControllerSettings.MouseSensitivty; // pitch (invert Y)
         }
 
-        /// <summary>
-        /// Main polling loop for updating eye input state.
-        /// Calculates eye position/rotation based on avatar head, crouching, and inputs deltas.
-        /// </summary>
         public override void LateDoPollData()
         {
             if (!hasRoleAssigned)
@@ -278,14 +208,13 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             rotationPitch = Mathf.Clamp(rotationPitch, minimumPitch, maximumPitch);
             Quaternion targetRot = Quaternion.Euler(rotationPitch, rotationYaw, 0);
 
-            // Handle crouching adjustment — always apply the current crouch visual
+            // Handle crouching/prone adjustment — always apply the current stance visual
             // offset. The CrouchingLock only prevents *input* from changing CrouchBlend;
             // skipping this block when locked caused the camera to snap to standing height
             // while the player was still crouched (see issue #637).
             {
                 BasisLocalPlayer Player = BasisLocalPlayer.Instance;
-                var crouchMinimum = Player.LocalCharacterDriver.MinimumCrouchPercent;
-                float heightAdj = (1 - crouchMinimum) * Player.LocalCharacterDriver.CrouchBlend + crouchMinimum;
+                float heightAdj = Player.LocalCharacterDriver.GetStanceHeightPercent();
                 // Match the space of tposeHeadWorld above (TposeLocal, pre-scale)
                 // so the subtraction is dimensionally consistent.
                 float headLocalY = BasisLocalBoneDriver.HeadControl.TposeLocal.position.y;
@@ -297,11 +226,17 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             Vector3 rotatedEyeOffset = targetRot * neutralEyeFromHead;
             Vector3 eyeWorld = tposeHeadWorld + rotatedEyeOffset;
 
-            // Pin the eye over the hips. This is what stops the eye's static forward offset ORBITING the neck
-            // every time you turn — yaw would otherwise sweep the camera sideways through an arc. The pin is
-            // right; what it also threw away was the pitch swing, which is put back immediately below.
+            // Pin the eye over the hips, then swing it around the neck with the yaw: looking left/right turns the head
+            // about the neck, so the eye's horizontal offset from the neck rotates with it and the head/neck stay put
+            // over the body. Facing forward the eye sits exactly at the pin. The pitch swing is added below.
             eyeWorld.x = X;
             eyeWorld.z = Z;
+            if (BasisLocalBoneDriver.NeckControl != null)
+            {
+                Vector3 eyeFromNeck = tposeEyeWorld - BasisLocalBoneDriver.NeckControl.TposeLocal.position;
+                eyeFromNeck.y = 0f;
+                eyeWorld += Quaternion.Euler(0f, rotationYaw, 0f) * eyeFromNeck - Quaternion.Inverse(OffsetCoords.rotation) * eyeFromNeck;
+            }
 
             // The head pitches about the BASE OF THE NECK, not about itself, so the eye rides a lever arm and is
             // carried FORWARD as the gaze tips down — look at your own feet and your eyes travel out over them.
@@ -317,15 +252,11 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             if (Basis.BasisUI.BasisSettingsDefaults.DesktopHeadSwingEnabled.RawValue &&
                 BasisLocalBoneDriver.NeckControl != null)
             {
-                BasisHeadPitchSwingInput swing;
-                swing.PitchDeg = rotationPitch;
-                swing.YawDeg = rotationYaw;
-                swing.EyeFromNeck = tposeEyeWorld - BasisLocalBoneDriver.NeckControl.TposeLocal.position;
-                swing.Strength = Basis.BasisUI.BasisSettingsDefaults.DesktopHeadSwingStrength.RawValue;
-                swing.BackwardScale = Basis.BasisUI.BasisSettingsDefaults.DesktopHeadSwingBackward.RawValue;
-
-                BasisHeadPitchSwingCore.Solve(swing, out BasisHeadPitchSwingResult swung);
-                eyeWorld += swung.Offset;
+                BasisHeadPitchSwingCore.Solve(rotationPitch, rotationYaw,
+                    tposeEyeWorld - BasisLocalBoneDriver.NeckControl.TposeLocal.position,
+                    Basis.BasisUI.BasisSettingsDefaults.DesktopHeadSwingStrength.RawValue,
+                    out Vector3 swingOffset, out _);
+                eyeWorld += swingOffset;
             }
 
             // Output transforms
@@ -335,6 +266,9 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             float deviceScale = BasisHeightDriver.AppliedUpScale;
             ScaledDeviceCoord.rotation = OffsetCoords.rotation * UnscaledDeviceCoord.rotation;
             ScaledDeviceCoord.position = OffsetCoords.position + (OffsetCoords.rotation * (UnscaledDeviceCoord.position * deviceScale));
+
+            // Apply vertical height offset
+            ScaledDeviceCoord.position += OffsetCoords.rotation * new Vector3(0f, Y * deviceScale, 0f);
 
             ControlOnlyAsDevice();
             if (IsComputingRaycast)
@@ -353,10 +287,6 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             UpdateInputEvents(HasPlayerControlSupport: false, hasPlayerRaycastSupport: true); // ui raycast
         }
         public bool IsComputingRaycast = true;
-        /// <summary>
-        /// Displays a visual tracker for the device if supported by the matched device definition.
-        /// Falls back to a generic model if needed.
-        /// </summary>
         public override void ShowTrackedVisual()
         {
             if (BasisVisualTracker == null)
@@ -376,20 +306,10 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             }
         }
 
-        /// <summary>
-        /// Plays a haptic effect.
-        /// Not implemented for desktop eye input.
-        /// </summary>
         public override void PlayHaptic(float duration = 0.25F, float amplitude = 0.5F, float frequency = 0.5F)
         {
         }
 
-        /// <summary>
-        /// Plays a sound effect for the input device.
-        /// Uses the default implementation.
-        /// </summary>
-        /// <param name="SoundEffectName">The sound effect key or name.</param>
-        /// <param name="Volume">Volume level for playback.</param>
         public override void PlaySoundEffect(string SoundEffectName, float Volume)
         {
             PlaySoundEffectDefaultImplementation(SoundEffectName, Volume);

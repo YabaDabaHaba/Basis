@@ -21,22 +21,23 @@
         "Unity.XR.Management",
         "Unity.Addressables",
         "BasisGizmos",
-        "LiteNetLib",
         "BasisNetworkCore",
         "BasisNetworkServer",
         "BasisNetworkClient",
         "BasisDebug",
         "BasisBundleManagement",
         "BasisProfiler",
-        "Unity.Services.Core",
-        "Unity.Services.Analytics",
+        "Unity.Profiling.Core",
         "BasisSettings",
         "com.cqf.urpvolumetricfog.runtime",
+        "BasisGlobalIllumination",
         "OpusSharp",
         "Basis.OpenLipSync.Runtime",
-        "Klak.Spout.Runtime",
-        "Klak.Syphon.Runtime",
-        "Basis.Eerie.Movement"
+        "Basis.Eerie.Movement",
+        "Basis.Constraints",
+        "Basis.AuthoredMotion",
+        "Unity.UnifiedRayTracing.Runtime",
+        "Basis.RTAO"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],
@@ -61,19 +62,24 @@
             "define": "BASIS_HAS_OPENXR"
         },
         {
-            "name": "com.basis.mediapipe",
+            "name": "com.basis.globalillumination",
             "expression": "",
-            "define": "BASIS_HAS_MEDIAPIPE"
+            "define": "BASIS_HAS_GI"
         },
         {
-            "name": "jp.keijiro.klak.spout",
+            "name": "com.basis.rtao",
             "expression": "",
-            "define": "BASIS_HAS_SPOUT"
+            "define": "BASIS_HAS_RTAO"
         },
         {
-            "name": "jp.keijiro.klak.syphon",
+            "name": "com.unity.modules.nvidia",
             "expression": "",
-            "define": "BASIS_HAS_SYPHON"
+            "define": "BASIS_HAS_NVIDIA"
+        },
+        {
+            "name": "com.unity.modules.amd",
+            "expression": "",
+            "define": "BASIS_HAS_AMD"
         }
     ],
     "noEngineReferences": false

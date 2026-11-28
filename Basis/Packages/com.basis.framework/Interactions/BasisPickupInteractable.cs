@@ -195,11 +195,17 @@ namespace Basis.Scripts.BasisSdk.Interactions
         public const float k_DesktopZoopMaxVelocity = 10f;
 
         /// <summary>
+        /// Desktop Shift + mouse wheel scaling: wheel steps needed to cross the whole
+        /// <see cref="minScalePercent"/> to <see cref="maxScalePercent"/> range.
+        /// </summary>
+        public const float k_DesktopScaleStepsAcrossRange = 20f;
+
+        /// <summary>
         /// Lock context used to temporarily pause head/camera updates while rotating in desktop.
         /// </summary>
         private readonly BasisLocks.LockContext HeadLock = BasisLocks.GetContext(BasisLocks.LookRotation);
 
-        private static string headPauseRequestName;
+        private string headPauseRequestName;
 
         private bool pauseHead = false;
         private Vector3 targetOffset = Vector3.zero;
@@ -250,6 +256,22 @@ namespace Basis.Scripts.BasisSdk.Interactions
         /// Maximum percentage the object can be embiggened to.
         /// </summary>
         public float maxScalePercent = 200f;
+
+        /// <summary>
+        /// Uniform scale that <see cref="minScalePercent"/> and <see cref="maxScalePercent"/> are measured
+        /// against. Defaults to the scale captured in <see cref="Start"/>; objects whose scale is driven at
+        /// runtime override this so the range tracks their live size instead of an authored value.
+        /// </summary>
+        protected virtual float GestureScaleReference => _scaleAtStart.x;
+
+        /// <summary>
+        /// Applies a single gesture scale step. Objects that do not own their <see cref="Transform.localScale"/>
+        /// outright override this to route the step through their own sizing.
+        /// </summary>
+        protected virtual void ApplyGestureScaleStep(BasisTransform.Direction scaleDirection, float stepSize, float minScale, float maxScale)
+        {
+            BasisTransform.ScaleObjectBetween(transform, scaleDirection, stepSize, minScale, maxScale);
+        }
         #endregion
 
         #region Lock to Axis
@@ -292,6 +314,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
         /// </summary>
         public bool enableAutoReturn = false;
         Vector3 _positionAtStart;
+        bool _travelOriginSet;
         Quaternion _rotationAtStart;
         Vector3 _scaleAtStart;
 
@@ -331,6 +354,8 @@ namespace Basis.Scripts.BasisSdk.Interactions
         private bool _lerping;
         private bool _weldedHold;
         private bool _gripAlignedHold;
+        private Vector3 _grabPoint;
+        private Quaternion _grabSourceRotation = Quaternion.identity;
 
         /// <summary>
         /// True while this hold is actually driven by <see cref="GripPoint"/> — a welded hand hold whose
@@ -340,6 +365,24 @@ namespace Basis.Scripts.BasisSdk.Interactions
         /// easing in) would otherwise have every observer hold the object by a handle the owner is not.
         /// </summary>
         internal bool HoldIsGripAligned => _gripAlignedHold && !_lerping;
+
+        protected internal virtual bool HoldControlsKinematic => KinematicWhileInteracting;
+
+        protected internal virtual bool HoldFollowsHand => constrainToAxis == BasisAxisType.None;
+
+        internal void ClampToTravelLimits()
+        {
+            if (constrainToAxis == BasisAxisType.None || !_travelOriginSet) return;
+            Vector3 p = transform.localPosition;
+            float lo = -math.max(negativeTravelLimit, 0f), hi = math.max(positiveTravelLimit, 0f);
+            switch (constrainToAxis)
+            {
+                case BasisAxisType.X: p.x = math.clamp(p.x, _positionAtStart.x + lo, _positionAtStart.x + hi); break;
+                case BasisAxisType.Y: p.y = math.clamp(p.y, _positionAtStart.y + lo, _positionAtStart.y + hi); break;
+                case BasisAxisType.Z: p.z = math.clamp(p.z, _positionAtStart.z + lo, _positionAtStart.z + hi); break;
+            }
+            transform.localPosition = p;
+        }
 
         private Vector3 magicNumberHandOffsetRight = new(0.26f, -0.14f, 0.24f); // right, down, forward
         private Quaternion magicNumberHandRotationRight = Quaternion.Euler(00, 010, -100);
@@ -363,6 +406,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
         public void Start()
         {
             transform.GetLocalPositionAndRotation(out _positionAtStart, out _rotationAtStart);
+            _travelOriginSet = true;
             _scaleAtStart = transform.localScale;
 
             if (RigidRef == null)
@@ -592,19 +636,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
                         inRot = weldHandRot;
                     }
                     input.PlaySoundEffect("grab", SMModuleAudio.ActiveMenusVolume);
-                    if (RigidRef != null)
-                    {
-                        if (KinematicWhileInteracting)
-                        {
-                            _previousKinematicValue = RigidRef.isKinematic;
-                            RigidRef.isKinematic = true;
-                        }
-                        else
-                        {
-                            _previousGravityValue = RigidRef.useGravity;
-                            RigidRef.useGravity = false;
-                        }
-                    }
+                    BeginHoldPhysics();
 
                     Inputs.ChangeStateByRole(wrapper.Role, BasisInteractInputState.Interacting);
                     RequiresUpdateLoop = true;
@@ -643,7 +675,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
                             Vector3 lerpTarget = inPos;
                             if (inDesktop)
                             {
-                                lerpTarget = inPos + inRot * (useMagicNumberHandOffset * BasisHeightDriver.ScaledToMatchValue);
+                                lerpTarget = inPos + inRot * (useMagicNumberHandOffset * BasisHeightDriver.AvatarToDefaultRatioScaledWithAvatarScale);
                             }
                             offsetPos = ComputeClosestBoundsOffset(lerpTarget, inRot, ActivePosition);
                             InputConstraint.GlobalWeight = 0f;
@@ -660,6 +692,10 @@ namespace Basis.Scripts.BasisSdk.Interactions
                     }
 
                     InputConstraint.SetOffsetPositionAndRotation(0, offsetPos, offsetRot);
+                    _grabSourceRotation = inRot;
+                    _grabPoint = LerpToHandOnPickup || _gripAlignedHold
+                        ? -(Quaternion.Inverse(offsetRot) * offsetPos)
+                        : Quaternion.Inverse(ActiveRotation) * (GetClosestPoint(inPos) - ActivePosition);
 
                     InputConstraint.Enabled = true;
 
@@ -725,22 +761,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
                     _gripAlignedHold = false;
                     InputConstraint.sources = new BasisConstraintSourceData[] { new() { weight = 1f } };
 
-                    if (RigidRef != null)
-                    {
-                        if (KinematicWhileInteracting)
-                        {
-                            RigidRef.isKinematic = _previousKinematicValue;
-                        }
-                        else
-                        {
-                            RigidRef.useGravity = _previousGravityValue;
-                        }
-
-                        if (!RigidRef.isKinematic)
-                        {
-                            OnDropVelocity();
-                        }
-                    }
+                    EndHoldPhysics();
                     BasisDebug.Log($"OnInteractEnd", BasisDebug.LogTag.Pickups);
 
                     if (BasisDeviceManagement.IsUserInDesktop())
@@ -750,6 +771,45 @@ namespace Basis.Scripts.BasisSdk.Interactions
 
                     OnInteractEndEvent?.Invoke(input);
                 }
+            }
+        }
+
+        protected virtual void BeginHoldPhysics()
+        {
+            if (RigidRef == null)
+            {
+                return;
+            }
+            if (KinematicWhileInteracting)
+            {
+                _previousKinematicValue = RigidRef.isKinematic;
+                RigidRef.isKinematic = true;
+            }
+            else
+            {
+                _previousGravityValue = RigidRef.useGravity;
+                RigidRef.useGravity = false;
+            }
+        }
+
+        protected virtual void EndHoldPhysics()
+        {
+            if (RigidRef == null)
+            {
+                return;
+            }
+            if (KinematicWhileInteracting)
+            {
+                RigidRef.isKinematic = _previousKinematicValue;
+            }
+            else
+            {
+                RigidRef.useGravity = _previousGravityValue;
+            }
+
+            if (!RigidRef.isKinematic)
+            {
+                OnDropVelocity();
             }
         }
 
@@ -962,7 +1022,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
             if (inDesktop && LerpToHandOnPickup)
             {
                 inPos = useHandBoneControl.OutgoingWorldData.position
-                        + interactingInput.BoneControl.OutgoingWorldData.rotation * useMagicNumberItemDelta * BasisHeightDriver.ScaledToMatchValue;
+                        + interactingInput.BoneControl.OutgoingWorldData.rotation * useMagicNumberItemDelta * BasisHeightDriver.AvatarToDefaultRatioScaledWithAvatarScale;
             }
             else
             {
@@ -1008,16 +1068,11 @@ namespace Basis.Scripts.BasisSdk.Interactions
                             if (delta > 0.001f)
                             {
                                 var scaleDirection = distanceBetweenHands > _previousDistance ? BasisTransform.Direction.Embiggen : BasisTransform.Direction.Ensmallen;
-                                float minScale = (minScalePercent / 100) * _scaleAtStart.x;
-                                float maxScale = (maxScalePercent / 100) * _scaleAtStart.x;
+                                float referenceScale = GestureScaleReference;
+                                float minScale = (minScalePercent / 100) * referenceScale;
+                                float maxScale = (maxScalePercent / 100) * referenceScale;
                                 float stepSize = math.abs(minScale - maxScale) / 100f;
-                                BasisTransform.ScaleObjectBetween(
-                                    transform,
-                                    scaleDirection,
-                                    stepSize,
-                                    minScale,
-                                    maxScale
-                                    );
+                                ApplyGestureScaleStep(scaleDirection, stepSize, minScale, maxScale);
                             }
                             _previousDistance = distanceBetweenHands;
                         }
@@ -1060,6 +1115,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
                 bool lastEffective = _pickupUseLastEffectiveState;
                 if (effectiveState && !lastEffective)
                 {
+                    BasisUserActivation.Note(this);
                     OnPickupUse?.Invoke(BasisPickUpUseMode.OnPickUpUseDown);
                 }
                 else if (!effectiveState && lastEffective)
@@ -1082,6 +1138,11 @@ namespace Basis.Scripts.BasisSdk.Interactions
 
             if (InputConstraint.Evaluate(out Vector3 pos, out Quaternion rot))
             {
+                if (constrainToAxis != BasisAxisType.None)
+                {
+                    pos = FollowGrabPoint(pos, transform.rotation * _grabPoint, inRot * Quaternion.Inverse(_grabSourceRotation), InputConstraint.GlobalWeight);
+                }
+
                 bool forceGridSnap = BasisSettingsDefaults.ForceGridSnap.RawValue;
                 if (enableGridSnap || forceGridSnap)
                 {
@@ -1095,66 +1156,75 @@ namespace Basis.Scripts.BasisSdk.Interactions
 
                 if (constrainToAxis != BasisAxisType.None)
                 {
-                    transform.GetLocalPositionAndRotation(out Vector3 currentPos, out Quaternion currentRot);
-
-                    // Convert world space result to local space for constraint comparison
-                    Vector3 localPos = transform.parent != null
-                        ? transform.parent.InverseTransformPoint(pos)
-                        : pos;
-
-                    // Apply axis constraint in local space
-                    switch (constrainToAxis)
-                    {
-                        case BasisAxisType.X:
-                            localPos = IsWithinTravelLimit(localPos.x, _positionAtStart.x, negativeTravelLimit, positiveTravelLimit)
-                                ? new Vector3(localPos.x, currentPos.y, currentPos.z)
-                                : currentPos;
-                            rot = currentRot; // Lock rotation when constrained
-                            break;
-
-                        case BasisAxisType.Y:
-                            localPos = IsWithinTravelLimit(localPos.y, _positionAtStart.y, negativeTravelLimit, positiveTravelLimit)
-                                ? new Vector3(currentPos.x, localPos.y, currentPos.z)
-                                : currentPos;
-                            rot = currentRot;
-                            break;
-
-                        case BasisAxisType.Z:
-                            localPos = IsWithinTravelLimit(localPos.z, _positionAtStart.z, negativeTravelLimit, positiveTravelLimit)
-                                ? new Vector3(currentPos.x, currentPos.y, localPos.z)
-                                : currentPos;
-                            rot = currentRot;
-                            break;
-
-                        case BasisAxisType.None:
-                        default:
-                            break;
-                    }
-
-                    // Convert back to world space for final application
-                    pos = transform.parent != null
-                        ? transform.parent.TransformPoint(localPos)
-                        : localPos;
-
-                    // Helper method to check travel limits
-                    bool IsWithinTravelLimit(float current, float start, float negativeLimit, float positiveLimit)
-                    {
-                        float delta = math.abs(current - start);
-                        return (current < start && delta <= negativeLimit) || (current > start && delta <= positiveLimit);
-                    }
+                    ConstrainPoseToAxis(transform, constrainToAxis, _positionAtStart,
+                        negativeTravelLimit, positiveTravelLimit, ref pos, ref rot);
                 }
 
-                // Prefer Rigidbody movement when present to preserve physics consistency.
-                if (RigidRef != null && !RigidRef.isKinematic)
-                {
-                    RigidRef.Move(pos, rot);
-                }
-                else
-                {
-                    transform.SetPositionAndRotation(pos, rot);
-                }
+                ApplyHeldPose(ref pos, ref rot);
                 CalculateVelocity(pos, rot);
             }
+        }
+
+        protected virtual void ApplyHeldPose(ref Vector3 position, ref Quaternion rotation)
+        {
+            // Prefer Rigidbody movement when present to preserve physics consistency.
+            if (RigidRef != null && !RigidRef.isKinematic)
+            {
+                RigidRef.Move(position, rotation);
+            }
+            else
+            {
+                transform.SetPositionAndRotation(position, rotation);
+            }
+        }
+
+        internal static Vector3 FollowGrabPoint(Vector3 position, Vector3 grabOffset, Quaternion handTurn, float weight)
+        {
+            return position + weight * (handTurn * grabOffset - grabOffset);
+        }
+
+        /// <summary>
+        /// Constrains a proposed world-space pose to one axis in the target's parent space and keeps the
+        /// target's current world rotation. The rotation must remain in world space because the resulting
+        /// pose is applied through <see cref="Transform.SetPositionAndRotation(Vector3, Quaternion)"/> or
+        /// <see cref="Rigidbody.Move(Vector3, Quaternion)"/>.
+        /// </summary>
+        internal static void ConstrainPoseToAxis(Transform target, BasisAxisType axis, Vector3 startLocalPosition,
+            float negativeLimit, float positiveLimit, ref Vector3 position, ref Quaternion rotation)
+        {
+            Vector3 currentLocalPosition = target.localPosition;
+            Vector3 proposedLocalPosition = target.parent != null
+                ? target.parent.InverseTransformPoint(position)
+                : position;
+
+            switch (axis)
+            {
+                case BasisAxisType.X:
+                    proposedLocalPosition = new Vector3(ClampToTravelLimit(proposedLocalPosition.x, startLocalPosition.x, negativeLimit, positiveLimit),
+                        currentLocalPosition.y, currentLocalPosition.z);
+                    break;
+                case BasisAxisType.Y:
+                    proposedLocalPosition = new Vector3(currentLocalPosition.x,
+                        ClampToTravelLimit(proposedLocalPosition.y, startLocalPosition.y, negativeLimit, positiveLimit), currentLocalPosition.z);
+                    break;
+                case BasisAxisType.Z:
+                    proposedLocalPosition = new Vector3(currentLocalPosition.x, currentLocalPosition.y,
+                        ClampToTravelLimit(proposedLocalPosition.z, startLocalPosition.z, negativeLimit, positiveLimit));
+                    break;
+                case BasisAxisType.None:
+                default:
+                    return;
+            }
+
+            position = target.parent != null
+                ? target.parent.TransformPoint(proposedLocalPosition)
+                : proposedLocalPosition;
+            rotation = target.rotation;
+        }
+
+        private static float ClampToTravelLimit(float proposed, float start, float negativeLimit, float positiveLimit)
+        {
+            return math.clamp(proposed, start - math.max(negativeLimit, 0f), start + math.max(positiveLimit, 0f));
         }
 
         /// <summary>
@@ -1233,7 +1303,16 @@ namespace Basis.Scripts.BasisSdk.Interactions
         }
 
         /// <summary>
-        /// Handles desktop-only controls: mouse wheel zoom ("zoop") and drag rotation.
+        /// Whether desktop middle click belongs to the derived interactable rather than to this
+        /// object's drag-rotate. Both read the same <c>Secondary2DAxisClick</c>, so a subclass that
+        /// binds it — the handheld camera's fly toggle — would otherwise spin the prop under the
+        /// mouse on the way in.
+        /// </summary>
+        protected virtual bool DesktopMiddleClickReserved => false;
+
+        /// <summary>
+        /// Handles desktop-only controls: mouse wheel zoom ("zoop"), Shift + mouse wheel scaling
+        /// (when <see cref="enableScaleWithGesture"/> is on) and drag rotation.
         /// Temporarily pauses head/look rotation while rotating.
         /// </summary>
         /// <param name="DesktopEye">The desktop center-eye input wrapper.</param>
@@ -1249,7 +1328,17 @@ namespace Basis.Scripts.BasisSdk.Interactions
                 targetOffset = currentOffset;
             }
 
-            if (mouseScroll != 0)
+            bool scaleWithScroll = enableScaleWithGesture && Keyboard.current != null && Keyboard.current.shiftKey.isPressed;
+            if (mouseScroll != 0 && scaleWithScroll)
+            {
+                var scaleDirection = mouseScroll > 0 ? BasisTransform.Direction.Embiggen : BasisTransform.Direction.Ensmallen;
+                float referenceScale = GestureScaleReference;
+                float minScale = (minScalePercent / 100) * referenceScale;
+                float maxScale = (maxScalePercent / 100) * referenceScale;
+                float stepSize = math.abs(minScale - maxScale) / k_DesktopScaleStepsAcrossRange;
+                ApplyGestureScaleStep(scaleDirection, stepSize, minScale, maxScale);
+            }
+            else if (mouseScroll != 0)
             {
                 Transform sourceTransform = BasisLocalCameraDriver.Instance.transform;
 
@@ -1257,7 +1346,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
                 Vector3 newTargetOffset = targetOffset + sourceTransform.InverseTransformVector(movement);
 
                 // Enforce min/max distance along the source forward.
-                float maxDistance = DesktopZoopMaxDistance + BasisHeightDriver.SelectedScaledPlayerHeight / 2;
+                float maxDistance = DesktopZoopMaxDistance + BasisHeightDriver.ScaledAvatarEyeHeight / 2;
 
                 if (mouseScroll != 0 && newTargetOffset.z > DesktopZoopMinDistance && newTargetOffset.z < maxDistance)
                 {
@@ -1268,7 +1357,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
             var dampendOffset = Vector3.SmoothDamp(currentOffset, targetOffset, ref currentZoopVelocity, k_DesktopZoopSmoothing, k_DesktopZoopMaxVelocity);
             InputConstraint.sources[0].positionOffset = dampendOffset;
 
-            if (DesktopEye.CurrentInputState.Secondary2DAxisClick)
+            if (DesktopEye.CurrentInputState.Secondary2DAxisClick && !DesktopMiddleClickReserved)
             {
                 if (!pauseHead)
                 {
@@ -1384,7 +1473,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
         {
             return input.TryGetRole(out var role) &&
                 role == BasisBoneTrackedRole.CenterEye &&
-                input.CurrentInputState.SecondaryTrigger > 0.8f;
+                input.CurrentInputState.SecondaryTrigger > BasisTriggerPressure.IsHoldDropTriggeredThreshold;
         }
 
         private IEnumerator MoveAfterDelayCoroutine() {
@@ -1466,7 +1555,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
             BasisLocalBoneControl eye = BasisLocalBoneDriver.EyeControl;
             BasisLocalBoneControl hand = useHandBoneControl;
 
-            Vector3 offset = useMagicNumberHandOffset * BasisHeightDriver.ScaledToMatchValue;
+            Vector3 offset = useMagicNumberHandOffset * BasisHeightDriver.AvatarToDefaultRatioScaledWithAvatarScale;
 
             hand.SetIncoming(
                 eye.IncomingData.position + eye.IncomingData.rotation * offset,

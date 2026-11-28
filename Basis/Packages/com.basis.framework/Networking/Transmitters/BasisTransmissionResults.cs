@@ -1,4 +1,5 @@
-﻿using Basis.BasisUI;
+﻿using Unity.Scripting.LifecycleManagement;
+using Basis.BasisUI;
 using Basis.Network.Core;
 using Basis.Scripts.BasisSdk;
 using Basis.Scripts.BasisSdk.Players;
@@ -16,6 +17,7 @@ using Unity.Mathematics;
 using Unity.Profiling;
 using UnityEngine;
 using static SerializableBasis;
+[AutoStaticsCleanup]
 [System.Serializable]
 public partial class BasisTransmissionResults
 {
@@ -24,14 +26,6 @@ public partial class BasisTransmissionResults
     // branches (audio start/stop, avatar reload, LOD swap) are marked individually because
     // they are the only work in the loop that can cost milliseconds on a single player —
     // everything else in the loop is flag arithmetic and stays under the loop marker.
-    static readonly ProfilerMarker sMarkerFillPositions = new ProfilerMarker("BasisDriver.Network.Transmit.FillPositions");
-    static readonly ProfilerMarker sMarkerCompress = new ProfilerMarker("BasisDriver.Network.Transmit.Compress");
-    static readonly ProfilerMarker sMarkerJobComplete = new ProfilerMarker("BasisDriver.Network.Transmit.JobComplete");
-    static readonly ProfilerMarker sMarkerPostProcess = new ProfilerMarker("BasisDriver.Network.Transmit.PostProcess");
-    static readonly ProfilerMarker sMarkerAudioTransition = new ProfilerMarker("BasisDriver.Network.Transmit.AudioStartStop");
-    static readonly ProfilerMarker sMarkerAvatarReload = new ProfilerMarker("BasisDriver.Network.Transmit.ReloadAvatar");
-    static readonly ProfilerMarker sMarkerMeshLod = new ProfilerMarker("BasisDriver.Network.Transmit.ChangeMeshLOD");
-    static readonly ProfilerMarker sMarkerTalkingPoints = new ProfilerMarker("BasisDriver.Network.Transmit.TalkingPoints");
 
     // Jobs
     [System.NonSerialized] public BasisDistanceJobParallel distanceJob;
@@ -39,12 +33,14 @@ public partial class BasisTransmissionResults
     [System.NonSerialized] public BasisAvatarCapJob avatarCapJob;
     [System.NonSerialized] public BasisAudioCapJob audioCapJob;
     [System.NonSerialized] public BasisDirectionalDampenJob dampenJob;
+    [System.NonSerialized] public BasisJiggleLodJob jiggleLodJob;
 
     [System.NonSerialized] public JobHandle distanceJobHandle;
     [System.NonSerialized] public JobHandle reduceJobHandle;
     [System.NonSerialized] public JobHandle avatarCapJobHandle;
     [System.NonSerialized] public JobHandle audioCapJobHandle;
     [System.NonSerialized] public JobHandle dampenJobHandle;
+    [System.NonSerialized] public JobHandle jiggleLodJobHandle;
 
     // Timing / interval control
     public float intervalSeconds = 0.05f;
@@ -117,9 +113,33 @@ public partial class BasisTransmissionResults
     private NativeArray<bool> hasActiveAudioSource;
 
     /// <summary>
+    /// Pre-computed per-index flag: true when the remote player is in
+    /// <see cref="BasisTalkMode.Shout"/>. Their voice reaches
+    /// <see cref="BasisShout.RangeMultiplier"/> times as far, so the hearing test in
+    /// <see cref="BasisDistanceJobParallel"/> has to widen for them alone — a global
+    /// range would widen it for everyone. Filled in the positions loop with the rest
+    /// of the managed mirrors.
+    /// </summary>
+    private NativeArray<bool> remoteIsShouting;
+
+    /// <summary>
     /// Scratch buffer for audio-cap sorting. Sized to capacity, reused each tick.
     /// </summary>
     private NativeArray<AudioCapEntry> audioCapEntries;
+
+    /// <summary>
+    /// Per-index mirror of RemoteAvatarDriver jiggle state, filled in the positions loop so
+    /// <see cref="BasisJiggleLodJob"/> (Burst) never touches managed objects. The job reads these
+    /// as "current" and writes <see cref="targetColliderTier"/>/<see cref="targetShouldSimulate"/>;
+    /// PostProcess applies them through the same live driver reference instead of calling
+    /// BasisJiggleColliderLOD.ComputeTier / BasisJiggleSimulationLOD.ShouldSimulate inline.
+    /// </summary>
+    private NativeArray<bool> hasJiggleCollidersState;
+    private NativeArray<BasisJiggleColliderTier> currentColliderTier;
+    private NativeArray<bool> hasJiggleRigsState;
+    private NativeArray<bool> currentlySimulatingState;
+    private NativeArray<BasisJiggleColliderTier> targetColliderTier;
+    private NativeArray<bool> targetShouldSimulate;
 
     // State
     public bool IndexChanged;
@@ -159,6 +179,52 @@ public partial class BasisTransmissionResults
     /// </summary>
     public static int MaxAvatarReloadsPerTick = 8;
 
+    /// <summary>
+    /// Wall-clock ceiling on what this tick's range-commit reloads are allowed to cost, mirroring
+    /// <c>BasisAvatarFarLOD.MaxTransitionMillisecondsPerTick</c>.
+    /// </summary>
+    /// <remarks>
+    /// A count alone could not bound the spike: a reload that goes OUT of range installs the
+    /// loading avatar inline — an Instantiate plus a full remote calibration — and unlike the
+    /// in-range direction it never reaches <see cref="Basis.Scripts.Avatar.BasisAvatarSetupBudget"/>,
+    /// which only gates the tail of <c>LoadAvatarRemote</c>. Measured in the field at ~0.4-0.6 ms
+    /// each, so the count of 8 was worth up to ~5 ms of transmit tick on its own. Over-budget
+    /// transitions stay pending (their commit time has already passed) and retry next tick, which
+    /// is the behaviour the count already had.
+    /// </remarks>
+    public static float MaxAvatarReloadMillisecondsPerTick = 2f;
+
+    [NoAutoStaticsCleanup] private static readonly System.Diagnostics.Stopwatch sAvatarReloadClock = new System.Diagnostics.Stopwatch();
+
+    /// <summary>
+    /// Max remote voice sources admitted to <c>StartAudio</c> per transmit tick, for the same
+    /// reason <see cref="MaxAvatarReloadsPerTick"/> exists one branch below.
+    /// </summary>
+    /// <remarks>
+    /// A start is not a flag write: it pulls a voice object from the pool (or Instantiates the
+    /// prefab once the pool is dry), adds an AudioSource + spatializer, allocates a clip, and
+    /// pushes the whole Steam Audio parameter set — every one of which mutates the FMOD DSP
+    /// graph. Measured at ~0.15 ms each, with the graph flushes dominating. A join burst or a
+    /// hearing-range slider move crosses dozens of players at once: 22 starts on one tick was
+    /// 3.4 ms of transmit tick, ~2.5 ms of it DSP flushes.
+    /// <para>Over-budget starts need no pending state of their own — the
+    /// <c>HasAudioSource != canHear</c> mismatch that admitted them is re-evaluated every tick,
+    /// so they simply retry on the next one. Stops are deliberately NOT budgeted: they free
+    /// resources rather than allocate them, and deferring one leaves an out-of-range player
+    /// audible.</para>
+    /// </remarks>
+    public static int MaxAudioStartsPerTick = 4;
+
+    /// <summary>
+    /// Wall-clock ceiling on this tick's voice-source starts, mirroring
+    /// <see cref="MaxAvatarReloadMillisecondsPerTick"/>. The count alone cannot bound the spike:
+    /// a start that misses the object pool pays an Instantiate plus Steam Audio's native source
+    /// creation, which is several times a pool hit.
+    /// </summary>
+    public static float MaxAudioStartMillisecondsPerTick = 1f;
+
+    [NoAutoStaticsCleanup] private static readonly System.Diagnostics.Stopwatch sAudioStartClock = new System.Diagnostics.Stopwatch();
+
     /// <summary>Half-angle (degrees) of the eye-gaze cone used to boost MeshLod detail for players the user is looking at.</summary>
     public static float GazeFoveationConeDegrees = 20f;
 
@@ -168,6 +234,14 @@ public partial class BasisTransmissionResults
     public static float LastHearingRange = -1;
     public static bool RevaluteAudioRanges = false;
     public static float ConvertedVoiceDistance;
+
+    /// <summary>
+    /// The squared microphone range actually fed to the distance job this tick — the setting,
+    /// times <see cref="BasisShout.RangeMultiplierSquared"/> while the local player is shouting.
+    /// Tracked separately from the setting so entering or leaving shout counts as a range change
+    /// and re-evaluates the recipient list, exactly as moving the slider does.
+    /// </summary>
+    public static float EffectiveMicrophoneRange;
 
     /// <summary>Set by BasisTalkModeManager to force a recipient-list resend on the next tick after a talk-mode change.</summary>
     public static bool ForceVoiceRecipientResend;
@@ -269,13 +343,18 @@ public partial class BasisTransmissionResults
         // Also pre-compute stickiness flags for the avatar cap so the
         // NativeArray sort never needs to touch managed objects.
         // Uses unsafe pointers to bypass NativeArray safety checks (~3ms savings at 1k players).
-        using (sMarkerFillPositions.Auto())
+        using (BasisNetworkMarkers.TransmitFillPositions.Auto())
         unsafe
         {
             float3* pTargetPositions = (float3*)targetPositions.GetUnsafePtr();
             float3* pTargetForwards = (float3*)targetForwards.GetUnsafePtr();
             bool* pHasRealAvatar = (bool*)hasRealAvatarLoaded.GetUnsafePtr();
             bool* pHasActiveAudio = (bool*)hasActiveAudioSource.GetUnsafePtr();
+            bool* pRemoteIsShouting = (bool*)remoteIsShouting.GetUnsafePtr();
+            bool* pHasJiggleColliders = (bool*)hasJiggleCollidersState.GetUnsafePtr();
+            BasisJiggleColliderTier* pCurrentColliderTier = (BasisJiggleColliderTier*)currentColliderTier.GetUnsafePtr();
+            bool* pHasJiggleRigs = (bool*)hasJiggleRigsState.GetUnsafePtr();
+            bool* pCurrentlySimulating = (bool*)currentlySimulatingState.GetUnsafePtr();
 
             float3 farAway = BasisLocalCameraDriver.Position + new Vector3(900, 900, 900);
 
@@ -297,6 +376,17 @@ public partial class BasisTransmissionResults
                 pTargetForwards[Index] = mouthForward;
                 pHasRealAvatar[Index] = remotePlayer.InAvatarRange && !remotePlayer.IsConsideredFallBackAvatar;
                 pHasActiveAudio[Index] = remote.AudioReceiverModule.HasAudioSource;
+                pRemoteIsShouting[Index] = remotePlayer.IsShouting;
+
+                // Mirror for BasisJiggleLodJob: same driver instance PostProcess later applies
+                // any resulting tier/simulate change through, read once here (not twice, once per
+                // LOD feature) same as everything else this loop already mirrors.
+                var jiggleDriver = remotePlayer.RemoteAvatarDriver;
+                bool hasJiggleDriver = jiggleDriver != null;
+                pHasJiggleColliders[Index] = hasJiggleDriver && jiggleDriver.HasJiggleColliders;
+                pCurrentColliderTier[Index] = hasJiggleDriver ? jiggleDriver.RegisteredColliderTier : BasisJiggleColliderTier.Full;
+                pHasJiggleRigs[Index] = hasJiggleDriver && jiggleDriver.JiggleRigs.Length > 0;
+                pCurrentlySimulating[Index] = !hasJiggleDriver || jiggleDriver.JiggleSimulating;
             }
         }
         var CurrentHearingRange = SMModuleDistanceBasedReductions.HearingRange;
@@ -321,7 +411,16 @@ public partial class BasisTransmissionResults
         // Configure job inputs (only what changes per tick)
         distanceJob.SquaredAvatarDistance = SMModuleDistanceBasedReductions.AvatarRange;
         distanceJob.SquaredHearingDistance = SMModuleDistanceBasedReductions.HearingRange;
-        distanceJob.SquaredVoiceDistance = SMModuleDistanceBasedReductions.MicrophoneRange;
+
+        // Shouting widens the recipient list this client sends to the server, so people between
+        // one and two microphone ranges away start being relayed our voice. The listener half of
+        // the same widening is per-remote (RemoteIsShouting) — the server only relays what the
+        // talker asked for, and the listener only builds a source for who they can hear, so both
+        // ends have to agree or a shout dies at whichever end stayed narrow.
+        EffectiveMicrophoneRange = SMModuleDistanceBasedReductions.MicrophoneRange
+            * (BasisTalkModeManager.LocalIsShouting ? BasisShout.RangeMultiplierSquared : 1f);
+        distanceJob.SquaredVoiceDistance = EffectiveMicrophoneRange;
+        distanceJob.ShoutRangeMultiplierSquared = BasisShout.RangeMultiplierSquared;
 
         // Range culling is keyed off the player's head, not the rendering camera, so
         // third-person doesn't push avatars/audio out of range from behind the player.
@@ -409,6 +508,22 @@ public partial class BasisTransmissionResults
             dampenJobHandle = default;
         }
 
+        // Jiggle collider-tier / should-simulate decision, computed in parallel with
+        // reduce/avatarCap/audioCap/dampen instead of inline in CompleteTick's PostProcess loop.
+        // Reads distanceSq (a distanceJob output), so it depends on distanceJobHandle like the
+        // other three. Always scheduled: BasisJiggleLodJob.Execute is a cheap no-op copy-through
+        // for a receiver/feature that's off, so there's no enabled/disabled branch here to keep
+        // in sync with CompleteTick's own (separately, freshly read) flag check.
+        jiggleLodJob.ColliderLodEnabled = BasisJiggleColliderLOD.Enabled;
+        jiggleLodJob.NearSqr = BasisJiggleColliderLOD._nearSqr;
+        jiggleLodJob.MidSqr = BasisJiggleColliderLOD._midSqr;
+        jiggleLodJob.FarSqr = BasisJiggleColliderLOD._farSqr;
+        jiggleLodJob.ColliderHysteresisSqr = BasisJiggleColliderLOD.HysteresisSqr;
+        jiggleLodJob.SimulationLodEnabled = BasisJiggleSimulationLOD.Enabled;
+        jiggleLodJob.SimCutoffSqr = BasisJiggleSimulationLOD._cutoffSqr;
+        jiggleLodJob.SimHysteresisSqr = BasisJiggleSimulationLOD.HysteresisSqr;
+        jiggleLodJobHandle = jiggleLodJob.Schedule(receiverCount, 64, distanceJobHandle);
+
         // Kick the batch. Schedule() only queues into the pending batch — nothing reaches a
         // worker until something flushes it, and without this the first flush is the
         // Complete() in CompleteTick. That made every main-thread stage between the two halves
@@ -462,7 +577,7 @@ public partial class BasisTransmissionResults
         }
 #endif
         // Do work that doesn't depend on distance results
-        using (sMarkerCompress.Auto())
+        using (BasisNetworkMarkers.TransmitCompress.Auto())
         {
             BasisNetworkAvatarCompressor.Compress(BasisNetworkTransmitter, avatar.Animator, Time.timeAsDouble);
         }
@@ -476,7 +591,7 @@ public partial class BasisTransmissionResults
         }
 #endif
         // Finish before consuming results — single sync point via CombineDependencies
-        using (sMarkerJobComplete.Auto())
+        using (BasisNetworkMarkers.TransmitJobComplete.Auto())
         {
             CompleteScheduledJobs(dampenEnabled);
         }
@@ -501,7 +616,7 @@ public partial class BasisTransmissionResults
         // they pass the exit threshold check. Force a full re-eval on range changes.
         float curAvatarRange = SMModuleDistanceBasedReductions.AvatarRange;
         float curHearingRange = SMModuleDistanceBasedReductions.HearingRange;
-        float curMicRange = SMModuleDistanceBasedReductions.MicrophoneRange;
+        float curMicRange = EffectiveMicrophoneRange;
 
         if (_lastAvatarRange != curAvatarRange)
         {
@@ -526,7 +641,6 @@ public partial class BasisTransmissionResults
         }
 
         bool microphoneChange = IndexChanged || AnyMicrophoneRangeChanged || ForceVoiceRecipientResend;
-        bool lodChange = IndexChanged || AnyLodRangeChanged;
 
         // Avatar range is always evaluated per-player in the loop below — the debounce
         // logic needs to run every tick so pending transitions can commit on the
@@ -538,14 +652,23 @@ public partial class BasisTransmissionResults
         // Uses unsafe pointers to bypass NativeArray safety checks.
         float visemeRangeSq = SMModuleDistanceBasedReductions.HearingRange * 0.25f;
         bool jiggleColliderLodEnabled = BasisJiggleColliderLOD.Enabled;
-        // Per-tick budget of avatar (re)loads admitted below; reset each tick. See MaxAvatarReloadsPerTick.
+        bool jiggleSimulationLodEnabled = BasisJiggleSimulationLOD.Enabled;
+        // Per-tick budget of avatar (re)loads admitted below; reset each tick. See
+        // MaxAvatarReloadsPerTick for the count and MaxAvatarReloadMillisecondsPerTick for the
+        // wall clock that actually bounds the spike.
         int avatarReloadsAdmitted = 0;
+        sAvatarReloadClock.Reset();
+        long avatarReloadBudgetTicks = (long)(MaxAvatarReloadMillisecondsPerTick * (System.Diagnostics.Stopwatch.Frequency / 1000.0));
+        // Same shape for voice-source starts; see MaxAudioStartsPerTick for why they need one.
+        int audioStartsAdmitted = 0;
+        sAudioStartClock.Reset();
+        long audioStartBudgetTicks = (long)(MaxAudioStartMillisecondsPerTick * (System.Diagnostics.Stopwatch.Frequency / 1000.0));
         // Per-tick budget of far LOD swaps — each swap forces a bone-job sync. Two ceilings:
         // the count below, and a wall-clock budget opened here that bounds what those swaps are
         // allowed to cost, since an install is a build plus a full remote calibration.
         int farLodTransitionBudget = BasisAvatarFarLOD.MaxTransitionsPerTick;
         BasisAvatarFarLOD.BeginTickBudget();
-        using (sMarkerPostProcess.Auto())
+        using (BasisNetworkMarkers.TransmitPostProcess.Auto())
         unsafe
         {
             bool* pHearingRange = (bool*)hearingRange.GetUnsafeReadOnlyPtr();
@@ -554,9 +677,15 @@ public partial class BasisTransmissionResults
             float* pConeShelf = dampenEnabled ? (float*)coneShelfDb.GetUnsafeReadOnlyPtr() : null;
             float* pDirectivityShelf = dampenEnabled ? (float*)directivityShelfDb.GetUnsafeReadOnlyPtr() : null;
             bool* pAvatarRange = (bool*)AvatarRange.GetUnsafeReadOnlyPtr();
-            bool* pMeshLodRange = (bool*)MeshLodRange.GetUnsafeReadOnlyPtr();
             short* pMeshLodLevel = (short*)MeshLodLevel.GetUnsafeReadOnlyPtr();
             short* pPoseLodLevel = (short*)PoseLodLevel.GetUnsafeReadOnlyPtr();
+            BasisJiggleColliderTier* pTargetColliderTier = (BasisJiggleColliderTier*)targetColliderTier.GetUnsafeReadOnlyPtr();
+            bool* pTargetShouldSimulate = (bool*)targetShouldSimulate.GetUnsafeReadOnlyPtr();
+            bool* pRemoteShouting = (bool*)remoteIsShouting.GetUnsafeReadOnlyPtr();
+            float shoutVoiceDistance = ConvertedVoiceDistance * BasisShout.RangeMultiplier;
+            // Same minDistance the rolloff curve is baked against, because the boost is defined
+            // as the fraction of that curve's loss a shout gives back.
+            float shoutMinDistance = BasisSettingsDefaults.RAMinDistance.RawValue;
 
             for (int i = 0; i < receiverCount; i++)
             {
@@ -564,20 +693,40 @@ public partial class BasisTransmissionResults
                 var audio = receiver.AudioReceiverModule;
                 var remote = receiver.RemotePlayer;
 
+                bool remoteShouting = pRemoteShouting[i];
+                float wantVoiceDistance = remoteShouting ? shoutVoiceDistance : ConvertedVoiceDistance;
+
                 // Always check for HasAudioSource/hearingRange mismatch rather than
                 // only on transitions. This ensures StartAudio is retried if a previous
                 // attempt failed (e.g. async exception), preventing permanent voice loss.
                 bool canHear = pHearingRange[i];
                 if (audio.HasAudioSource != canHear)
                 {
-                    using (sMarkerAudioTransition.Auto())
+                    if (canHear)
                     {
-                        if (canHear)
+                        // Stagger, exactly as the avatar reload below does: a start builds a
+                        // spatialized voice source and rewrites the DSP graph, and a join burst
+                        // flips dozens on the same tick. Skipped starts carry no pending state —
+                        // the mismatch tested above re-admits them next tick.
+                        // ElapsedTicks, not Elapsed — this runs once per remote per tick and
+                        // TimeSpan construction is not free at crowd scale.
+                        bool audioStartBudgetSpent = audioStartsAdmitted >= MaxAudioStartsPerTick
+                            || sAudioStartClock.ElapsedTicks >= audioStartBudgetTicks;
+                        if (!audioStartBudgetSpent)
                         {
-                            audio.StartAudio(ConvertedVoiceDistance);
-                            remote.OutOfRangeFromLocal = false;
+                            audioStartsAdmitted++;
+                            sAudioStartClock.Start();
+                            using (BasisNetworkMarkers.TransmitAudioStartStop.Auto())
+                            {
+                                audio.StartAudio(wantVoiceDistance);
+                                remote.OutOfRangeFromLocal = false;
+                            }
+                            sAudioStartClock.Stop();
                         }
-                        else
+                    }
+                    else
+                    {
+                        using (BasisNetworkMarkers.TransmitAudioStartStop.Auto())
                         {
                             audio.StopAudio();
                             remote.OutOfRangeFromLocal = true;
@@ -585,9 +734,24 @@ public partial class BasisTransmissionResults
                     }
                 }
 
-                if (RevaluteAudioRanges)
+                // AppliedRange, not just RevaluteAudioRanges: the global hearing range can sit
+                // still while this one player starts or stops shouting, and only their source
+                // needs rebuilding against the new distance.
+                if (RevaluteAudioRanges || audio.AppliedRange != wantVoiceDistance)
                 {
-                    audio.ApplyRangeData(ConvertedVoiceDistance);
+                    audio.ApplyRangeData(wantVoiceDistance);
+                }
+
+                // After ApplyRangeData, because the boost is bounded by the rolloff that range
+                // just rebuilt. Not a constant: it gives back what distance took, so it is
+                // nothing at all point blank and largest out where they were barely audible.
+                float wantShoutGain = remoteShouting
+                    ? BasisVoiceAcoustics.ShoutBoost(pDistanceSq[i], shoutMinDistance, BasisShout.Gain,
+                                                     audio.RolloffAt(Mathf.Sqrt(pDistanceSq[i])))
+                    : 1f;
+                if (audio.ShoutGain != wantShoutGain)
+                {
+                    audio.ShoutGain = wantShoutGain;
                 }
 
                 // Guarded because the field is volatile: the write is a release store the audio
@@ -616,8 +780,10 @@ public partial class BasisTransmissionResults
                 // Viseme distance cutoff: skip lip-sync for players beyond half
                 // the hearing distance — too far to see mouth shapes. Routed
                 // through SetVisemeRange so BasisRemoteAudioDriver.ActiveDrivers
-                // stays in sync on transitions.
-                BasisRemoteAudioDriver.SetVisemeRange(audio.visemeDriver, pDistanceSq[i] < visemeRangeSq);
+                // stays in sync on transitions. A shouter is audible further out,
+                // so their cutoff scales with the range their voice actually carries.
+                float cutoffSq = remoteShouting ? visemeRangeSq * BasisShout.RangeMultiplierSquared : visemeRangeSq;
+                BasisRemoteAudioDriver.SetVisemeRange(audio.visemeDriver, pDistanceSq[i] < cutoffSq);
 
                 // Avatar range transition with debounce. Always runs (not gated on
                 // avatarChange) so a pending transition started on a previous tick can
@@ -630,7 +796,7 @@ public partial class BasisTransmissionResults
                 // "avatars randomly fall back under load" symptom.
                 {
                     bool inRange = pAvatarRange[i];
-                    if (remote.AlwaysShowAvatar)
+                    if (remote.AvatarAlwaysLoaded)
                     {
                         inRange = true;
                     }
@@ -654,7 +820,11 @@ public partial class BasisTransmissionResults
                             // fires ~1000 ReloadAvatar calls in one frame. Over-budget transitions stay
                             // pending (their commit time has already passed) and retry next tick. Commits
                             // that don't start a load (e.g. already mid-load) are never gated — they're free.
-                            if (willReload && avatarReloadsAdmitted >= MaxAvatarReloadsPerTick)
+                            // ElapsedTicks, not Elapsed — this runs once per remote per tick and
+                            // TimeSpan construction is not free at crowd scale.
+                            bool reloadBudgetSpent = avatarReloadsAdmitted >= MaxAvatarReloadsPerTick
+                                || sAvatarReloadClock.ElapsedTicks >= avatarReloadBudgetTicks;
+                            if (willReload && reloadBudgetSpent)
                             {
                                 // Budget spent this tick — leave pending; revisited next tick.
                             }
@@ -666,10 +836,12 @@ public partial class BasisTransmissionResults
                                 if (willReload)
                                 {
                                     avatarReloadsAdmitted++;
-                                    using (sMarkerAvatarReload.Auto())
+                                    sAvatarReloadClock.Start();
+                                    using (BasisNetworkMarkers.TransmitReloadAvatar.Auto())
                                     {
                                         remote.ReloadAvatar();
                                     }
+                                    sAvatarReloadClock.Stop();
                                 }
                             }
                         }
@@ -681,9 +853,9 @@ public partial class BasisTransmissionResults
                     }
                 }
 
-                if (lodChange && pMeshLodRange[i])
+                if (pMeshLodLevel[i] != remote.CurrentMeshLodLevel)
                 {
-                    using (sMarkerMeshLod.Auto())
+                    using (BasisNetworkMarkers.TransmitChangeMeshLOD.Auto())
                     {
                         remote.ChangeMeshLOD(pMeshLodLevel[i]);
                     }
@@ -706,17 +878,39 @@ public partial class BasisTransmissionResults
                     remote.OnNamePlateActiveStateShouldRefresh?.Invoke();
                 }
 
-                // Distance-based jiggle collider reduction: trim a remote's arm/finger/foot
-                // colliders as it gets farther so distant crowds stop dominating the jiggle sim.
-                if (jiggleColliderLodEnabled)
+                // Distance-based jiggle collider/simulation reduction. The tier/should-simulate
+                // decision itself now runs ahead of this loop in BasisJiggleLodJob (Burst,
+                // parallel with distance/reduce/cap/dampen) — this just reads its precomputed
+                // result and, if it disagrees with the driver's live current state, applies it.
+                // Both gates still read remote.RemoteAvatarDriver, so fetch it once instead of
+                // twice when both LODs are enabled (the common case at crowd scale — collider
+                // trimming and sim pausing are normally turned on together).
+                if (jiggleColliderLodEnabled || jiggleSimulationLodEnabled)
                 {
                     var jiggleDriver = remote.RemoteAvatarDriver;
-                    if (jiggleDriver != null && jiggleDriver.HasJiggleColliders)
+                    if (jiggleDriver != null)
                     {
-                        var jiggleTier = BasisJiggleColliderLOD.ComputeTier(pDistanceSq[i], jiggleDriver.RegisteredColliderTier);
-                        if (jiggleTier != jiggleDriver.RegisteredColliderTier)
+                        // Trim a remote's arm/finger/foot colliders as it gets farther so distant
+                        // crowds stop dominating the jiggle sim.
+                        if (jiggleColliderLodEnabled && jiggleDriver.HasJiggleColliders)
                         {
-                            jiggleDriver.ApplyColliderLOD(jiggleTier);
+                            var jiggleTier = pTargetColliderTier[i];
+                            if (jiggleTier != jiggleDriver.RegisteredColliderTier)
+                            {
+                                jiggleDriver.ApplyColliderLOD(jiggleTier);
+                            }
+                        }
+
+                        // Past the cutoff, unregister the remote's jiggle rigs from the global sim
+                        // entirely (Verlet integrate + transform I/O), not just their colliders.
+                        // See BasisJiggleSimulationLOD.
+                        if (jiggleSimulationLodEnabled && jiggleDriver.JiggleRigs.Length > 0)
+                        {
+                            bool shouldSimulate = pTargetShouldSimulate[i];
+                            if (shouldSimulate != jiggleDriver.JiggleSimulating)
+                            {
+                                jiggleDriver.SetJiggleSimulating(shouldSimulate);
+                            }
                         }
                     }
                 }
@@ -734,7 +928,7 @@ public partial class BasisTransmissionResults
         // Update who we are talking to (serialize without allocations)
         if (microphoneChange)
         {
-            using (sMarkerTalkingPoints.Auto())
+            using (BasisNetworkMarkers.TransmitTalkingPoints.Auto())
             {
                 BuildAndSendTalkingPoints(snapshot, receiverCount);
             }
@@ -776,6 +970,7 @@ public partial class BasisTransmissionResults
     private void CompleteScheduledJobs(bool dampenEnabled)
     {
         JobHandle combined = JobHandle.CombineDependencies(reduceJobHandle, avatarCapJobHandle, audioCapJobHandle);
+        combined = JobHandle.CombineDependencies(combined, jiggleLodJobHandle);
         if (dampenEnabled)
         {
             combined = JobHandle.CombineDependencies(combined, dampenJobHandle);
@@ -1014,6 +1209,14 @@ public partial class BasisTransmissionResults
         directivityShelfDb = new NativeArray<float>(newCap, Allocator.Persistent);
         hasActiveAudioSource = new NativeArray<bool>(newCap, Allocator.Persistent);
         audioCapEntries = new NativeArray<AudioCapEntry>(newCap, Allocator.Persistent);
+        remoteIsShouting = new NativeArray<bool>(newCap, Allocator.Persistent);
+
+        hasJiggleCollidersState = new NativeArray<bool>(newCap, Allocator.Persistent);
+        currentColliderTier = new NativeArray<BasisJiggleColliderTier>(newCap, Allocator.Persistent);
+        hasJiggleRigsState = new NativeArray<bool>(newCap, Allocator.Persistent);
+        currentlySimulatingState = new NativeArray<bool>(newCap, Allocator.Persistent);
+        targetColliderTier = new NativeArray<BasisJiggleColliderTier>(newCap, Allocator.Persistent);
+        targetShouldSimulate = new NativeArray<bool>(newCap, Allocator.Persistent);
 
         if (!smallestD2.IsCreated) smallestD2 = new NativeArray<float>(1, Allocator.Persistent);
         if (!changeMask.IsCreated) changeMask = new NativeArray<int>(1, Allocator.Persistent);
@@ -1037,6 +1240,7 @@ public partial class BasisTransmissionResults
 
         distanceJob.PerIndexMinD2 = perIndexMinD2;
         distanceJob.PerIndexMask = perIndexMask;
+        distanceJob.RemoteIsShouting = remoteIsShouting;
 
         reduceJob.PerIndexMinD2 = perIndexMinD2;
         reduceJob.PerIndexMask = perIndexMask;
@@ -1060,6 +1264,14 @@ public partial class BasisTransmissionResults
         dampenJob.Multipliers = directionalDampening;
         dampenJob.ConeShelfDb = coneShelfDb;
         dampenJob.DirectivityShelfDb = directivityShelfDb;
+
+        jiggleLodJob.distanceSq = distanceSq;
+        jiggleLodJob.HasJiggleColliders = hasJiggleCollidersState;
+        jiggleLodJob.CurrentColliderTier = currentColliderTier;
+        jiggleLodJob.HasJiggleRigs = hasJiggleRigsState;
+        jiggleLodJob.CurrentlySimulating = currentlySimulatingState;
+        jiggleLodJob.TargetColliderTier = targetColliderTier;
+        jiggleLodJob.TargetShouldSimulate = targetShouldSimulate;
 
         LengthOfArrays = -1; // will be set on next Simulate call
     }
@@ -1114,6 +1326,7 @@ public partial class BasisTransmissionResults
         if (!avatarCapJobHandle.IsCompleted) avatarCapJobHandle.Complete();
         if (!audioCapJobHandle.IsCompleted) audioCapJobHandle.Complete();
         if (!dampenJobHandle.IsCompleted) dampenJobHandle.Complete();
+        if (!jiggleLodJobHandle.IsCompleted) jiggleLodJobHandle.Complete();
 
         if (targetPositions.IsCreated) targetPositions.Dispose();
         if (distanceSq.IsCreated) distanceSq.Dispose();
@@ -1142,6 +1355,14 @@ public partial class BasisTransmissionResults
         if (directivityShelfDb.IsCreated) directivityShelfDb.Dispose();
         if (hasActiveAudioSource.IsCreated) hasActiveAudioSource.Dispose();
         if (audioCapEntries.IsCreated) audioCapEntries.Dispose();
+        if (remoteIsShouting.IsCreated) remoteIsShouting.Dispose();
+
+        if (hasJiggleCollidersState.IsCreated) hasJiggleCollidersState.Dispose();
+        if (currentColliderTier.IsCreated) currentColliderTier.Dispose();
+        if (hasJiggleRigsState.IsCreated) hasJiggleRigsState.Dispose();
+        if (currentlySimulatingState.IsCreated) currentlySimulatingState.Dispose();
+        if (targetColliderTier.IsCreated) targetColliderTier.Dispose();
+        if (targetShouldSimulate.IsCreated) targetShouldSimulate.Dispose();
 
         // Note: smallestD2/changeMask are 1-length arrays kept across reallocs; disposed in DeInitialize.
         capacity = 0;

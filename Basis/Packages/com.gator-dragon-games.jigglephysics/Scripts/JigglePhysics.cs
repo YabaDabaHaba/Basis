@@ -37,7 +37,6 @@ public static class JigglePhysics {
     private static JiggleJobs jobs;
     private static bool hasRunThisFrame;
     
-    private static double accumulator;
     private static double lastFixedCurrentTime = 0f;
 
     private const int MaxCullingCameras = 16;
@@ -179,7 +178,6 @@ public static class JigglePhysics {
     private static void Initialize() {
         JiggleSettings.ResetBootLatch();
         lastFixedCurrentTime = 0f;
-        accumulator = 0;
         parametersCache = new();
         rootJiggleTreeSegments = new List<JiggleTreeSegment>();
         jiggleRootLookup = new Dictionary<Transform, JiggleTreeSegment>();
@@ -346,6 +344,15 @@ public static class JigglePhysics {
     /// </summary>
     public static void RemoveJiggleColliders(List<JiggleColliderSerializable> colliders) {
         jobs?.ScheduleRemoveBatch(colliders);
+    }
+
+    /// <summary>
+    /// Enables or disables colliders that are already registered, without unregistering them. A
+    /// disabled collider keeps its slot, so turning it back on costs no transform access array
+    /// write. Colliders that are not registered are ignored.
+    /// </summary>
+    public static void SetJiggleCollidersEnabled(List<JiggleColliderSerializable> colliders, bool enabled) {
+        jobs?.ScheduleSetCollidersEnabled(colliders, enabled);
     }
 
     public static unsafe void FreeOnComplete(IntPtr pointer) {
@@ -574,13 +581,18 @@ public static class JigglePhysics {
         // before handing it over.
         EnsureChildCapacity(tempPoints.Count);
 
-        Profiler.EndSample();
+        // Handing the scratch lists over is where the tree's arrays are sized and, on a shape change,
+        // reallocated — so it belongs inside this sample. Ending it first parked that cost as
+        // unmarked time and unattributed garbage in the caller's JiggleRoot.GetJiggleTrees.
+        JiggleTree result;
         if (tree != null) {
             tree.Set(tempTransforms, tempPoints, tempParameters, tempColliderTransforms, tempColliders, tempRestLocalPositions, tempRestLocalRotations, tempChildren);
-            return tree;
+            result = tree;
         } else {
-            return new JiggleTree(tempTransforms, tempPoints, tempParameters, tempColliderTransforms, tempColliders, tempRestLocalPositions, tempRestLocalRotations, tempChildren);
+            result = new JiggleTree(tempTransforms, tempPoints, tempParameters, tempColliderTransforms, tempColliders, tempRestLocalPositions, tempRestLocalRotations, tempChildren);
         }
+        Profiler.EndSample();
+        return result;
     }
 
     public static void VisitForLength(Transform t, JiggleRigData rig, Vector3 lastPosition, float currentLength, out float totalLength) {

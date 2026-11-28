@@ -12,6 +12,9 @@ namespace UnityEngine.Rendering.Universal
     /// </summary>
     public partial class DrawSkyboxPass : ScriptableRenderPass
     {
+        // Pre-exposes the built-in skybox shaders (see Skybox*.shader in DefaultResourcesExtra).
+        private const string k_PreExposeSkyKeyword = "PRE_EXPOSE_SKY";
+
         /// <summary>
         /// Creates a new <c>DrawSkyboxPass</c> instance.
         /// </summary>
@@ -19,7 +22,7 @@ namespace UnityEngine.Rendering.Universal
         /// <seealso cref="RenderPassEvent"/>
         public DrawSkyboxPass(RenderPassEvent evt)
         {
-            profilingSampler = ProfilingSampler.Get(URPProfileId.DrawSkybox);
+            profilingSampler = URPProfilingSamplers.DrawSkybox;
             renderPassEvent = evt;
         }
 
@@ -31,7 +34,15 @@ namespace UnityEngine.Rendering.Universal
             if (cameraData.xr.enabled)
             {
                 // Setup Legacy XR buffer states
-                if (cameraData.xr.singlePassEnabled)
+                if (cameraData.xr.singlePassEnabled && cameraData.xrUniversal.hasSkyboxProjections)
+                {
+                    // Basis: stereo mirror requests carry an oblique clip in their scene projections,
+                    // which must not be applied to an infinitely distant skybox.
+                    skyRendererListHandle = renderGraph.CreateSkyboxRendererList(cameraData.camera,
+                        cameraData.xrUniversal.skyboxProjection0, cameraData.GetViewMatrix(0),
+                        cameraData.xrUniversal.skyboxProjection1, cameraData.GetViewMatrix(1));
+                }
+                else if (cameraData.xr.singlePassEnabled)
                 {
                     skyRendererListHandle = renderGraph.CreateSkyboxRendererList(cameraData.camera,
                         cameraData.GetProjectionMatrix(0), cameraData.GetViewMatrix(0),
@@ -45,14 +56,29 @@ namespace UnityEngine.Rendering.Universal
             else
 #endif
             {
-                skyRendererListHandle = renderGraph.CreateSkyboxRendererList(cameraData.camera);
+                // Mirror reflection cameras use a custom reflected view and an oblique projection
+                // for scene geometry. The native camera-only skybox path does not preserve that setup
+                // correctly, and the oblique clip must not be applied to an infinitely distant skybox.
+                // Basis mirrors store their clean pre-oblique projection in nonJitteredProjectionMatrix.
+                if (cameraData.isMirrorReflectionCamera)
+                {
+                    skyRendererListHandle = renderGraph.CreateSkyboxRendererList(
+                        cameraData.camera,
+                        cameraData.camera.nonJitteredProjectionMatrix,
+                        cameraData.GetViewMatrix(0));
+                }
+                else
+                {
+                    skyRendererListHandle = renderGraph.CreateSkyboxRendererList(cameraData.camera);
+                }
             }
 
             return skyRendererListHandle;
         }
 
-        private static void ExecutePass(RasterCommandBuffer cmd, XRPass xr, RendererList rendererList)
+        private static void ExecutePass(RasterCommandBuffer cmd, XRPass xr, RendererList rendererList, bool renderExposure)
         {
+            CoreUtils.SetKeyword(cmd, k_PreExposeSkyKeyword, renderExposure);
 #if ENABLE_VR && ENABLE_XR_MODULE
             if (xr.enabled && xr.singlePassEnabled)
                 cmd.SetSinglePassStereo(SystemInfo.supportsMultiview ? SinglePassStereoMode.Multiview : SinglePassStereoMode.Instancing);
@@ -63,13 +89,16 @@ namespace UnityEngine.Rendering.Universal
             if (xr.enabled && xr.singlePassEnabled)
                 cmd.SetSinglePassStereo(SinglePassStereoMode.None);
 #endif
+            CoreUtils.SetKeyword(cmd, k_PreExposeSkyKeyword, false);
         }
 
         private class PassData
         {
+            internal System.IntPtr basisVrs;
             internal XRPass xr;
             internal RendererListHandle skyRendererListHandle;
             internal Material material;
+            internal bool applyExposure; // Off while capturing the environment reflection from the skybox, so the capture stays un-exposed.
         }
 
         private void InitPassData(ref PassData passData, in XRPass xr, in RendererListHandle handle)
@@ -99,6 +128,14 @@ namespace UnityEngine.Rendering.Universal
                 var skyRendererListHandle = CreateSkyBoxRendererList(renderGraph, cameraData);
                 InitPassData(ref passData, cameraData.xr, skyRendererListHandle);
                 passData.material = skyboxMaterial;
+
+                passData.applyExposure = GraphicsSettings.TryGetRenderPipelineSettings<URPExposureSettings>(out var exposureSetting) && exposureSetting.UseExposure &&
+                    !(cameraData.cameraType == CameraType.Reflection && cameraData.camera.reflectionProbeRendered == null);
+
+                if (resourceData.exposureMultiplier.IsValid())
+                {
+                    builder.UseTexture(resourceData.exposureMultiplier, AccessFlags.Read);
+                }
                 builder.UseRendererList(skyRendererListHandle);
                 builder.SetRenderAttachment(colorTarget, 0, AccessFlags.Write);
                 builder.SetRenderAttachmentDepth(depthTarget, AccessFlags.ReadWrite);
@@ -108,16 +145,20 @@ namespace UnityEngine.Rendering.Universal
                 {
                     bool passSupportsFoveation = cameraData.xrUniversal.canFoveateIntermediatePasses || resourceData.isActiveTargetBackBuffer;
                     builder.EnableFoveatedRasterization(cameraData.xr.supportsFoveatedRendering && passSupportsFoveation);
-                    // Apply MultiviewRenderRegionsCompatible flag only to the peripheral view in Quad Views
-                    if (cameraData.xr.multipassId == 0)
+                    // Multiview render regions are incompatible with the inner (foveal) pass in Quad View
+                    if (!cameraData.xr.isQuadViewInnerPass)
                     {
                         builder.SetExtendedFeatureFlags(ExtendedFeatureFlags.MultiviewRenderRegionsCompatible);
                     }
                 }
 
+                passData.basisVrs = UniversalShadingRateData.TryBind(builder, frameData);
+
                 builder.SetRenderFunc(static (PassData data, RasterGraphContext context) =>
                 {
-                    ExecutePass(context.cmd, data.xr, data.skyRendererListHandle);
+                    UniversalShadingRateData.BeginNative(context.cmd, data.basisVrs);
+                    ExecutePass(context.cmd, data.xr, data.skyRendererListHandle, data.applyExposure);
+                    UniversalShadingRateData.EndNative(context.cmd, data.basisVrs);
                 });
             }
         }

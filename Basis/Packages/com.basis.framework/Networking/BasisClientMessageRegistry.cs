@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Network.Core;
 using Basis.Scripts.Networking;
 using System.Collections.Concurrent;
@@ -10,20 +11,25 @@ public delegate void BasisClientMessageHandler(NetPeer peer, NetPacketReader rea
 /// channel (0-59); multiplexed plugin messages bind to a ushort id read from the 61-63
 /// channel payload. Lets handlers be added or removed without editing a shared constant table.
 /// </summary>
-public static class BasisClientMessageRegistry
+[AutoStaticsCleanup]
+public static partial class BasisClientMessageRegistry
 {
-    private static readonly BasisClientMessageHandler[] CoreHandlers = new BasisClientMessageHandler[BasisNetworkCommons.TotalChannels];
+    [NoAutoStaticsCleanup] private static readonly BasisClientMessageHandler[] CoreHandlers = new BasisClientMessageHandler[BasisNetworkCommons.TotalChannels];
     private static readonly ConcurrentDictionary<ushort, BasisClientMessageHandler> PluginHandlers = new();
 
     /// <summary>The descriptors from the most recent server Supply, for introspection / plugin binding.</summary>
     public static SerializableBasis.BasisMessageDescriptor[] LastSupply { get; private set; }
+
+    private static volatile NetPeer lastSupplyPeer;
+
+    public static NetPeer LastSupplyPeer => lastSupplyPeer;
 
     private static readonly ConcurrentDictionary<string, BasisClientMessageHandler> PluginHandlersByName = new();
     private static readonly ConcurrentDictionary<string, SerializableBasis.BasisMessageDescriptor> PluginDescriptorsByName = new();
 
     public static void RegisterCore(byte channel, BasisClientMessageHandler handler) => CoreHandlers[channel] = handler;
 
-    public static BasisClientMessageHandler ResolveCore(byte channel) => CoreHandlers[channel];
+    public static BasisClientMessageHandler ResolveCore(byte channel) => channel < CoreHandlers.Length ? CoreHandlers[channel] : null;
 
     /// <summary>Bind a multiplexed plugin message id (carried on channels 61-63) to a handler.</summary>
     public static void RegisterPlugin(ushort id, BasisClientMessageHandler handler) => PluginHandlers[id] = handler;
@@ -62,6 +68,10 @@ public static class BasisClientMessageRegistry
         List<ushort> handled = new List<ushort>(LastSupply.Length);
         foreach (SerializableBasis.BasisMessageDescriptor descriptor in LastSupply)
         {
+            if (string.IsNullOrEmpty(descriptor.Name))
+            {
+                continue;
+            }
             if (BasisNetworkCommons.IsPluginChannel(descriptor.Channel))
             {
                 PluginDescriptorsByName[descriptor.Name] = descriptor;
@@ -77,11 +87,42 @@ public static class BasisClientMessageRegistry
             }
         }
 
+        lastSupplyPeer = peer;
+        OnSupplyApplied?.Invoke();
+
         SerializableBasis.BasisMessageSubscribe subscribe = new SerializableBasis.BasisMessageSubscribe { Ids = handled.ToArray() };
         NetDataWriter writer = new NetDataWriter();
         writer.Put(BasisNetworkCommons.RegistrySub_Subscribe);
         subscribe.Serialize(writer);
         peer.Send(writer, BasisNetworkCommons.RegistryControlChannel, DeliveryMethod.ReliableOrdered);
+    }
+
+    public static event System.Action OnSupplyApplied;
+
+    public static void ResetSupply()
+    {
+        lastSupplyPeer = null;
+        LastSupply = null;
+        PluginDescriptorsByName.Clear();
+        PluginHandlers.Clear();
+    }
+
+    public static bool IsPluginSupplied(string name)
+    {
+        NetPeer peer = BasisNetworkConnection.LocalPlayerPeer;
+        return SamePeer(lastSupplyPeer, peer) && PluginDescriptorsByName.ContainsKey(name);
+    }
+
+    public static bool HasSupplyFor(NetPeer peer) => SamePeer(lastSupplyPeer, peer);
+
+    static bool SamePeer(NetPeer a, NetPeer b) => a != null && b != null && (ReferenceEquals(a, b) || a.Equals(b));
+
+    public static bool TryGetPluginId(string name, out ushort id)
+    {
+        id = 0;
+        if (!PluginDescriptorsByName.TryGetValue(name, out SerializableBasis.BasisMessageDescriptor descriptor)) return false;
+        id = descriptor.Id;
+        return true;
     }
 
     /// <summary>
@@ -119,13 +160,34 @@ public static class BasisClientMessageRegistry
             return false;
         }
         NetPeer peer = BasisNetworkConnection.LocalPlayerPeer;
-        if (peer == null)
+        if (!SamePeer(lastSupplyPeer, peer))
         {
             return false;
         }
         NetDataWriter writer = new NetDataWriter();
         writer.Put(descriptor.Id);
         writePayload?.Invoke(writer);
+        peer.Send(writer, descriptor.Channel, BasisNetworkCommons.GetDeliveryForPluginChannel(descriptor.Channel));
+        return true;
+    }
+
+    [System.ThreadStatic, NoAutoStaticsCleanup] private static NetDataWriter reusableWriter;
+
+    public static bool Send<TState>(string name, in TState state, System.Action<NetDataWriter, TState> writePayload)
+    {
+        if (!PluginDescriptorsByName.TryGetValue(name, out SerializableBasis.BasisMessageDescriptor descriptor))
+        {
+            return false;
+        }
+        NetPeer peer = BasisNetworkConnection.LocalPlayerPeer;
+        if (!SamePeer(lastSupplyPeer, peer))
+        {
+            return false;
+        }
+        NetDataWriter writer = reusableWriter ??= new NetDataWriter(true, 1024);
+        writer.Reset();
+        writer.Put(descriptor.Id);
+        writePayload(writer, state);
         peer.Send(writer, descriptor.Channel, BasisNetworkCommons.GetDeliveryForPluginChannel(descriptor.Channel));
         return true;
     }

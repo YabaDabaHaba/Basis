@@ -50,6 +50,7 @@ namespace UnityEngine.Rendering.Universal
 
         private class PassData
         {
+            internal System.IntPtr basisVrs;
             internal DecalDrawScreenSpaceSystem drawSystem;
             internal DecalScreenSpaceSettings settings;
             internal bool decalLayers;
@@ -104,8 +105,8 @@ namespace UnityEngine.Rendering.Universal
 
                 if (cameraData.xr.enabled)
                 {
-                    // Apply MultiviewRenderRegionsCompatible flag only to the peripheral view in Quad Views
-                    if (cameraData.xr.multipassId == 0)
+                    // Multiview render regions are incompatible with the inner (foveal) pass in Quad View
+                    if (!cameraData.xr.isQuadViewInnerPass)
                     {
                         builder.SetExtendedFeatureFlags(ExtendedFeatureFlags.MultiviewRenderRegionsCompatible);
                     }
@@ -121,12 +122,21 @@ namespace UnityEngine.Rendering.Universal
                 if (passData.decalLayers && renderingLayersTexture.IsValid())
                     builder.UseTexture(renderingLayersTexture, AccessFlags.Read);
 
+                if (resourceData.exposureMultiplier.IsValid())
+                {
+                    builder.UseTexture(resourceData.exposureMultiplier, AccessFlags.Read);
+                }
+
                 builder.AllowGlobalStateModification(true);
+
+                passData.basisVrs = UniversalShadingRateData.TryBind(builder, frameData);
 
                 builder.SetRenderFunc(static (PassData data, RasterGraphContext rgContext) =>
                 {
+                    UniversalShadingRateData.BeginNative(rgContext.cmd, data.basisVrs);
                     RenderingUtils.SetScaleBiasRt(rgContext.cmd, in data.cameraData, data.colorTarget);
                     ExecutePass(rgContext.cmd, data, data.rendererList);
+                    UniversalShadingRateData.EndNative(rgContext.cmd, data.basisVrs);
                 });
             }
         }

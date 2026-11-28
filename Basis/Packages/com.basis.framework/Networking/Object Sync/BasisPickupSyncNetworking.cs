@@ -66,6 +66,7 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
     private const byte HandRightPalm = 4;
     private const byte HandLeftGrip = 5;
     private const byte HandRightGrip = 6;
+    private const byte HandHead = 7;
 
     private static bool IsLeftHand(int handId) => handId == HandLeft || handId == HandLeftPalm || handId == HandLeftGrip;
     private static bool IsHandFrame(int handId) => handId >= HandLeftPalm && handId <= HandRightGrip;
@@ -94,6 +95,7 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
 
     private bool _authoredKinematic;
     private bool _authoredKinematicLatched;
+    private BasisPickupInteractable _gatedPickup;
 
     /// <summary>
     /// The resting <see cref="Rigidbody.isKinematic"/> this prop returns to when it isn't held, remotely
@@ -142,9 +144,7 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
         base.Awake();
         if (BasisPickupInteractable != null)
         {
-            BasisPickupInteractable.CanHoverInjected.Add(CanHover);
-            BasisPickupInteractable.CanInteractInjected.Add(CanInteract);
-            BasisPickupInteractable.OnInteractStartEvent.AddListener(OnInteractStartEvent);
+            AddGating();
             LatchAuthoredKinematic();
         }
 
@@ -188,14 +188,39 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
             BasisDebug.LogTag.Pickups);
     }
 
+    public void OnEnable()
+    {
+        AddGating();
+    }
+
     public void OnDisable()
     {
-        if (BasisPickupInteractable != null)
+        RemoveGating();
+    }
+
+    private void AddGating()
+    {
+        if (_gatedPickup != null || BasisPickupInteractable == null)
         {
-            BasisPickupInteractable.CanHoverInjected.Remove(CanHover);
-            BasisPickupInteractable.CanInteractInjected.Remove(CanInteract);
-            BasisPickupInteractable.OnInteractStartEvent.RemoveListener(OnInteractStartEvent);
+            return;
         }
+        _gatedPickup = BasisPickupInteractable;
+        _gatedPickup.CanHoverInjected.Add(CanHover);
+        _gatedPickup.CanInteractInjected.Add(CanInteract);
+        _gatedPickup.OnInteractStartEvent.AddListener(OnInteractStartEvent);
+    }
+
+    private void RemoveGating()
+    {
+        BasisPickupInteractable pickup = _gatedPickup;
+        _gatedPickup = null;
+        if (pickup == null)
+        {
+            return;
+        }
+        pickup.CanHoverInjected.Remove(CanHover);
+        pickup.CanInteractInjected.Remove(CanInteract);
+        pickup.OnInteractStartEvent.RemoveListener(OnInteractStartEvent);
     }
 
     public override void OnNetworkReady()
@@ -247,11 +272,32 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
         LocalSet(_angX, w.x); LocalSet(_angY, w.y); LocalSet(_angZ, w.z);
     }
 
+    protected override bool CustomApplyHasJobPath => true;
+
+    internal override bool UseJobApplyThisFrame(int discBase)
+    {
+        if (IsOwnedLocallyOnClient) return false;
+        if (BasisPickupInteractable != null && BasisPickupInteractable.constrainToAxis != BasisAxisType.None) return false;
+        if (AttachToHandOnGrab && _attachId.IsValid)
+        {
+            int handId = (byte)BasisSyncDriver.ReadDiscNext(discBase + Schema.GetField(_attachId.FieldIndex).Offset);
+            if (handId != HandNone || handId != _lastAppliedHandId) return false;
+        }
+        if (RemoteDeadReckon && _velX.IsValid && BasisPickupInteractable != null)
+        {
+            Rigidbody rb = BasisPickupInteractable.RigidRef;
+            if (rb != null && !rb.isKinematic) return false;
+        }
+        return true;
+    }
+
     protected override void ApplyInterpolated()
     {
+        bool axisLocked = BasisPickupInteractable != null && BasisPickupInteractable.constrainToAxis != BasisAxisType.None;
         if (AttachToHandOnGrab && _attachId.IsValid)
         {
             int handId = GetByte(_attachId);
+            SuppressReceiverExtrapolation(axisLocked || handId != HandNone);
 
             if (handId != _lastAppliedHandId)
             {
@@ -302,10 +348,15 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
                 return;
             }
         }
+        else
+        {
+            SuppressReceiverExtrapolation(axisLocked);
+        }
 
         if (!RemoteDeadReckon || !_velX.IsValid || BasisPickupInteractable == null)
         {
             base.ApplyInterpolated();
+            if (axisLocked) BasisPickupInteractable.ClampToTravelLimits();
             return;
         }
         Rigidbody rb = BasisPickupInteractable.RigidRef;
@@ -364,7 +415,7 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
     {
         handId = HandNone;
         frame = default;
-        if (!AttachToHandOnGrab || !_attachId.IsValid || !IsOwnedLocallyOnClient || BasisPickupInteractable == null) return false;
+        if (!AttachToHandOnGrab || !_attachId.IsValid || !IsOwnedLocallyOnClient || BasisPickupInteractable == null || !BasisPickupInteractable.HoldFollowsHand) return false;
 
         BasisInputSources inputs = BasisPickupInteractable.Inputs;
         BasisBoneTrackedRole role;
@@ -373,7 +424,14 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
         else if (inputs.rightHand.GetState() == BasisInteractInputState.Interacting)
             role = BasisBoneTrackedRole.RightHand;
         else if (inputs.desktopCenterEye.GetState() == BasisInteractInputState.Interacting)
+        {
+            if (TryResolveHandFrame(HandHead, out frame))
+            {
+                handId = HandHead;
+                return true;
+            }
             role = BasisDominantHand.IsLeftHanded ? BasisBoneTrackedRole.LeftHand : BasisBoneTrackedRole.RightHand;
+        }
         else
             return false;
 
@@ -517,6 +575,7 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
             case HandRightPalm: return "R palm";
             case HandLeftGrip: return "L grip";
             case HandRightGrip: return "R grip";
+            case HandHead: return "head";
             default: return "?";
         }
     }
@@ -553,7 +612,7 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
             return true;
         }
 
-        Transform resolved = animator.GetBoneTransform(handId == HandLeft ? HumanBodyBones.LeftHand : HumanBodyBones.RightHand);
+        Transform resolved = animator.GetBoneTransform(handId == HandHead ? HumanBodyBones.Head : handId == HandLeft ? HumanBodyBones.LeftHand : HumanBodyBones.RightHand);
         if (resolved == null) return false;
 
         _cachedHandAnimator = animator;
@@ -717,12 +776,19 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
 
         if (IsOwnedLocallyOnClient)
         {
+            // Held by a pickup that controls the kinematic state while held - preserve it
+            bool heldKinematic = BasisPickupInteractable != null
+                && BasisPickupInteractable.HoldControlsKinematic
+                && BasisPickupInteractable.RequiresUpdateLoop;
             if (pendingStealRequest != null)
             {
-                SetIsKinematicOnPickup(_authoredKinematic);
+                if (!heldKinematic)
+                {
+                    SetIsKinematicOnPickup(_authoredKinematic);
+                }
                 if (BasisPickupInteractable != null)
                 {
-                    if (BasisPickupInteractable.KinematicWhileInteracting)
+                    if (BasisPickupInteractable.HoldControlsKinematic)
                     {
                         BasisPickupInteractable._previousKinematicValue = _authoredKinematic;
                     }
@@ -733,13 +799,7 @@ public class BasisPickupSyncNetworking : BasisSyncedTransform, IBasisStaticLocka
                 }
                 pendingStealRequest = null;
             }
-            else if (BasisPickupInteractable != null
-                && BasisPickupInteractable.KinematicWhileInteracting
-                && BasisPickupInteractable.RequiresUpdateLoop)
-            {
-                // Held with KinematicWhileInteracting - preserve kinematic state
-            }
-            else
+            else if (!heldKinematic)
             {
                 SetIsKinematicOnPickup(_authoredKinematic);
             }

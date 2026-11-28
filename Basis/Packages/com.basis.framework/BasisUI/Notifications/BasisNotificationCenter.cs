@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
 using Basis.Scripts.Common;
@@ -11,7 +12,8 @@ namespace Basis.BasisUI
     /// and resets when the application restarts (pending entries hold live callbacks,
     /// which cannot be serialised across sessions).
     /// </summary>
-    public static class BasisNotificationCenter
+    [AutoStaticsCleanup]
+    public static partial class BasisNotificationCenter
     {
         private static readonly List<BasisNotification> _all = new();
 
@@ -73,56 +75,81 @@ namespace Basis.BasisUI
             }
         }
 
-        // ── Panel section visibility (persisted view prefs) ──────────────────
-        private const string ShowPendingStoreKey = "NotificationsShowPending.BAS";
-        private const string ShowHistoryStoreKey = "NotificationsShowHistory.BAS";
-        private static bool _showPendingLoaded;
-        private static bool _showPending = true;
-        private static bool _showHistoryLoaded;
-        private static bool _showHistory; // history hidden by default
+        // ── History filtering ────────────────────────────────────────────────
+        // Applies to the History section only. Pending entries are always listed in
+        // full so a filter can never hide something still waiting on the user.
+        private const string HistoryCategoryStoreKey = "NotificationsHistoryCategory.BAS";
+        private const int HistoryCategoryAll = -1;
+        private static bool _historyCategoryLoaded;
+        private static BasisNotificationCategory? _historyCategory;
 
-        /// <summary>Whether the panel shows the Pending section.</summary>
-        public static bool ShowPending
+        /// <summary>
+        /// Category the history list is narrowed to, or null for all categories.
+        /// Persists across sessions.
+        /// </summary>
+        public static BasisNotificationCategory? HistoryCategory
         {
             get
             {
-                if (!_showPendingLoaded)
+                if (!_historyCategoryLoaded)
                 {
-                    _showPending = BasisDataStore.LoadInt(ShowPendingStoreKey, 1) != 0;
-                    _showPendingLoaded = true;
+                    int stored = BasisDataStore.LoadInt(HistoryCategoryStoreKey, HistoryCategoryAll);
+                    _historyCategory = Enum.IsDefined(typeof(BasisNotificationCategory), stored)
+                        ? (BasisNotificationCategory)stored
+                        : null;
+                    _historyCategoryLoaded = true;
                 }
-                return _showPending;
+                return _historyCategory;
             }
             set
             {
-                _showPendingLoaded = true;
-                if (_showPending == value) return;
-                _showPending = value;
-                BasisDataStore.SaveInt(value ? 1 : 0, ShowPendingStoreKey);
+                _historyCategoryLoaded = true;
+                if (_historyCategory == value) return;
+                _historyCategory = value;
+                BasisDataStore.SaveInt(value.HasValue ? (int)value.Value : HistoryCategoryAll, HistoryCategoryStoreKey);
                 Changed?.Invoke();
             }
         }
 
-        /// <summary>Whether the panel shows the History section.</summary>
-        public static bool ShowHistory
+        private static string _historySearch = string.Empty;
+
+        /// <summary>
+        /// Free-text narrowing of the history list, matched against title and
+        /// description. Session-only — a search box that survived a restart would hide
+        /// history with no obvious cause.
+        /// </summary>
+        public static string HistorySearch
         {
-            get
-            {
-                if (!_showHistoryLoaded)
-                {
-                    _showHistory = BasisDataStore.LoadInt(ShowHistoryStoreKey, 0) != 0;
-                    _showHistoryLoaded = true;
-                }
-                return _showHistory;
-            }
+            get => _historySearch;
             set
             {
-                _showHistoryLoaded = true;
-                if (_showHistory == value) return;
-                _showHistory = value;
-                BasisDataStore.SaveInt(value ? 1 : 0, ShowHistoryStoreKey);
+                string next = value ?? string.Empty;
+                if (string.Equals(_historySearch, next, StringComparison.Ordinal)) return;
+                _historySearch = next;
                 Changed?.Invoke();
             }
+        }
+
+        /// <summary>True when the history list is currently narrowed by either filter.</summary>
+        public static bool HistoryFiltered => HistoryCategory.HasValue || !string.IsNullOrWhiteSpace(HistorySearch);
+
+        /// <summary>Whether a terminal entry survives the active category and search filters.</summary>
+        public static bool PassesHistoryFilter(BasisNotification notification)
+        {
+            if (notification == null) return false;
+            if (HistoryCategory.HasValue && notification.Category != HistoryCategory.Value) return false;
+
+            string query = HistorySearch;
+            if (string.IsNullOrWhiteSpace(query)) return true;
+            query = query.Trim();
+
+            return Contains(notification.Title, query) || Contains(notification.Description, query);
+        }
+
+        private static bool Contains(string haystack, string needle)
+        {
+            return !string.IsNullOrEmpty(haystack)
+                && haystack.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         // ── Forced suppression scopes ────────────────────────────────────────
@@ -184,13 +211,15 @@ namespace Basis.BasisUI
             string description,
             string iconAddress,
             Action reopen,
-            Action onDismiss = null)
+            Action onDismiss = null,
+            BasisNotificationCategory category = BasisNotificationCategory.System)
         {
             BasisNotification notification = new BasisNotification
             {
                 Title = title,
                 Description = description,
                 IconAddress = iconAddress,
+                Category = category,
                 Status = BasisNotificationStatus.Pending,
                 Reopen = reopen,
                 OnDismiss = onDismiss,
@@ -210,7 +239,8 @@ namespace Basis.BasisUI
             string title,
             string description,
             string iconAddress,
-            BasisNotificationStatus outcome)
+            BasisNotificationStatus outcome,
+            BasisNotificationCategory category = BasisNotificationCategory.System)
         {
             if (outcome == BasisNotificationStatus.Pending)
             {
@@ -222,6 +252,7 @@ namespace Basis.BasisUI
                 Title = title,
                 Description = description,
                 IconAddress = iconAddress,
+                Category = category,
                 Status = outcome,
                 ResolvedUtc = DateTime.UtcNow,
             };

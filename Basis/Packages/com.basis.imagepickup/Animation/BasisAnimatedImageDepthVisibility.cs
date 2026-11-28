@@ -1,6 +1,6 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
-using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -12,7 +12,8 @@ namespace Basis.ImagePickup
     /// remains in flight at a time. If a larger allocation is unavailable, excess candidates
     /// rotate through later batches and retain the physics fallback meanwhile.
     /// </summary>
-    internal static class BasisAnimatedImageDepthVisibility
+    [AutoStaticsCleanup]
+    internal static partial class BasisAnimatedImageDepthVisibility
     {
         internal const int SamplesPerCard = 5;
         private const BasisDebug.LogTag LogTag = BasisDebug.LogTag.Rendering;
@@ -22,8 +23,6 @@ namespace Basis.ImagePickup
         private const int VisibilityStrideBytes = sizeof(uint);
         private const float CapacityRetryDelaySeconds = 5f;
 
-        private static readonly ProfilerMarker PrepareMarker = new("Basis.ImagePickup.AnimatedImage.DepthPrepare");
-        private static readonly ProfilerMarker ReadbackMarker = new("Basis.ImagePickup.AnimatedImage.DepthReadback");
 
         private static Vector4[] _sampleUpload = Array.Empty<Vector4>();
         private static BasisAnimatedImagePlayer[] _preparedPlayers =
@@ -32,8 +31,8 @@ namespace Basis.ImagePickup
             Array.Empty<BasisAnimatedImagePlayer>();
         private static readonly Plane[] _frustumPlanes = new Plane[6];
 
-        private static GraphicsBuffer _sampleBuffer;
-        private static GraphicsBuffer _visibilityBuffer;
+        [NoAutoStaticsCleanup] private static GraphicsBuffer _sampleBuffer;
+        [NoAutoStaticsCleanup] private static GraphicsBuffer _visibilityBuffer;
         private static int _cardCapacity;
         private static int _lastFailedCapacity;
         private static float _nextCapacityRetryTime;
@@ -67,7 +66,7 @@ namespace Basis.ImagePickup
 
         internal static void PrepareFrame(List<BasisAnimatedImagePlayer> players, Camera camera, float unscaledTime)
         {
-            using var scope = PrepareMarker.Auto();
+            using var scope = BasisImagePickupMarkers.DepthPrepare.Auto();
 
             if (!CanUseDepthCamera(camera))
             {
@@ -288,7 +287,7 @@ namespace Basis.ImagePickup
 
         private static void CompleteReadback(AsyncGPUReadbackRequest request, int generation, Camera camera, int frame)
         {
-            using var scope = ReadbackMarker.Auto();
+            using var scope = BasisImagePickupMarkers.DepthReadback.Auto();
             if (!_readbackInFlight || generation != _readbackInFlightGeneration)
             {
                 return;

@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Device_Management;
 using Basis.Scripts.Networking;
@@ -10,7 +11,8 @@ using System.Threading.Tasks;
 using UnityEngine;
 using UnityEngine.ResourceManagement.ResourceProviders;
 using static SerializableBasis;
-public static class BasisNetworkLifeCycle
+[AutoStaticsCleanup]
+public static partial class BasisNetworkLifeCycle
 {
     /// <summary>
     /// boots up the network management
@@ -19,6 +21,11 @@ public static class BasisNetworkLifeCycle
     {
         BasisDebug.Log($"Initializing Network Connection", BasisDebug.LogTag.Networking);
         BasisNetworkManagement.mainThreadId = Thread.CurrentThread.ManagedThreadId;
+        // Invalidate anything the previous connection left mid-decode, then start (or re-arm) the
+        // join decode thread. Runs here so the main-thread-only statics it touches are warmed from
+        // the main thread rather than from the worker.
+        BasisAvatarLoadThread.Flush();
+        BasisAvatarLoadThread.Initialize();
         BasisRemoteNetworkDriver.Initialize(Unity.Collections.Allocator.Persistent);
         BasisAudioRemoteSource.Initialize();
         BasisNetworkIdResolver.KnownIdMap.Clear();
@@ -70,6 +77,7 @@ public static class BasisNetworkLifeCycle
                 }
                 BasisNetworkPlayer.OnPlayerLeft?.Invoke(networkedPlayer);
             }
+            BasisNetworkManagement.Transmitter?.NotifyNetworkBehavioursTerminated();
             BasisNetworkManagement.Transmitter?.DeInitialize();
             if (BasisNetworkConnection.BasisNetworkServerRunner != null)
             {
@@ -81,17 +89,22 @@ public static class BasisNetworkLifeCycle
 #if !UNITY_SERVER
             BasisNetworkPIPCameraDriver.ClearRemotePIPs();
 #endif
+            BasisAvatarLoadThread.Flush();//drop join packets decoded for the connection going away
             BasisNetworkPlayers.ClearAllRegistries();//remove players
-            Basis.Scripts.Networking.Receivers.BasisShoutAudioDriver.DeInitialize();//remove shout audio sources
+            Basis.Scripts.Networking.Receivers.BasisAnnounceAudioDriver.DeInitialize();//remove announce audio sources
             Basis.Scripts.Networking.VoiceRecording.BasisVoiceRecording.DeInitialize();//remove voice recordings
             await BasisNetworkSpawnItem.Reset();//remove items
             BasisNetworkPreloadManager.Reset();//remove preloaded resources
             BasisContentShareManager.Reset();//remove content spheres
             BasisNetworkIdResolver.KnownIdMap.Clear();
             BasisNetworkIdResolver.PendingResolutions.Clear();
+            BasisNetworkGenericMessages.ReleaseConnectionRegistrations();//message indices belong to the connection that assigned them
             BasisNetworkManagement.Transmitter = null;
             BasisNetworkConnection.NetworkClient?.Disconnect();//disconnect the local client last.
             BasisNetworkConnection.LocalPlayerIsConnected = false;
+            Basis.Scripts.Avatar.BasisLocalAvatarNetworkNotice.Reset();//the next server warns for itself
+            BasisContentKeyClient.Reset();
+            BasisClientMessageRegistry.ResetSupply();
             BasisNetworkManagement.LocalAccessTransmitter = null;
             BasisNetworkConnection.LocalPlayerPeer = null;
             if (DisplayReason)
@@ -110,6 +123,7 @@ public static class BasisNetworkLifeCycle
     {
         BasisDebug.Log($"Shutting Down Network Connection", BasisDebug.LogTag.Networking);
         BasisNetworkConnectionWatchdog.Reset();
+        BasisP2PManager.Shutdown();
         if (BasisNetworkConnection.LocalPlayerPeer != null && BasisNetworkPlayers.Players.TryGetValue((ushort)BasisNetworkConnection.LocalPlayerPeer.RemoteId, out var networkedPlayer))
         {
             if (networkedPlayer?.Player is BasisLocalPlayer local)
@@ -119,6 +133,7 @@ public static class BasisNetworkLifeCycle
             BasisNetworkPlayer.OnPlayerLeft?.Invoke(networkedPlayer);
         }
         // Reset instance-scoped configuration to safe defaults
+        BasisNetworkManagement.Transmitter?.NotifyNetworkBehavioursTerminated();
         BasisNetworkManagement.Transmitter?.DeInitialize();
 
         if (BasisNetworkConnection.BasisNetworkServerRunner != null)
@@ -128,26 +143,36 @@ public static class BasisNetworkLifeCycle
         }
         BasisNetworkManagement.JoinPendingCompute();//join the pipelined compute task before buffers are freed
         BasisRemoteNetworkDriver.Shutdown();//complete in-flight jobs before disposing anything
+        BasisAvatarLoadThread.Flush();//drop join packets decoded for the connection going away
         BasisNetworkPlayers.ClearAllRegistries();//remove players
-        Basis.Scripts.Networking.Receivers.BasisShoutAudioDriver.DeInitialize();//remove shout audio sources
+        Basis.Scripts.Networking.Receivers.BasisAnnounceAudioDriver.DeInitialize();//remove announce audio sources
         Basis.Scripts.Networking.VoiceRecording.BasisVoiceRecording.DeInitialize();//remove voice recordings
         await BasisNetworkSpawnItem.Reset();//remove items
         BasisNetworkPreloadManager.Reset();//remove preloaded resources
         BasisContentShareManager.Reset();//remove content spheres
         BasisNetworkIdResolver.KnownIdMap.Clear();
         BasisNetworkIdResolver.PendingResolutions.Clear();
+        BasisNetworkGenericMessages.ReleaseConnectionRegistrations();//message indices belong to the connection that assigned them
         BasisAudioRemoteSource.DeInitialize();//release memory for audio gameobject
         BasisNetworkManagement.Transmitter = null;
-        // Clear delegates / events
-        BasisNetworkPlayer.OnOwnershipTransfer = null;
-        BasisNetworkPlayer.OnLocalPlayerJoined = null;
-        BasisNetworkPlayer.OnRemotePlayerJoined = null;
-        BasisNetworkPlayer.OnLocalPlayerLeft = null;
-        BasisNetworkPlayer.OnRemotePlayerLeft = null;
+        // The player lifecycle delegates are owned by whoever subscribed, not by the connection, and they are
+        // how a service learns the next connection has arrived. Clearing them here unhooked every subscriber
+        // that arms once - a RuntimeInitializeOnLoadMethod or a one-shot Initialize - so from the second server
+        // onwards nothing re-subscribed and those services were simply deaf: OnLocalPlayerJoined never reached
+        // BasisImagePickupManager or BasisCameraDollyManager again, and OnRemotePlayerJoined/Left never reached
+        // BasisTalkModeManager, BasisBodyFitNetworking or BasisRTAOIntegration. Nulling OnOwnershipTransfer also
+        // stranded any ownership request awaiting a reply, which could then only end in its timeout. Every
+        // subscriber in the tree unsubscribes from its own teardown, so there is nothing to clean up here.
+        // OnEnableInstanceCreate is deliberately still cleared: it is a one-shot "the network layer exists"
+        // arm whose subscribers connect on it, and Initialize raises it, so leaving it armed across a server
+        // switch would fire a second connect underneath the one already being made.
         BasisNetworkManagement.OnEnableInstanceCreate = null;
         BasisNetworkConnection.LocalPlayerPeer = null;
         BasisNetworkManagement.LocalAccessTransmitter = null;
         BasisNetworkConnection.LocalPlayerIsConnected = false;
+        Basis.Scripts.Avatar.BasisLocalAvatarNetworkNotice.Reset();//the next server warns for itself
+        BasisContentKeyClient.Reset();
+        BasisClientMessageRegistry.ResetSupply();
         BasisNetworkManagement.NetworkRunning = false;
         BasisNetworkManagement.IsInitialized = false;
         BasisDebug.Log("BasisNetworkManagement has been successfully shutdown.", BasisDebug.LogTag.Networking);

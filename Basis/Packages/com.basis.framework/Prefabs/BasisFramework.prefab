@@ -61,6 +61,8 @@ GameObject:
   - component: {fileID: 3244661821366532348}
   - component: {fileID: 1593740516327517}
   - component: {fileID: 4326429654513598727}
+  - component: {fileID: 4121891731233699906}
+  - component: {fileID: 6277692340195261420}
   m_Layer: 0
   m_Name: Modules
   m_TagString: Untagged
@@ -415,6 +417,30 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: a40a7a62856e2074787c45162ecd9aac, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Basis Framework::SMModuleMotionVectorsURP
+--- !u!114 &4121891731233699906
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 3197856584617865972}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 45d067580bc8492185054dde30e50c5b, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Basis Framework::SMModuleMotionBlurOverrideURP
+--- !u!114 &6277692340195261420
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 3197856584617865972}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: b715dd35521240f7a6d26f06380766ca, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Basis Framework::SMModuleGlobalIlluminationURP
 --- !u!1 &6119941615115968628
 GameObject:
   m_ObjectHideFlags: 0
@@ -577,6 +603,7 @@ MonoBehaviour:
   ChatNotificationUI: {fileID: 8300000, guid: ccdb6b8ce45691e4394eeef9fe8af29c, type: 3}
   CameraShutterSound: {fileID: 8300000, guid: 848ca0e3ce7b3d94ebe36ca3f3a19a6a, type: 3}
   CameraCountdownTickSound: {fileID: 8300000, guid: 848ca0e3ce7b3d94ebe36ca3f3a19a6a, type: 3}
+  MicrophoneLevelRingMaterial: {fileID: 2100000, guid: 3c1f7a9d5b62e4a4f8d0c1e6b7a34d92, type: 2}
   AllInputDevices:
     _list: []
   BasisXRManagement:

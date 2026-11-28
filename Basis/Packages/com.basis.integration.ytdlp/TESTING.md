@@ -4,12 +4,13 @@ How to verify page-URL resolution (YouTube, Twitch, and friends) after changing 
 The base player's guide —
 [`com.basis.mediaplayer/TESTING.md`](../com.basis.mediaplayer/TESTING.md) — covers everything
 downstream of resolution and deliberately uses **direct stream URLs only**; page URLs belong
-here, because they only work when this integration (and its `com.yewnyx.ytdlp` dependency)
+here, because they only work when this integration (and its `town.mr.ytdlp` dependency)
 is installed.
 
 ## Prerequisites
 
-- `com.basis.mediaplayer` and `com.yewnyx.ytdlp` present — this package compiles to nothing
+- `com.basis.mediaplayer` and `town.mr.ytdlp` (or its pre-rename id `com.yewnyx.ytdlp`)
+  present — this package compiles to nothing
   without both (asmdef define constraints), so first confirm it's actually active: loading a
   page URL without it reports that a resolver is needed.
 - **Windows** — the yt-dlp native plugin is Windows-first.
@@ -22,7 +23,7 @@ Resolution and playback are different failure domains. Before blaming either:
 
 ```csharp
 // Inspect what resolution actually produced, without playing it:
-BasisMediaSource source = await BasisYtDlpResolver.ResolveSourceAsync(pageUrl);
+BasisResolvedMedia media = await BasisYtDlpResolver.ResolveMediaAsync(pageUrl);
 ```
 
 If the resolved `Url`/`AudioUri` look sane, load them **directly** in the player — if that
@@ -85,8 +86,8 @@ Japanese-language video (checks the CJK font fallbacks and per-character wrappin
 
 ## Security and networking
 
-- Resolved stream URLs pass `BasisMediaPlayerSecurity` like any other URL — a resolver change
-  must never become a way around the host gate. Negative-test with a page URL crafted to
+- Resolved stream URLs are vetted by the engine like any other URL — a resolver change
+  must never become a way around it. Negative-test with a page URL crafted to
   resolve somewhere refused (or verify the gate log lines fire on the resolved hosts). The
   same applies to subtitle track fetches: they run through the identical gate, with HTTP
   redirects refused outright.
@@ -99,5 +100,5 @@ Japanese-language video (checks the CJK font fallbacks and per-character wrappin
 ## Reporting
 
 Base-guide report contents apply, plus: the page URL, the yt-dlp runtime version, and —
-for resolution failures — whether `ResolveSourceAsync` fails too or only playback of the
+for resolution failures — whether `ResolveMediaAsync` fails too or only playback of the
 resolved result.

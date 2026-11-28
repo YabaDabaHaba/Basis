@@ -30,6 +30,35 @@ namespace Basis.ImagePickup
             return pixels;
         }
 
+        internal static bool IsKeyframe(BasisAnimatedImageData data, BasisAnimatedImageFrame frame)
+        {
+            return frame.Blend == BasisAnimationBlend.Source
+                && frame.Disposal != BasisAnimationDisposal.Previous
+                && frame.X == 0
+                && frame.Y == 0
+                && frame.Width == data.CanvasWidth
+                && frame.Height == data.CanvasHeight;
+        }
+
+        internal static int FindFirstFrameToDraw(
+            BasisAnimatedImageData data,
+            int currentFrameIndex,
+            int targetFrameIndex,
+            out bool keyframe
+        )
+        {
+            for (int frameIndex = targetFrameIndex; frameIndex > currentFrameIndex; frameIndex--)
+            {
+                if (IsKeyframe(data, data.GetFrame(frameIndex)))
+                {
+                    keyframe = true;
+                    return frameIndex;
+                }
+            }
+            keyframe = false;
+            return currentFrameIndex + 1;
+        }
+
         public static void Estimate(
             BasisAnimatedImageData data,
             bool stateValid,
@@ -41,24 +70,15 @@ namespace Basis.ImagePickup
             out long pixels
         )
         {
-            if (!stateValid || targetPlayIndex != currentPlayIndex || targetFrameIndex < currentFrameIndex)
+            bool reset = !stateValid || targetPlayIndex != currentPlayIndex || targetFrameIndex < currentFrameIndex;
+            int firstFrame = FindFirstFrameToDraw(data, reset ? -1 : currentFrameIndex, targetFrameIndex, out bool keyframe);
+            transitions = Math.Max(0, targetFrameIndex - firstFrame + 1);
+            pixels = reset && !keyframe ? ResetPixelCost(data) : 0;
+            int previous = keyframe ? -1 : firstFrame - 1;
+            for (int i = firstFrame; i <= targetFrameIndex; i++)
             {
-                transitions = targetFrameIndex + 1;
-                pixels = ResetPixelCost(data);
-                int previous = -1;
-                for (int i = 0; i <= targetFrameIndex; i++)
-                {
-                    pixels += TransitionPixelCost(data, previous, i);
-                    previous = i;
-                }
-                return;
-            }
-
-            transitions = Math.Max(0, targetFrameIndex - currentFrameIndex);
-            pixels = 0;
-            for (int i = currentFrameIndex + 1; i <= targetFrameIndex; i++)
-            {
-                pixels += TransitionPixelCost(data, i - 1, i);
+                pixels += TransitionPixelCost(data, previous, i);
+                previous = i;
             }
         }
 
@@ -75,7 +95,6 @@ namespace Basis.ImagePickup
     internal sealed class BasisAnimatedImageCpuCanvas : IDisposable
     {
         private readonly BasisAnimatedImageData _data;
-        private NativeArray<Color32> _pixels;
         private NativeArray<Color32> _previousPixels;
 
         private Texture2D _texture;
@@ -107,11 +126,6 @@ namespace Basis.ImagePickup
                     _reservedCompositorBytes = 0;
                     throw new BasisAnimationMemoryBudgetException(budgetError);
                 }
-                _pixels = new NativeArray<Color32>(
-                    canvasPixels,
-                    Allocator.Persistent,
-                    NativeArrayOptions.UninitializedMemory
-                );
                 _previousPixels = new NativeArray<Color32>(
 					data.RequiresPreviousCanvas ? canvasPixels : 1,
                     Allocator.Persistent,
@@ -128,8 +142,6 @@ namespace Basis.ImagePickup
             }
             catch
             {
-                if (_pixels.IsCreated)
-                    _pixels.Dispose();
                 if (_previousPixels.IsCreated)
                     _previousPixels.Dispose();
                 if (_texture != null)
@@ -222,15 +234,20 @@ namespace Basis.ImagePickup
                 !_stateValid
                 || targetPlayIndex != _currentPlayIndex
                 || targetFrameIndex < _currentFrameIndex;
-            int startFrame = reset ? -1 : _currentFrameIndex;
+            int firstFrame = BasisAnimatedImageWorkEstimator.FindFirstFrameToDraw(
+                _data,
+                reset ? -1 : _currentFrameIndex,
+                targetFrameIndex,
+                out bool keyframe
+            );
             long canvasPixels = BasisAnimatedImageWorkEstimator.ResetPixelCost(_data);
             long requiredPixels = canvasPixels;
-            if (reset)
+            if (reset && !keyframe)
                 requiredPixels += canvasPixels;
             if (requiredPixels > pixelBudget)
                 return 0;
 
-            int partialTargetFrame = startFrame;
+            int partialTargetFrame = firstFrame - 1;
             int transitions = 0;
             while (
                 partialTargetFrame < targetFrameIndex
@@ -240,7 +257,7 @@ namespace Basis.ImagePickup
                 int nextFrameIndex = partialTargetFrame + 1;
                 long transitionPixels = BasisAnimatedImageWorkEstimator.TransitionPixelCost(
                     _data,
-                    partialTargetFrame,
+                    keyframe && transitions == 0 ? -1 : partialTargetFrame,
                     nextFrameIndex
                 );
                 if (transitionPixels > pixelBudget - requiredPixels)
@@ -255,8 +272,9 @@ namespace Basis.ImagePickup
             _composeHandle = new BasisAnimatedImageCpuComposeJob
             {
                 CanvasWidth = _data.CanvasWidth,
-                Reset = reset ? (byte)1 : (byte)0,
-                StartFrame = startFrame,
+                Reset = reset && !keyframe ? (byte)1 : (byte)0,
+                Keyframe = keyframe ? (byte)1 : (byte)0,
+                StartFrame = firstFrame - 1,
                 TargetFrame = partialTargetFrame,
                 Linear =
                     QualitySettings.activeColorSpace == ColorSpace.Linear
@@ -265,7 +283,7 @@ namespace Basis.ImagePickup
                 Background = _data.BackgroundColor,
                 Frames = _data.FramesNative,
                 FramePixels = _data.PixelsNative,
-                Canvas = _pixels,
+                Canvas = _texture.GetPixelData<Color32>(0),
                 Previous = _previousPixels,
             }.Schedule();
             _composePending = true;
@@ -289,7 +307,6 @@ namespace Basis.ImagePickup
             _composeHandle = default;
             if (_disposed || _texture == null)
                 return;
-            _texture.SetPixelData(_pixels, 0);
             _texture.Apply(false, false);
         }
 
@@ -316,8 +333,6 @@ namespace Basis.ImagePickup
             _composeHandle.Complete();
             _composeHandle = default;
             _composePending = false;
-            if (_pixels.IsCreated)
-                _pixels.Dispose();
             if (_previousPixels.IsCreated)
                 _previousPixels.Dispose();
             if (_texture != null)

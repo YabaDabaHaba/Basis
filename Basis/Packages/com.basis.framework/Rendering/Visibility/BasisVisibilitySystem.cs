@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System.Collections.Generic;
 using System.Diagnostics;
 using Basis.Scripts.Drivers;
@@ -8,7 +9,8 @@ using UnityEngine.Jobs;
 
 namespace Basis.Scripts.Rendering
 {
-    public static class BasisVisibilitySystem
+    [AutoStaticsCleanup]
+    public static partial class BasisVisibilitySystem
     {
         public const int MaxCameras = 16;
 
@@ -27,19 +29,16 @@ namespace Basis.Scripts.Rendering
         public static int MaxApplyPerTick = 32;
         public static float MaxApplyMillisecondsPerTick = 1f;
 
-        private static NativeArray<BasisVisibilityCamera> _cameras;
-        private static NativeList<int> _changed;
+        [NoAutoStaticsCleanup] private static NativeArray<BasisVisibilityCamera> _cameras;
+        [NoAutoStaticsCleanup] private static NativeList<int> _changed;
 
         private static readonly List<Camera> _cameraScratch = new List<Camera>(8);
         private static readonly Plane[] _planeScratch = new Plane[6];
-        private static readonly Stopwatch _stopwatch = new Stopwatch();
+        [NoAutoStaticsCleanup] private static readonly Stopwatch _stopwatch = new Stopwatch();
 
         private static int _cameraCount;
         private static JobHandle _handle;
         private static bool _scheduled;
-
-        public static int LastCameraCount => _cameraCount;
-        public static int LastChangeCount => _changed.IsCreated ? _changed.Length : 0;
 
         public static void EnsureCreated()
         {
@@ -64,6 +63,23 @@ namespace Basis.Scripts.Rendering
             if (_cameras.IsCreated) _cameras.Dispose();
             if (_changed.IsCreated) _changed.Dispose();
             _cameraCount = 0;
+            _cameraScratch.Clear();
+            BasisVisibilityDatabase.Dispose();
+        }
+
+        /// <summary>
+        /// Clears anything a disabled domain reload left behind. Mandatory: with reload disabled the
+        /// statics survive exiting play mode, so the persistent arrays would both leak and be handed
+        /// to the next session. <see cref="Enabled"/> is assigned directly rather than through
+        /// <see cref="SetEnabled"/> because the database has just been torn down with it — there are
+        /// no renderers left to restore.
+        /// </summary>
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStatics()
+        {
+            Dispose();
+            Enabled = false;
+            _handle = default;
         }
 
         public static void CollectCameras()
@@ -118,6 +134,11 @@ namespace Basis.Scripts.Rendering
 
             int count = BasisVisibilityDatabase.Count;
             if (count <= 0)
+            {
+                return dependsOn;
+            }
+
+            if (BasisVisibilityDatabase.CullableCount == 0 && BasisVisibilityDatabase.CulledCount == 0)
             {
                 return dependsOn;
             }
@@ -213,7 +234,7 @@ namespace Basis.Scripts.Rendering
 
                 bool visible = BasisVisibilityDatabase.VisibleMask[slot] != 0u;
                 ApplyToRenderers(BasisVisibilityDatabase.Bindings[slot], visible);
-                BasisVisibilityDatabase.AppliedVisible[slot] = visible ? (byte)1 : (byte)0;
+                BasisVisibilityDatabase.SetApplied(slot, visible);
                 applied++;
             }
 
@@ -245,7 +266,11 @@ namespace Basis.Scripts.Rendering
                 return;
             }
             Enabled = enabled;
-            if (!enabled)
+            if (enabled)
+            {
+                EnsureCreated();
+            }
+            else
             {
                 if (_scheduled)
                 {

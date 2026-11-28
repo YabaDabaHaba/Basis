@@ -1,3 +1,6 @@
+using System;
+using Unity.Scripting.LifecycleManagement;
+using Basis.Scripts.Common;
 using UnityEngine;
 
 namespace Basis.ImagePickup
@@ -6,7 +9,8 @@ namespace Basis.ImagePickup
     /// Tunable limits and persistent runtime options for the image pickup feature.
     /// Caps are enforced on both the sending and receiving side.
     /// </summary>
-    public static class BasisImagePickupSettings
+    [AutoStaticsCleanup]
+    public static partial class BasisImagePickupSettings
     {
         internal readonly struct AnimationMemoryLimits
         {
@@ -37,27 +41,82 @@ namespace Basis.ImagePickup
 
         private const long MiB = 1024L * 1024L;
         private static readonly AnimationMemoryLimits RuntimeAnimationMemoryLimits =
-            CalculateAnimationMemoryLimits(SystemInfo.systemMemorySize, Application.isMobilePlatform);
+            CalculateAnimationMemoryLimits(SystemInfo.systemMemorySize, BasisGpuDetection.IsMobileGpu);
 
         public const string ReceiveEnabledKey = "Basis.ImagePickup.ReceiveEnabled";
 
-        public const int MaxImageBytes = 8 * 1024 * 1024;
-        public const int MaxSourceBytes = 32 * 1024 * 1024;
-        public const int MaxDimension = 2048;
-        public const long MaxTotalPixels = 2048L * 2048L;
-        public const int MaxSourceDimension = 4096;
-        public const long MaxSourceTotalPixels = 4096L * 4096L;
+        /// <summary>Hard ceiling on any shared image side, the 16K top of the admin dropdown.</summary>
+        public const int AbsoluteMaxDimension = 16384;
+        private const int MinSourceDimension = 4096;
+        private const int MinSourceBytes = 32 * 1024 * 1024;
+
+        /// <summary>Largest texture this GPU can hold, capped at <see cref="AbsoluteMaxDimension"/>.</summary>
+        public static readonly int LocalMaxTextureSize = ReadLocalMaxTextureSize();
+
+        private static int ReadLocalMaxTextureSize()
+        {
+            int size = SystemInfo.maxTextureSize;
+            return size > 0 ? Mathf.Min(size, AbsoluteMaxDimension) : AbsoluteMaxDimension;
+        }
+
+        /// <summary>
+        /// The server's shared image limit in units of 1024 pixels (admin lock section, 1K to 16K).
+        /// Read on worker threads too; it is a single int.
+        /// </summary>
+        public static int ServerMaxResolutionK
+        {
+            get
+            {
+                int k = BasisNetworkModeration.GlobalImageMaxResolutionK;
+                return k < BasisNetworkModeration.MinImageMaxResolutionK || k > BasisNetworkModeration.MaxImageMaxResolutionK
+                    ? BasisNetworkModeration.DefaultImageMaxResolutionK
+                    : k;
+            }
+        }
+
+        /// <summary>Longest side an image may have on the wire. Receivers refuse anything larger.</summary>
+        public static int MaxDimension => ServerMaxResolutionK * 1024;
+        public static long MaxTotalPixels => (long)MaxDimension * MaxDimension;
+
+        /// <summary>
+        /// Size this client actually shares and shows at: the server limit, lowered to what the local GPU
+        /// can hold. Senders downscale to it; receivers skip images past it.
+        /// </summary>
+        public static int LocalShareDimension => Mathf.Min(MaxDimension, LocalMaxTextureSize);
+
+        /// <summary>
+        /// Two bytes per pixel of the wire cap: 8 MiB at 2K, 32 MiB at 4K, 512 MiB at 16K. The same ratio
+        /// the fixed 2K limit always used.
+        /// </summary>
+        public static int MaxImageBytes => (int)Math.Min(int.MaxValue, MaxTotalPixels * 2L);
+
+        /// <summary>
+        /// Sources may be up to twice the wire cap (never below 4K, never past what the GPU can decode)
+        /// and are downscaled on import.
+        /// </summary>
+        public static int MaxSourceDimension => Mathf.Min(Mathf.Max(MinSourceDimension, MaxDimension * 2), LocalMaxTextureSize);
+        public static long MaxSourceTotalPixels => (long)MaxSourceDimension * MaxSourceDimension;
+        public static int MaxSourceBytes => (int)Math.Min(int.MaxValue, Math.Max(MinSourceBytes, MaxSourceTotalPixels * 2L));
         public const int ChunkPayloadBytes = 16 * 1024;
 
         // Large drag batches are allowed by count, then bounded by aggregate decoded pixels and poster bytes.
+        // Each budget always leaves room for at least one image at the server's limit.
         public const int MaxConcurrentImagesPerSender = 64;
-        public const long MaxRemoteImagePixelsPerSender = 64L * 1024L * 1024L;
-        public const long MaxRemoteImageBytesPerSender = 128L * 1024L * 1024L;
+        public static long MaxRemoteImagePixelsPerSender => Math.Max(64L * 1024L * 1024L, MaxTotalPixels);
+        public static long MaxRemoteImageBytesPerSender => Math.Max(128L * 1024L * 1024L, MaxImageBytes);
         public const int MaxInboundTransfersPerSender = 4;
-        public const long MaxInboundTransferBytes = 512L * 1024L * 1024L;
+        public static long MaxInboundTransferBytes => Math.Max(512L * 1024L * 1024L, MaxImageBytes);
         public const int SpawnRateBurstAllowance = MaxConcurrentImagesPerSender;
         public const float MinSecondsBetweenSpawnsPerSender = 0.5f;
         public const float InboundTransferTimeoutSeconds = 30f;
+        public const float RecipientRangeRefreshSeconds = 5f;
+
+        /// <summary>
+        /// How often a client re-measures its distance to the images the server has offered it. Cheap
+        /// enough to run often - the work is one Burst job over a handful of positions - and short
+        /// enough that walking up to a picture loads it rather than making you wait for it.
+        /// </summary>
+        public const float OfferRangeCheckSeconds = 0.5f;
 
         /// <summary>How long a transfer may go without a chunk before it is reported as stalled.</summary>
         public const float StalledTransferWarningSeconds = 5f;
@@ -134,9 +193,12 @@ namespace Basis.ImagePickup
         public const int AnimationPacketBuildChunksPerJob = 32;
 
         /// <summary>
-        /// Share of each transport budget below that image replication may occupy; the rest stays free for
-        /// pose, voice, and object sync. The chunks-per-frame caps above bound per-frame cost only — these
-        /// are what bound the rate, and they are enforced by <see cref="BasisImagePickupBandwidth"/>.
+        /// Share of the measured uplink below that image replication may occupy; the rest stays free for
+        /// pose, voice, and object sync. The chunks-per-frame caps above bound per-frame cost only — this
+        /// is what bounds the rate, and it is enforced by <see cref="BasisImagePickupBandwidth"/>.
+        ///
+        /// Applies to the local uplink only. A server-advertised relay budget is already a deliberate
+        /// figure from whoever runs the server, so it is spent as given rather than halved again.
         /// </summary>
         public const float ShareBandwidthFraction = 0.5f;
 
@@ -197,10 +259,17 @@ namespace Basis.ImagePickup
         public const float LinkProbeQueueBackoffFactor = 0.5f;
 
         /// <summary>
-        /// Assumed server egress one client may cause, in bytes per second. A relayed packet costs this
-        /// budget once per recipient the server forwards it to; peers on a direct link cost it nothing.
+        /// Server egress one client may cause, in bytes per second, when the server has not said how much
+        /// it can afford. A relayed packet costs this budget once per recipient the server forwards it to;
+        /// peers on a direct link cost it nothing.
+        ///
+        /// Only a guess, and deliberately a timid one, because a client cannot see the far end of the
+        /// relay — which is why a server that does advertise a figure overrides it outright rather than
+        /// being averaged with it. Divided by the fan-out this is roughly 25 KB/s per sharer in a
+        /// twenty-player instance, so an instance running on the fallback shares pictures slowly no matter
+        /// how much pipe either end has. Servers should set ImageShareEgressMegabitsPerSecond.
         /// </summary>
-        public const long RelayEgressBudgetBytesPerSecond = 1024L * 1024L;
+        public const long RelayEgressBudgetBytesPerSecond = 512L * 1024L;
 
         /// <summary>How much unspent budget either bucket may bank, in seconds.</summary>
         public const float ShareBandwidthBurstSeconds = 0.25f;
@@ -236,7 +305,7 @@ namespace Basis.ImagePickup
         private static bool _receiveEnabled = true;
 
         public static bool UseDepthBufferAnimationVisibility =>
-            ShouldUseDepthBufferAnimationVisibility(Application.isMobilePlatform);
+            ShouldUseDepthBufferAnimationVisibility(BasisGpuDetection.IsMobileGpu);
 
         internal static bool ShouldUseDepthBufferAnimationVisibility(bool mobileOrPortablePlatform)
         {

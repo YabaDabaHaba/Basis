@@ -1,82 +1,52 @@
+using Unity.Scripting.LifecycleManagement;
 using System.Collections.Generic;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Device_Management;
 using Basis.Scripts.Device_Management.Devices;
+using Basis.Scripts.Drivers;
 using Basis.Scripts.TransformBinders.BoneControl;
 using UnityEngine;
-
 namespace Basis.Scripts.Avatar
 {
-    /// <summary>
-    /// Calibration "lock-in" aid. While the player holds the T-pose waiting to pull the triggers, each
-    /// full-body avatar bone draws a proximity sphere AT THE BONE plus a line connecting it to the
-    /// nearest tracker, so you can read how well each tracker latches onto the bone it will drive. The
-    /// sphere shrinks and both it and the connecting line go amber -> green as the tracker closes on the
-    /// bone; for feet the color also folds in foot-forward alignment so a positionally-close but
-    /// mis-rotated foot will not green.
-    ///
-    /// It anchors to the live avatar bones (BasisLocalBoneControl.OutgoingWorldData), NOT a synthetic
-    /// HMD-relative frame, so the guides sit on the avatar instead of floating in front of it. Unlike the
-    /// debug calibration spheres in BasisLocalBoneDriver it is NOT gated by the ShowGizmos master toggle:
-    /// it owns its own AfterSimulateOnRender subscription, live only between <see cref="Begin"/> and
-    /// <see cref="End"/>. All proximity/alignment math lives in BasisCalibrationLockInCore.
-    ///
-    /// Foot-rotation note: the alignment color uses the TRACKER's forward, which matches the foot's
-    /// forward only for conventionally-mounted pucks — it is an aim aid (feet forward and flat), not an
-    /// absolute foot-direction readout.
-    /// </summary>
-    public static class BasisCalibrationLockInVisualizer
+    [AutoStaticsCleanup]
+    public static partial class BasisCalibrationLockInVisualizer
     {
-        /// <summary>Session toggle from the calibration panel. On by default.</summary>
         public static bool Enabled = true;
-
         // One slot after the bone-driver gizmos (250) so the bone transforms have settled.
         private const int RenderPriority = 251;
-
         // Tuning as fractions of world eye height so the aid scales with avatar size.
         private const float CaptureFrac = 0.06f;      // tracker within this of the bone -> locked (min size, green)
         private const float FalloffFrac = 0.30f;      // beyond this the ball/line hide (no tracker near the bone)
-        private const float MinDiameterFrac = 0.04f;
-        private const float MaxDiameterFrac = 0.08f;
-        private const float LineWidthFrac = 0.006f;
-
+        private const float MinDiameterFrac = 0.04f, MaxDiameterFrac = 0.08f, LineWidthFrac = 0.006f;
         private static readonly Color FarColor = new Color(1f, 0.45f, 0.12f, 1f);
         private static readonly Color LockedColor = new Color(0.15f, 1f, 0.35f, 1f);
-
-        private static bool _active;
-        private static bool _registered;
-
-        private static readonly Dictionary<BasisBoneTrackedRole, int> _balls = new Dictionary<BasisBoneTrackedRole, int>();
-        private static readonly Dictionary<BasisBoneTrackedRole, int> _lines = new Dictionary<BasisBoneTrackedRole, int>();
-        private static readonly List<BasisInput> _candidates = new List<BasisInput>(16);
-
-        /// <summary>Start drawing the lock-in guides. Called when the final T-pose begins.</summary>
+        private static bool active, registered;
+        private static readonly Dictionary<BasisBoneTrackedRole, int> balls = new Dictionary<BasisBoneTrackedRole, int>();
+        private static readonly Dictionary<BasisBoneTrackedRole, int> lines = new Dictionary<BasisBoneTrackedRole, int>();
+        private static readonly List<BasisInput> candidates = new List<BasisInput>(16);
         public static void Begin()
         {
-            _active = true;
-            if (!_registered)
+            active = true;
+            if (!registered)
             {
                 BasisLocalPlayer.AfterSimulateOnRender.AddAction(RenderPriority, OnRender);
-                _registered = true;
+                registered = true;
             }
         }
-
-        /// <summary>Stop and tear down the guides. Called on calibrate-complete and on cancel.</summary>
         public static void End()
         {
-            _active = false;
-            if (_registered)
+            active = false;
+            if (registered)
             {
                 BasisLocalPlayer.AfterSimulateOnRender.RemoveAction(RenderPriority, OnRender);
-                _registered = false;
+                registered = false;
             }
             DestroyAll();
         }
-
         private static void OnRender()
         {
             BasisLocalPlayer player = BasisLocalPlayer.Instance;
-            if (!_active || !Enabled || player == null || player.LocalBoneDriver == null || !player.LocalBoneDriver.HasControls)
+            if (!active || !Enabled || player == null || player.LocalBoneDriver == null || !player.LocalBoneDriver.HasControls)
             {
                 DestroyAll();
                 return;
@@ -87,23 +57,22 @@ namespace Basis.Scripts.Avatar
             float playerEye = Mathf.Max(BasisHeightDriver.PlayerEyeHeight, 1.0f);
             float deviceScale = BasisHeightDriver.DeviceScale;
             if (deviceScale <= 0f) deviceScale = 1f;
-            float eyeHeight = playerEye * deviceScale;
+            float eyeHeight = playerEye * deviceScale, capture = CaptureFrac * eyeHeight;
+            float falloff = FalloffFrac * eyeHeight, minDiam = MinDiameterFrac * eyeHeight;
+            float maxDiam = MaxDiameterFrac * eyeHeight, lineWidth = LineWidthFrac * eyeHeight;
 
-            float capture = CaptureFrac * eyeHeight;
-            float falloff = FalloffFrac * eyeHeight;
-            float minDiam = MinDiameterFrac * eyeHeight;
-            float maxDiam = MaxDiameterFrac * eyeHeight;
-            float lineWidth = LineWidthFrac * eyeHeight;
-
-            // Body-forward reference for the foot aim color: the hips bone's facing, flattened. Falls
-            // back to world forward when there's no hips bone (e.g. trackerless setups).
+            // Body-forward reference for the foot aim color: the head's flattened facing, which is the
+            // frame calibration binds against. The hips control would carry the virtual spine's torso yaw
+            // lag, so a foot aimed where the bind expects could read as mis-aimed (and vice versa).
             Vector3 bodyForward = Vector3.forward;
-            if (boneDriver.FindBone(out var hipsControl, BasisBoneTrackedRole.Hips) && hipsControl != null)
+            BasisLocalBoneControl headControl = BasisLocalBoneDriver.HeadControl;
+            if (headControl != null)
             {
-                Vector3 fwd = hipsControl.OutgoingWorldData.rotation * Vector3.forward;
+                Vector3 fwd = headControl.OutgoingWorldData.rotation * Vector3.forward;
                 fwd.y = 0f;
                 if (fwd.sqrMagnitude > 1e-4f) bodyForward = fwd.normalized;
             }
+            Matrix4x4 playerToWorld = BasisLocalPlayer.localToWorldMatrix;
 
             CollectCandidates();
 
@@ -127,12 +96,15 @@ namespace Basis.Scripts.Avatar
                     continue;
                 }
 
-                Vector3 bonePos = control.OutgoingWorldData.position;
+                // Target = where the bind will attach this bone (head-aligned T-pose reference), not the
+                // live bone-sim pose, which swings with the virtual spine's torso yaw.
+                Vector3 bonePos = BasisAvatarIKStageCalibration.TryGetCalibrationReference(role, out Vector3 referenceLocal, out _)
+                    ? playerToWorld.MultiplyPoint3x4(referenceLocal)
+                    : control.OutgoingWorldData.position;
 
                 // A guide only appears once SOME candidate tracker is near this bone, so bones the
                 // player has no tracker for stay out of the view instead of hanging far/red.
-                if (!TryNearestCandidate(bonePos, out Vector3 trackerPos, out Quaternion trackerRot, out float dist)
-                    || dist > falloff)
+                if (!TryNearestCandidate(bonePos, out Vector3 trackerPos, out Quaternion trackerRot, out float dist) || dist > falloff)
                 {
                     HideRole(role);
                     continue;
@@ -147,8 +119,7 @@ namespace Basis.Scripts.Avatar
                     Vector3 footForward = trackerRot * Vector3.forward;
                     float yaw = BasisCalibrationLockInCore.FootYawDegrees(bodyForward, footForward, Vector3.up);
                     float tilt = BasisCalibrationLockInCore.FootTiltDegrees(trackerRot * Vector3.up, Vector3.up);
-                    float align = BasisCalibrationLockInCore.FootAlignmentScore(
-                        yaw, tilt, BasisCalibrationLockInCore.DefaultMaxYawDeg, BasisCalibrationLockInCore.DefaultMaxTiltDeg);
+                    float align = BasisCalibrationLockInCore.FootAlignmentScore(yaw, tilt, BasisCalibrationLockInCore.DefaultMaxYawDeg, BasisCalibrationLockInCore.DefaultMaxTiltDeg);
                     colorWeight = Mathf.Min(weight, align);
                 }
 
@@ -159,10 +130,9 @@ namespace Basis.Scripts.Avatar
                 EnsureLine(role, trackerPos, bonePos, lineWidth, color);
             }
         }
-
         private static void CollectCandidates()
         {
-            _candidates.Clear();
+            candidates.Clear();
             BasisDeviceManagement manager = BasisDeviceManagement.Instance;
             if (manager == null)
             {
@@ -183,19 +153,18 @@ namespace Basis.Scripts.Avatar
                 {
                     continue;
                 }
-                _candidates.Add(input);
+                candidates.Add(input);
             }
         }
-
         private static bool TryNearestCandidate(Vector3 target, out Vector3 pos, out Quaternion rot, out float dist)
         {
             pos = Vector3.zero;
             rot = Quaternion.identity;
             dist = float.MaxValue;
             bool found = false;
-            for (int i = 0; i < _candidates.Count; i++)
+            for (int i = 0; i < candidates.Count; i++)
             {
-                BasisInput input = _candidates[i];
+                BasisInput input = candidates[i];
                 Transform t = input != null ? input.transform : null;
                 if (t == null)
                 {
@@ -212,11 +181,10 @@ namespace Basis.Scripts.Avatar
             }
             return found;
         }
-
         // Create-or-update, robust to the debug gizmo pool being wiped (ShowGizmos toggled off).
         private static void EnsureBall(BasisBoneTrackedRole role, Vector3 pos, float diameter, Color color)
         {
-            if (_balls.TryGetValue(role, out int id) && BasisGizmoManager.Exists(id))
+            if (balls.TryGetValue(role, out int id) && BasisGizmoManager.Exists(id))
             {
                 BasisGizmoManager.UpdateSphereGizmo(id, pos, Vector3.one * diameter);
                 BasisGizmoManager.UpdateGizmoColor(id, color);
@@ -224,13 +192,12 @@ namespace Basis.Scripts.Avatar
             }
             if (BasisGizmoManager.CreateSphereGizmo($"LockIn_{role}", out id, pos, diameter, color))
             {
-                _balls[role] = id;
+                balls[role] = id;
             }
         }
-
         private static void EnsureLine(BasisBoneTrackedRole role, Vector3 trackerPos, Vector3 bonePos, float width, Color color)
         {
-            if (_lines.TryGetValue(role, out int id) && BasisGizmoManager.Exists(id))
+            if (lines.TryGetValue(role, out int id) && BasisGizmoManager.Exists(id))
             {
                 BasisGizmoManager.UpdateLineGizmo(id, trackerPos, bonePos);
                 BasisGizmoManager.UpdateGizmoColor(id, color);
@@ -238,44 +205,41 @@ namespace Basis.Scripts.Avatar
             }
             if (BasisGizmoManager.CreateLineGizmo($"LockInLink_{role}", out id, trackerPos, bonePos, width, color))
             {
-                _lines[role] = id;
+                lines[role] = id;
             }
         }
-
         private static void HideRole(BasisBoneTrackedRole role)
         {
-            if (_balls.TryGetValue(role, out int ballId))
+            if (balls.TryGetValue(role, out int ballId))
             {
                 SafeDestroy(ballId);
-                _balls.Remove(role);
+                balls.Remove(role);
             }
-            if (_lines.TryGetValue(role, out int lineId))
+            if (lines.TryGetValue(role, out int lineId))
             {
                 SafeDestroy(lineId);
-                _lines.Remove(role);
+                lines.Remove(role);
             }
         }
-
         private static void DestroyAll()
         {
-            if (_balls.Count > 0)
+            if (balls.Count > 0)
             {
-                foreach (KeyValuePair<BasisBoneTrackedRole, int> kvp in _balls)
+                foreach (KeyValuePair<BasisBoneTrackedRole, int> kvp in balls)
                 {
                     SafeDestroy(kvp.Value);
                 }
-                _balls.Clear();
+                balls.Clear();
             }
-            if (_lines.Count > 0)
+            if (lines.Count > 0)
             {
-                foreach (KeyValuePair<BasisBoneTrackedRole, int> kvp in _lines)
+                foreach (KeyValuePair<BasisBoneTrackedRole, int> kvp in lines)
                 {
                     SafeDestroy(kvp.Value);
                 }
-                _lines.Clear();
+                lines.Clear();
             }
         }
-
         // The debug ShowGizmos teardown wipes the manager's pools out from under our cached IDs;
         // only call DestroyGizmo when the ID is still live so we don't log spurious warnings.
         private static void SafeDestroy(int id)

@@ -1,14 +1,18 @@
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Common;
 using Basis.Scripts.Device_Management;
+using Basis.Scripts.Drivers;
 using Basis.Scripts.TransformBinders.BoneControl;
 using System.Collections.Generic;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.Controls;
 using UnityEngine.UIElements;
 using UnityEngine.XR.Hands;
 using UnityEngine.XR.Hands.Gestures;
+using Basis.Scripts.Device_Management.Devices;
+using BasisInputKey = Basis.Scripts.BasisSdk.Interactions.BasisInteractableObject.BasisInputKey;
 public class BasisOpenXRHandInput : BasisInputController
 {
     public Vector3 LeftHandPalmCorrection;
@@ -25,11 +29,18 @@ public class BasisOpenXRHandInput : BasisInputController
     public InputActionProperty Secondary2DAxis;
     public InputActionProperty Primary2DAxisClick;
     public InputActionProperty Secondary2DAxisClick;
+    public InputActionProperty PrimaryTouch;
+    public InputActionProperty SecondaryTouch;
+    public InputActionProperty Primary2DAxisTouch;
+    public InputActionProperty Secondary2DAxisTouch;
+    public InputActionProperty TriggerTouch;
+    public InputActionProperty ThumbrestTouch;
     public InputActionProperty PalmPoseActionPosition;
     public InputActionProperty PalmPoseActionRotation;
     public InputActionProperty pointerPosition;
     public InputActionProperty pointerRotation;
 
+    [System.NonSerialized]
     public UnityEngine.XR.InputDevice Device;
     public const float TriggerDownAmount = 0.5f;
 
@@ -43,17 +54,24 @@ public class BasisOpenXRHandInput : BasisInputController
     private InputAction _secondary2DAxisAction;
     private InputAction _primary2DAxisClickAction;
     private InputAction _secondary2DAxisClickAction;
+    private InputAction _primaryTouchAction;
+    private InputAction _secondaryTouchAction;
+    private InputAction _primary2DAxisTouchAction;
+    private InputAction _secondary2DAxisTouchAction;
+    private InputAction _triggerTouchAction;
+    private InputAction _thumbrestTouchAction;
     private InputAction _devicePositionAction;
-    private InputAction _deviceRotationAction;
     private InputAction _palmPoseActionPosition;
     private InputAction _palmPoseActionRotation;
-    private InputAction _pointerPositionAction;
-    private InputAction _pointerRotationAction;
+
+    private UnityEngine.InputSystem.InputDevice _poseDevice;
+    private Vector3Control _devicePositionControl, _pointerPositionControl;
+    private QuaternionControl _deviceRotationControl, _pointerRotationControl;
 
     /// <summary>
     /// Raw unmodified hand coordinates before final calibration.
     /// </summary>
-    public BasisCalibratedCoords HandRaw = new BasisCalibratedCoords();
+    public BasisCalibratedCoords HandRaw = BasisCalibratedCoords.Identity;
     public void Initialize(string UniqueID, string UnUniqueID, string subSystems, bool AssignTrackedRole, BasisBoneTrackedRole basisBoneTrackedRole)
     {
         HandBiasSplay = 0;
@@ -93,6 +111,33 @@ public class BasisOpenXRHandInput : BasisInputController
         Secondary2DAxis = new InputActionProperty(new InputAction(devicePath + "/secondary2DAxis", InputActionType.Value, devicePath + "/secondary2DAxis", expectedControlType: "Vector2"));
         Primary2DAxisClick = new InputActionProperty(new InputAction(devicePath + "/primary2DAxisClick", InputActionType.Button, devicePath + "/primary2DAxisClick", expectedControlType: "Button"));
         Secondary2DAxisClick = new InputActionProperty(new InputAction(devicePath + "/secondary2DAxisClick", InputActionType.Button, devicePath + "/secondary2DAxisClick", expectedControlType: "Button"));
+        PrimaryTouch = new InputActionProperty(new InputAction(devicePath + "/primaryTouched", InputActionType.Button, devicePath + "/primaryTouched", expectedControlType: "Button"));
+        SecondaryTouch = new InputActionProperty(new InputAction(devicePath + "/secondaryTouched", InputActionType.Button, devicePath + "/secondaryTouched", expectedControlType: "Button"));
+        Primary2DAxisTouch = new InputActionProperty(new InputAction(devicePath + "/thumbstickTouched", InputActionType.Button, devicePath + "/thumbstickTouched", expectedControlType: "Button"));
+        Secondary2DAxisTouch = new InputActionProperty(new InputAction(devicePath + "/{Secondary2DAxisTouch}", InputActionType.Button, devicePath + "/{Secondary2DAxisTouch}", expectedControlType: "Button"));
+        TriggerTouch = new InputActionProperty(new InputAction(devicePath + "/triggerTouched", InputActionType.Button, devicePath + "/triggerTouched", expectedControlType: "Button"));
+        ThumbrestTouch = new InputActionProperty(new InputAction(devicePath + "/thumbrestTouched", InputActionType.Button, devicePath + "/thumbrestTouched", expectedControlType: "Button"));
+
+        // Interaction-profile layouts don't all alias these generic control names — the stick/pad
+        // click controls carry no matching name or alias on the WMR, Index, and Touch layouts, and
+        // WMR names its buttons differently across the board — but every layout stamps the standard
+        // usages, so each action also binds the usage as a fallback.
+        Trigger.action.AddBinding(devicePath + "/{Trigger}");
+        Grip.action.AddBinding(devicePath + "/{Grip}");
+        PrimaryButton.action.AddBinding(devicePath + "/{PrimaryButton}");
+        SecondaryButton.action.AddBinding(devicePath + "/{SecondaryButton}");
+        MenuButton.action.AddBinding(devicePath + "/{MenuButton}");
+        Primary2DAxis.action.AddBinding(devicePath + "/{Primary2DAxis}");
+        Secondary2DAxis.action.AddBinding(devicePath + "/{Secondary2DAxis}");
+        Primary2DAxisClick.action.AddBinding(devicePath + "/{Primary2DAxisClick}");
+        Secondary2DAxisClick.action.AddBinding(devicePath + "/{Secondary2DAxisClick}");
+        PrimaryTouch.action.AddBinding(devicePath + "/{PrimaryTouch}");
+        PrimaryTouch.action.AddBinding(devicePath + "/{PrimaryButtonTouch}");
+        SecondaryTouch.action.AddBinding(devicePath + "/{SecondaryTouch}");
+        SecondaryTouch.action.AddBinding(devicePath + "/{SecondaryButtonTouch}");
+        Primary2DAxisTouch.action.AddBinding(devicePath + "/{Primary2DAxisTouch}");
+        TriggerTouch.action.AddBinding(devicePath + "/{TriggerTouch}");
+        ThumbrestTouch.action.AddBinding(devicePath + "/{ThumbrestTouch}");
 
         DeviceActionPosition = new InputActionProperty(new InputAction($"{devicePath}/devicePosition", InputActionType.Value, $"{devicePath}/devicePosition", expectedControlType: "Vector3"));
         DeviceActionRotation = new InputActionProperty(new InputAction($"{devicePath}/deviceRotation", InputActionType.Value, $"{devicePath}/deviceRotation", expectedControlType: "Quaternion"));
@@ -126,12 +171,28 @@ public class BasisOpenXRHandInput : BasisInputController
         _secondary2DAxisAction = Secondary2DAxis.action;
         _primary2DAxisClickAction = Primary2DAxisClick.action;
         _secondary2DAxisClickAction = Secondary2DAxisClick.action;
+        _primaryTouchAction = PrimaryTouch.action;
+        _secondaryTouchAction = SecondaryTouch.action;
+        _primary2DAxisTouchAction = Primary2DAxisTouch.action;
+        _secondary2DAxisTouchAction = Secondary2DAxisTouch.action;
+        _triggerTouchAction = TriggerTouch.action;
+        _thumbrestTouchAction = ThumbrestTouch.action;
         _devicePositionAction = DeviceActionPosition.action;
-        _deviceRotationAction = DeviceActionRotation.action;
         _palmPoseActionPosition = PalmPoseActionPosition.action;
         _palmPoseActionRotation = PalmPoseActionRotation.action;
-        _pointerPositionAction = pointerPosition.action;
-        _pointerRotationAction = pointerRotation.action;
+    }
+    private void ResolvePoseControls()
+    {
+        UnityEngine.InputSystem.InputDevice device = null;
+        if (_triggerAction != null && _triggerAction.controls.Count != 0) device = _triggerAction.controls[0].device;
+        if (device == null && _gripAction != null && _gripAction.controls.Count != 0) device = _gripAction.controls[0].device;
+        if (device == null && _devicePositionAction != null && _devicePositionAction.controls.Count != 0) device = _devicePositionAction.controls[0].device;
+        if (ReferenceEquals(device, _poseDevice)) return;
+        _poseDevice = device;
+        _devicePositionControl = device?.TryGetChildControl<Vector3Control>("devicePosition");
+        _deviceRotationControl = device?.TryGetChildControl<QuaternionControl>("deviceRotation");
+        _pointerPositionControl = device?.TryGetChildControl<Vector3Control>("pointerPosition");
+        _pointerRotationControl = device?.TryGetChildControl<QuaternionControl>("pointerRotation");
     }
     private void EnableInputActions()
     {
@@ -158,56 +219,94 @@ public class BasisOpenXRHandInput : BasisInputController
         yield return Secondary2DAxis;
         yield return Primary2DAxisClick;
         yield return Secondary2DAxisClick;
+        yield return PrimaryTouch;
+        yield return SecondaryTouch;
+        yield return Primary2DAxisTouch;
+        yield return Secondary2DAxisTouch;
+        yield return TriggerTouch;
+        yield return ThumbrestTouch;
     }
     public new void OnDestroy()
     {
         DisableInputActions();
         base.OnDestroy();
     }
-    public override void LateDoPollData()
+    /// <summary>
+    /// Matches the 50% dpad deadzone in bindings_holographic_controller.json so the pad-click
+    /// substitution feels the same in OpenXR mode as it does under SteamVR.
+    /// </summary>
+    public const float PadSubstituteDeadzone = 0.5f;
+    private void PollButtonsAndAxes()
     {
-        // Poll input state here so InputUpdate() sees fresh data after LastUpdatePlayerControl()
+        Vector2 secondaryAxis = _secondary2DAxisAction?.ReadValue<Vector2>() ?? Vector2.zero;
+        bool secondaryAxisClick = _secondary2DAxisClickAction?.ReadValue<float>() > TriggerDownAmount;
+        bool primaryButton = _primaryButtonAction?.ReadValue<float>() > TriggerDownAmount;
+        bool secondaryButton = _secondaryButtonAction?.ReadValue<float>() > TriggerDownAmount;
+
+        // WMR-era wands have no A/B buttons, which would leave jump/mute and the main menu
+        // unreachable. Mirror the SteamVR holographic binding (pad-click east = primary,
+        // west = secondary) whenever the layout resolves a clickable pad but no primary button.
+        if (secondaryAxisClick && _primaryButtonAction != null && _primaryButtonAction.controls.Count == 0)
+        {
+            if (secondaryAxis.x > PadSubstituteDeadzone)
+            {
+                primaryButton = true;
+            }
+            else if (secondaryAxis.x < -PadSubstituteDeadzone)
+            {
+                secondaryButton = true;
+            }
+        }
+
         CurrentInputState.Primary2DAxisRaw = _primary2DAxisAction?.ReadValue<Vector2>() ?? Vector2.zero;
-        CurrentInputState.Secondary2DAxisRaw = _secondary2DAxisAction?.ReadValue<Vector2>() ?? Vector2.zero;
+        CurrentInputState.Secondary2DAxisRaw = secondaryAxis;
         CurrentInputState.Primary2DAxisClick = _primary2DAxisClickAction?.ReadValue<float>() > TriggerDownAmount;
-        CurrentInputState.Secondary2DAxisClick = _secondary2DAxisClickAction?.ReadValue<float>() > TriggerDownAmount;
+        CurrentInputState.Secondary2DAxisClick = secondaryAxisClick;
         float grip = _gripAction?.ReadValue<float>() ?? 0f;
         CurrentInputState.SecondaryTrigger = grip;
         CurrentInputState.GripButton = grip > TriggerDownAmount;
         CurrentInputState.SystemOrMenuButton = _menuButtonAction?.ReadValue<float>() > TriggerDownAmount;
-        CurrentInputState.PrimaryButtonGetState = _primaryButtonAction?.ReadValue<float>() > TriggerDownAmount;
-        CurrentInputState.SecondaryButtonGetState = _secondaryButtonAction?.ReadValue<float>() > TriggerDownAmount;
+        CurrentInputState.PrimaryButtonGetState = primaryButton;
+        CurrentInputState.SecondaryButtonGetState = secondaryButton;
         CurrentInputState.Trigger = _triggerAction?.ReadValue<float>() ?? 0f;
+        CurrentInputState.PrimaryButtonTouch = _primaryTouchAction?.ReadValue<float>() > TriggerDownAmount;
+        CurrentInputState.SecondaryButtonTouch = _secondaryTouchAction?.ReadValue<float>() > TriggerDownAmount;
+        CurrentInputState.Primary2DAxisTouch = _primary2DAxisTouchAction?.ReadValue<float>() > TriggerDownAmount;
+        CurrentInputState.Secondary2DAxisTouch = _secondary2DAxisTouchAction?.ReadValue<float>() > TriggerDownAmount;
+        CurrentInputState.TriggerTouch = _triggerTouchAction?.ReadValue<float>() > TriggerDownAmount;
+        CurrentInputState.ThumbrestTouch = _thumbrestTouchAction?.ReadValue<float>() > TriggerDownAmount;
+    }
+    public override void LateDoPollData()
+    {
+        // Poll input state here so InputUpdate() sees fresh data after LastUpdatePlayerControl()
+        PollButtonsAndAxes();
         PollPose();
     }
     public override void RenderPollData()
     {
-        CurrentInputState.Primary2DAxisRaw = _primary2DAxisAction?.ReadValue<Vector2>() ?? Vector2.zero;
-        CurrentInputState.Secondary2DAxisRaw = _secondary2DAxisAction?.ReadValue<Vector2>() ?? Vector2.zero;
-        CurrentInputState.Primary2DAxisClick = _primary2DAxisClickAction?.ReadValue<float>() > TriggerDownAmount;
-        CurrentInputState.Secondary2DAxisClick = _secondary2DAxisClickAction?.ReadValue<float>() > TriggerDownAmount;
-        float grip = _gripAction?.ReadValue<float>() ?? 0f;
-        CurrentInputState.SecondaryTrigger = grip;
-        CurrentInputState.GripButton = grip > TriggerDownAmount;
-        CurrentInputState.SystemOrMenuButton = _menuButtonAction?.ReadValue<float>() > TriggerDownAmount;
-        CurrentInputState.PrimaryButtonGetState = _primaryButtonAction?.ReadValue<float>() > TriggerDownAmount;
-        CurrentInputState.SecondaryButtonGetState = _secondaryButtonAction?.ReadValue<float>() > TriggerDownAmount;
-        CurrentInputState.Trigger = _triggerAction?.ReadValue<float>() ?? 0f;
+        PollButtonsAndAxes();
 
         PollPose();
-        if (_pointerPositionAction != null)
+        if (_pointerPositionControl != null)
         {
-            ComputeUnscaledDeviceCoord(ref PointerPositionYScaled, _pointerPositionAction.ReadValue<Vector3>());
+            ComputeUnscaledDeviceCoord(ref PointerPositionYScaled, _pointerPositionControl.ReadValue());
         }
 
         UpdateRaycastOffset();
         float playerToAvatar = BasisHeightDriver.DeviceScale;
 
-        var originLocal = PointerPositionYScaled.position * playerToAvatar;
+        Vector3 pointerPosition = PointerPositionYScaled.position;
+        Quaternion pointerRotation = _pointerRotationControl != null ? _pointerRotationControl.ReadValue() : Quaternion.identity;
+        if (DeviceOffsetActive && _pointerPositionControl != null && _pointerRotationControl != null)
+        {
+            BasisDeviceOffsetMath.Retarget(PhysicalDeviceCoord.position, PhysicalDeviceCoord.rotation, DeviceOffsetPosition, DeviceOffsetRotation, ref pointerPosition, ref pointerRotation);
+        }
+
+        var originLocal = pointerPosition * playerToAvatar;
         var originWorld = OffsetCoords.position + (OffsetCoords.rotation * originLocal);
 
-        Quaternion aimWorldRotation = _pointerRotationAction != null
-            ? OffsetCoords.rotation * _pointerRotationAction.ReadValue<Quaternion>()
+        Quaternion aimWorldRotation = _pointerRotationControl != null
+            ? OffsetCoords.rotation * pointerRotation
             : HandFinal.rotation;
 
         ComputeRaycastDirection(
@@ -217,18 +316,37 @@ public class BasisOpenXRHandInput : BasisInputController
         );
         UpdateInputEvents();
     }
+    public override bool AppliesDeviceOffsetAtSource => true;
+    private bool DeviceOffsetActive => HasDeviceOffset && TrackingHardware != BasisTrackingHardware.Optical;
     private void PollPose()
     {
-        if (_devicePositionAction != null)
+        ResolvePoseControls();
+        if (_devicePositionControl != null)
         {
-            ComputeUnscaledDeviceCoord(ref UnscaledDeviceCoord, _devicePositionAction.ReadValue<Vector3>());
+            ComputeUnscaledDeviceCoord(ref PhysicalDeviceCoord, _devicePositionControl.ReadValue());
         }
-        if (_deviceRotationAction != null)
+        if (_deviceRotationControl != null)
         {
-            UnscaledDeviceCoord.rotation = _deviceRotationAction.ReadValue<Quaternion>();
+            PhysicalDeviceCoord.rotation = _deviceRotationControl.ReadValue();
         }
+        ResolveUnscaledFromPhysical(DeviceOffsetActive);
         ConvertToScaledDeviceCoord();
         ControlOnlyAsHand(HandFinal.position, HandFinal.rotation);
+    }
+    private bool TryReadPalmPose(out Vector3 position, out Quaternion rotation)
+    {
+        position = _palmPoseActionPosition.ReadValue<Vector3>();
+        rotation = _palmPoseActionRotation.ReadValue<Quaternion>();
+        if (DeviceOffsetActive && _devicePositionControl != null && _deviceRotationControl != null)
+        {
+            BasisDeviceOffsetMath.Retarget(_devicePositionControl.ReadValue(), _deviceRotationControl.ReadValue(), DeviceOffsetPosition, DeviceOffsetRotation, ref position, ref rotation);
+        }
+        return ValidPose(position, rotation);
+    }
+    private static bool ValidPose(Vector3 position, Quaternion rotation)
+    {
+        float lengthSq = rotation.x * rotation.x + rotation.y * rotation.y + rotation.z * rotation.z + rotation.w * rotation.w;
+        return lengthSq > 0.5f && lengthSq < 2f && float.IsFinite(position.x + position.y + position.z);
     }
     public BasisCalibratedCoords PointerPositionYScaled;
     /// <summary>
@@ -266,12 +384,13 @@ public class BasisOpenXRHandInput : BasisInputController
             return OffsetCoords.rotation * rawRot;
         }
 
+        bool writeFingers = !IgnoresFingers;
         switch (assignedRole)
         {
             case BasisBoneTrackedRole.LeftHand:
                 if (subsystem.leftHand.isTracked)
                 {
-                    UpdateHandPose(subsystem.leftHand, BasisLocalPlayer.Instance.LocalHandDriver.LeftHand, out HandRaw.position, out HandRaw.rotation);
+                    if (!UpdateHandPose(subsystem.leftHand, BasisLocalPlayer.Instance.LocalHandDriver.LeftHand, writeFingers, out HandRaw.position, out HandRaw.rotation)) break;
 
                     // keep your existing "final rotation" logic, but (optionally) parent it to OffsetCoords.rotation
                     HandFinal.rotation = HandleHandFinalRotation(ApplyOffsetToRot(HandRaw.rotation));
@@ -279,14 +398,12 @@ public class BasisOpenXRHandInput : BasisInputController
                 }
                 else
                 {
-                    HandRaw.position = _palmPoseActionPosition.ReadValue<Vector3>();
-                    HandRaw.rotation = _palmPoseActionRotation.ReadValue<Quaternion>();
+                    if (writeFingers) FallbackHand(BasisLocalPlayer.Instance.LocalHandDriver.LeftHand);
+                    if (!TryReadPalmPose(out HandRaw.position, out HandRaw.rotation)) break;
 
                     var corrected = math.mul(HandRaw.rotation, Quaternion.Euler(LeftHandPalmCorrection));
                     HandFinal.rotation = ApplyOffsetToRot(corrected);
                     HandFinal.position = ApplyOffsetToPos(HandRaw.position);
-
-                    FallbackHand(BasisLocalPlayer.Instance.LocalHandDriver.LeftHand);
 
                     if (UseIKPositionOffset)
                     {
@@ -299,21 +416,19 @@ public class BasisOpenXRHandInput : BasisInputController
             case BasisBoneTrackedRole.RightHand:
                 if (subsystem.rightHand.isTracked)
                 {
-                    UpdateHandPose(subsystem.rightHand, BasisLocalPlayer.Instance.LocalHandDriver.RightHand, out HandRaw.position, out HandRaw.rotation);
+                    if (!UpdateHandPose(subsystem.rightHand, BasisLocalPlayer.Instance.LocalHandDriver.RightHand, writeFingers, out HandRaw.position, out HandRaw.rotation)) break;
 
                     HandFinal.rotation = HandleHandFinalRotation(ApplyOffsetToRot(HandRaw.rotation));
                     HandFinal.position = ApplyOffsetToPos(HandRaw.position);
                 }
                 else
                 {
-                    HandRaw.position = _palmPoseActionPosition.ReadValue<Vector3>();
-                    HandRaw.rotation = _palmPoseActionRotation.ReadValue<Quaternion>();
+                    if (writeFingers) FallbackHand(BasisLocalPlayer.Instance.LocalHandDriver.RightHand);
+                    if (!TryReadPalmPose(out HandRaw.position, out HandRaw.rotation)) break;
 
                     var corrected = math.mul(HandRaw.rotation, Quaternion.Euler(RightHandPalmCorrection));
                     HandFinal.rotation = ApplyOffsetToRot(corrected);
                     HandFinal.position = ApplyOffsetToPos(HandRaw.position);
-
-                    FallbackHand(BasisLocalPlayer.Instance.LocalHandDriver.RightHand);
 
                     if (UseIKPositionOffset)
                     {
@@ -329,19 +444,57 @@ public class BasisOpenXRHandInput : BasisInputController
         Hand.MiddlePercentage[0] = Remap01ToMinus1To1(CurrentInputState.SecondaryTrigger);
         Hand.RingPercentage[0] = Remap01ToMinus1To1(CurrentInputState.SecondaryTrigger);
         Hand.LittlePercentage[0] = Remap01ToMinus1To1(CurrentInputState.SecondaryTrigger);
+        BasisFingerTipRetarget retarget = BasisLocalPlayer.Instance.LocalHandDriver.TipRetarget;
+        if (!retarget.IsCreated) return;
+        bool left = Hand == BasisLocalPlayer.Instance.LocalHandDriver.LeftHand;
+        BasisFingerTipRetarget.ThumbTouch touch = CurrentInputState.PrimaryButtonTouch ? BasisFingerTipRetarget.ThumbTouch.Primary : CurrentInputState.SecondaryButtonTouch ? BasisFingerTipRetarget.ThumbTouch.Secondary : CurrentInputState.Primary2DAxisTouch ? BasisFingerTipRetarget.ThumbTouch.Stick : CurrentInputState.ThumbrestTouch ? BasisFingerTipRetarget.ThumbTouch.Thumbrest : BasisFingerTipRetarget.ThumbTouch.Lifted;
+        Vector3 target = BasisFingerTipRetarget.ControllerThumb(touch, left);
+        controllerThumbDirection = controllerThumbSet ? Vector3.Slerp(controllerThumbDirection, target, 1f - Mathf.Exp(-ControllerThumbSpeed * Time.deltaTime)) : target;
+        controllerThumbSet = true;
+        controllerThumbSolved = retarget.Solve(left ? 0 : 5, controllerThumbDirection, controllerThumbSolved);
+        Hand.ThumbPercentage = controllerThumbSolved;
     }
-    private void UpdateHandPose(XRHand hand, BasisFingerPose fingerPose, out Vector3 position, out Quaternion rotation)
+    public float ControllerThumbSpeed = 18f;
+    private Vector3 controllerThumbDirection;
+    private bool controllerThumbSet;
+    private Vector2 controllerThumbSolved = new Vector2(0.75f, 0f);
+    private readonly Vector2[] handSolved = BasisFingerTipRetarget.NewState();
+    private static readonly XRHandJointID[] handBaseJoints = { XRHandJointID.ThumbMetacarpal, XRHandJointID.IndexProximal, XRHandJointID.MiddleProximal, XRHandJointID.RingProximal, XRHandJointID.LittleProximal }, handTipJoints = { XRHandJointID.ThumbTip, XRHandJointID.IndexTip, XRHandJointID.MiddleTip, XRHandJointID.RingTip, XRHandJointID.LittleTip };
+    private static readonly Vector3[] handBases = new Vector3[5], handTips = new Vector3[5];
+    private static bool TryJointPosition(XRHand hand, XRHandJointID id, out Vector3 position)
+    {
+        position = default;
+        if (!hand.GetJoint(id).TryGetPose(out Pose pose)) return false;
+        position = pose.position;
+        return true;
+    }
+    private bool TrySolveJoints(XRHand hand, BasisFingerPose fingerPose)
+    {
+        BasisFingerTipRetarget retarget = BasisLocalPlayer.Instance.LocalHandDriver.TipRetarget;
+        if (!retarget.IsCreated || !TryJointPosition(hand, XRHandJointID.Wrist, out Vector3 wrist) || !TryJointPosition(hand, XRHandJointID.IndexProximal, out Vector3 indexMcp) || !TryJointPosition(hand, XRHandJointID.MiddleProximal, out Vector3 middleMcp) || !TryJointPosition(hand, XRHandJointID.LittleProximal, out Vector3 littleMcp)) return false;
+        for (int f = 0; f < 5; f++)
+        {
+            if (!TryJointPosition(hand, handBaseJoints[f], out handBases[f]) || !TryJointPosition(hand, handTipJoints[f], out handTips[f])) return false;
+        }
+        if (!retarget.SolveHand(hand.handedness == Handedness.Left ? 0 : 5, wrist, indexMcp, middleMcp, littleMcp, handBases, handTips, handSolved)) return false;
+        BasisFingerTipRetarget.Write(fingerPose, handSolved);
+        return true;
+    }
+    private bool UpdateHandPose(XRHand hand, BasisFingerPose fingerPose, bool writeFingers, out Vector3 position, out Quaternion rotation)
     {
         XRHandJoint joint = hand.GetJoint(XRHandJointID.Wrist);
-        if (joint.TryGetPose(out Pose pose))
+        bool valid = false;
+        position = Vector3.zero;
+        rotation = Quaternion.identity;
+        if (joint.TryGetPose(out Pose pose) && ValidPose(pose.position, pose.rotation))
         {
             position = pose.position;
             rotation = pose.rotation;
+            valid = true;
         }
-        else
+        if (!writeFingers || TrySolveJoints(hand, fingerPose))
         {
-            position = Vector3.zero;
-            rotation = Quaternion.identity;
+            return valid;
         }
 
         fingerPose.ThumbPercentage[0] = RemapFingerValue(hand, XRHandFingerID.Thumb);
@@ -363,6 +516,7 @@ public class BasisOpenXRHandInput : BasisInputController
         fingerPose.MiddlePercentage[1] = MiddlePercentage;
         fingerPose.RingPercentage[1] = RingPercentage;
         fingerPose.LittlePercentage[1] = LittlePercentage;
+        return valid;
     }
     private float RemapFingerValue(XRHand hand, XRHandFingerID fingerID)
     {
@@ -419,5 +573,37 @@ public class BasisOpenXRHandInput : BasisInputController
     public override void PlaySoundEffect(string SoundEffectName, float Volume)
     {
         PlaySoundEffectDefaultImplementation(SoundEffectName, Volume);
+    }
+    public override bool TryGetInputDisplayName(BasisInputKey key, out string name)
+    {
+        InputAction action = ActionFor(key);
+        name = null;
+        if (action == null || action.controls.Count == 0) { return false; }
+        if (UnityEngine.XR.OpenXR.Input.OpenXRInput.TryGetInputSourceName(action, 0, out name, UnityEngine.XR.OpenXR.Input.OpenXRInput.InputSourceNameFlags.Component) && !string.IsNullOrWhiteSpace(name)) { return true; }
+        name = BasisInputDisplayNames.FromControls(action);
+        return !string.IsNullOrWhiteSpace(name);
+    }
+    private InputAction ActionFor(BasisInputKey key)
+    {
+        switch (key)
+        {
+            case BasisInputKey.Trigger: return _triggerAction;
+            case BasisInputKey.SecondaryTrigger:
+            case BasisInputKey.GripButton: return _gripAction;
+            case BasisInputKey.SystemOrMenuButton: return _menuButtonAction;
+            case BasisInputKey.PrimaryButtonGetState: return _primaryButtonAction;
+            case BasisInputKey.SecondaryButtonGetState: return _secondaryButtonAction;
+            case BasisInputKey.Primary2DAxis: return _primary2DAxisAction;
+            case BasisInputKey.Secondary2DAxis: return _secondary2DAxisAction;
+            case BasisInputKey.Primary2DAxisClick: return _primary2DAxisClickAction;
+            case BasisInputKey.Secondary2DAxisClick: return _secondary2DAxisClickAction;
+            case BasisInputKey.PrimaryButtonTouch: return _primaryTouchAction;
+            case BasisInputKey.SecondaryButtonTouch: return _secondaryTouchAction;
+            case BasisInputKey.Primary2DAxisTouch: return _primary2DAxisTouchAction;
+            case BasisInputKey.Secondary2DAxisTouch: return _secondary2DAxisTouchAction;
+            case BasisInputKey.TriggerTouch: return _triggerTouchAction;
+            case BasisInputKey.ThumbrestTouch: return _thumbrestTouchAction;
+            default: return null;
+        }
     }
 }

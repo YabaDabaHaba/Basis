@@ -1,9 +1,11 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using UnityEngine;
 
-public static class BasisDebug
+[AutoStaticsCleanup]
+public static partial class BasisDebug
 {
     /// <summary>
     /// When true, all BasisDebug Log/LogWarning/LogError calls are suppressed.
@@ -11,7 +13,7 @@ public static class BasisDebug
     /// </summary>
     public static bool LoggingDisabled;
 
-    public static LogTag? TagFilter;
+    [NoAutoStaticsCleanup] public static LogTag? TagFilter;
 
     public static MessageType MinimumLevel = MessageType.Info;
 
@@ -107,6 +109,20 @@ public static class BasisDebug
     {
         SiteOnceKeys.Clear();
         NamedOnceKeys.Clear();
+    }
+
+    /// <summary>
+    /// Info-level logs fire constantly and rarely get read for their stack trace; skip capturing one.
+    /// Warnings/errors/exceptions keep theirs. Application.SetStackTraceLogType doesn't persist on its
+    /// own, so this re-applies on every domain reload and at runtime/build startup.
+    /// </summary>
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+#if UNITY_EDITOR
+    [UnityEditor.InitializeOnLoadMethod]
+#endif
+    private static void ApplyDefaultStackTraceSettings()
+    {
+        Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
     }
 
     private static bool FirstTimeAtSite(string file, int line)
@@ -224,6 +240,7 @@ public static class BasisDebug
             LogTag.AuthoredMotion => "#BA55D3", // Medium Orchid
             LogTag.Rendering => "#ADFF2F",    // Green Yellow
             LogTag.TrackerObjects => "#F4A460", // Sandy Brown
+            LogTag.Language => "#5ff5d9", // Near Moon
             _ => "#FFFFFF"                    // Default White
         };
     }
@@ -276,6 +293,7 @@ public static class BasisDebug
         AuthoredMotion,
         Rendering,
         TrackerObjects,
+        Language,
     }
 
     public enum MessageType

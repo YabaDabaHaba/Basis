@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Network.Core;
 using Basis.Scripts.BasisSdk.Players;
@@ -11,9 +12,9 @@ using K4os.Compression.LZ4;
 using System;
 using System.Buffers;
 using static SerializableBasis;
-public static class BasisNetworkEvents
+public static partial class BasisNetworkEvents
 {
-    private static bool _coreHandlersRegistered;
+    [NoAutoStaticsCleanup] private static bool _coreHandlersRegistered;
 
     static BasisNetworkEvents()
     {
@@ -33,36 +34,44 @@ public static class BasisNetworkEvents
 
     public static void NetworkReceiveEvent(NetPeer peer, NetPacketReader Reader, byte channel, DeliveryMethod deliveryMethod)
     {
-        BasisClientMessageHandler handler = BasisClientMessageRegistry.ResolveCore(channel);
-        if (handler != null)
+        try
         {
-            handler(peer, Reader, channel, deliveryMethod);
-        }
-        else if (BasisNetworkCommons.IsPluginChannel(channel))
-        {
-            if (!BasisClientMessageRegistry.DispatchPlugin(peer, Reader, channel, deliveryMethod))
+            BasisClientMessageHandler handler = BasisClientMessageRegistry.ResolveCore(channel);
+            if (handler != null)
             {
-                BNL.LogError($"Unknown plugin id on channel {channel}");
+                handler(peer, Reader, channel, deliveryMethod);
+            }
+            else if (BasisNetworkCommons.IsPluginChannel(channel))
+            {
+                if (!BasisClientMessageRegistry.DispatchPlugin(peer, Reader, channel, deliveryMethod))
+                {
+                    BNL.LogError($"Unknown plugin id on channel {channel}");
+                    Reader.Recycle();
+                }
+            }
+            else
+            {
+                BNL.LogError($"this Channel was not been implemented {channel}");
                 Reader.Recycle();
             }
         }
-        else
+        catch (Exception ex)
         {
-            BNL.LogError($"this Channel was not been implemented {channel}");
-            Reader.Recycle();
+            BNL.LogError($"Dropping malformed message on channel {channel}: {ex.Message}");
+            Reader.Recycle(true);
         }
     }
 
     private static void RegisterCoreHandlers()
     {
-        BasisClientMessageRegistry.RegisterCore(BasisNetworkCommons.ShoutVoiceChannel, async (peer, Reader, channel, deliveryMethod) =>
+        BasisClientMessageRegistry.RegisterCore(BasisNetworkCommons.AnnounceVoiceChannel, async (peer, Reader, channel, deliveryMethod) =>
         {
-            BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.ShoutVoice, Reader.AvailableBytes);
+            BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.AnnounceVoice, Reader.AvailableBytes);
 #if UNITY_SERVER
             Reader.Recycle(true);
 #else
             //released inside
-            await BasisNetworkHandleVoice.HandleShoutAudioUpdate(Reader);
+            await BasisNetworkHandleVoice.HandleAnnounceAudioUpdate(Reader);
 #endif
         });
 
@@ -93,8 +102,8 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkHandleAvatar.HandleAvatarChangeMessage(Reader);
-                Reader.Recycle();
+                try { BasisNetworkHandleAvatar.HandleAvatarChangeMessage(Reader); }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -105,35 +114,30 @@ public static class BasisNetworkEvents
                 Reader.Recycle();
                 return;
             }
-            // Deserialize on the main thread (preserves existing thread affinity),
-            // recycle the reader immediately, then enqueue the heavy
-            // CreateRemotePlayer work into the budgeted lifecycle queue.
-            BasisDeviceManagement.EnqueueOnMainThread(() =>
+            // This body used to be wrapped in EnqueueOnMainThread, which put the DECODE (Deflate,
+            // strings, avatar blob, pose unpack) on the frame thread rather than just the spawn.
+            // Copy the bytes out, free the pooled reader immediately, and let the avatar load
+            // thread decode; it re-enters through the budgeted lifecycle queue with a record the
+            // spawn step consumes without parsing anything. Decoding inline here is not an option
+            // — this is LiteNetLib's receive thread and blocking it stalls every other channel.
+            //
+            // JoiningPlayers is marked from the leading ushort of the record rather than after the
+            // decode, so per-player traffic arriving behind this packet still finds the id present
+            // — sooner than it did when the mark waited on an EnqueueOnMainThread hop.
+            try
             {
-                try
-                {
-                    BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.ServerSideSyncPlayer, Reader.AvailableBytes);
-                    ServerReadyMessage srm = new ServerReadyMessage();
-                    srm.Deserialize(Reader);
-                    // Mark the player as joining the moment the spawn is KNOWN, not when the
-                    // budgeted queue finally runs it — per-player traffic (voice, avatar
-                    // data) races ahead of creation and consults this to drop quietly.
-                    // CreateRemotePlayer's finally clears it.
-                    BasisNetworkPlayers.JoiningPlayers.TryAdd(srm.playerIdMessage.playerID, 0);
-                    BasisNetworkHandleRemoval.LifecycleQueue.Enqueue(() =>
-                    {
-                        BasisRemotePlayerFactory.CreateRemotePlayer(srm, BasisNetworkManagement.instantiationParameters);
-                    });
-                }
-                catch (Exception ex)
-                {
-                    BNL.LogError($"Dropping corrupt remote-player spawn packet: {ex.Message}");
-                }
-                finally
-                {
-                    Reader.Recycle();
-                }
-            });
+                BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.ServerSideSyncPlayer, Reader.AvailableBytes);
+                BasisNetworkPlayers.JoiningPlayers.TryAdd(Reader.PeekUShort(), 0);
+                BasisAvatarLoadThread.SubmitSpawn(Reader.GetRemainingBytes());
+            }
+            catch (Exception ex)
+            {
+                BNL.LogError($"Dropping corrupt remote-player spawn packet: {ex.Message}");
+            }
+            finally
+            {
+                Reader.Recycle();
+            }
         });
 
         BasisClientMessageRegistry.RegisterCore(BasisNetworkCommons.CreateRemotePlayersForNewPeerChannel, (peer, Reader, channel, deliveryMethod) =>
@@ -143,47 +147,26 @@ public static class BasisNetworkEvents
                 Reader.Recycle();
                 return;
             }
-            //same as remote player but just used at the start — arrives as a compressed batch of players
-            BasisDeviceManagement.EnqueueOnMainThread(() =>
+            // Same as remote player but just used at the start — arrives as a compressed batch of
+            // players. This is the single heaviest decode the client ever does: a Deflate inflate
+            // of up to 32 KB per batch plus one full record decode per player already present, and
+            // it was running on the frame thread. Unlike the single-spawn channel the ids sit
+            // inside the compressed payload, so JoiningPlayers is marked by the load thread as
+            // each record comes out; a pose or voice packet that beats it there costs a log line,
+            // never a dropped player.
+            try
             {
-                try
-                {
-                    BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.ServerSideSyncPlayer, Reader.AvailableBytes);
-
-                    ServerReadyBatchMessage batch = new ServerReadyBatchMessage();
-                    batch.Deserialize(Reader);
-
-                    NetDataReader batchReader = new NetDataReader(batch.Payload);
-                    for (int i = 0; i < batch.Count; i++)
-                    {
-                        // One corrupt entry must not cost the whole batch: every player after it in this
-                        // packet would otherwise never spawn. Stop at the bad record, keep the good ones.
-                        ServerReadyMessage srm = new ServerReadyMessage();
-                        try
-                        {
-                            srm.Deserialize(batchReader);
-                        }
-                        catch (Exception ex)
-                        {
-                            BNL.LogError($"Dropping remote-player spawn batch at entry {i}/{batch.Count}: {ex.Message}");
-                            break;
-                        }
-                        BasisNetworkPlayers.JoiningPlayers.TryAdd(srm.playerIdMessage.playerID, 0);
-                        BasisNetworkHandleRemoval.LifecycleQueue.Enqueue(() =>
-                        {
-                            BasisRemotePlayerFactory.CreateRemotePlayer(srm, BasisNetworkManagement.instantiationParameters);
-                        });
-                    }
-                }
-                catch (Exception ex)
-                {
-                    BNL.LogError($"Dropping corrupt remote-player spawn packet: {ex.Message}");
-                }
-                finally
-                {
-                    Reader.Recycle();
-                }
-            });
+                BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.ServerSideSyncPlayer, Reader.AvailableBytes);
+                BasisAvatarLoadThread.SubmitSpawnBatch(Reader.GetRemainingBytes());
+            }
+            catch (Exception ex)
+            {
+                BNL.LogError($"Dropping corrupt remote-player spawn packet: {ex.Message}");
+            }
+            finally
+            {
+                Reader.Recycle();
+            }
         });
 
         BasisClientMessageRegistry.RegisterCore(BasisNetworkCommons.GetCurrentOwnerRequestChannel, (peer, Reader, channel, deliveryMethod) =>
@@ -196,8 +179,8 @@ public static class BasisNetworkEvents
             BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.GetOwnership, Reader.AvailableBytes);
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkGenericMessages.HandleOwnershipResponse(Reader);
-                Reader.Recycle();
+                try { BasisNetworkGenericMessages.HandleOwnershipResponse(Reader); }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -211,8 +194,8 @@ public static class BasisNetworkEvents
             BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.ChangeOwnership, Reader.AvailableBytes);
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkGenericMessages.HandleOwnershipTransfer(Reader);
-                Reader.Recycle();
+                try { BasisNetworkGenericMessages.HandleOwnershipTransfer(Reader); }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -226,8 +209,8 @@ public static class BasisNetworkEvents
             BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.RemoveOwnership, Reader.AvailableBytes);
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkGenericMessages.HandleOwnershipRemove(Reader);
-                Reader.Recycle();
+                try { BasisNetworkGenericMessages.HandleOwnershipRemove(Reader); }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -314,10 +297,12 @@ public static class BasisNetworkEvents
                 Reader.Recycle();
                 return;
             }
+            var serverSceneDataMessage = new SerializableBasis.ServerSceneDataMessage();
+            serverSceneDataMessage.Deserialize(Reader);
+            Reader.Recycle();
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkGenericMessages.HandleServerSceneDataMessage(Reader, deliveryMethod);
-                Reader.Recycle();
+                BasisNetworkGenericMessages.DispatchServerSceneDataMessage(serverSceneDataMessage, deliveryMethod, false);
             });
         });
 
@@ -330,8 +315,8 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkGenericMessages.HandleServerAvatarDataMessage(Reader, deliveryMethod);
-                Reader.Recycle();
+                try { BasisNetworkGenericMessages.HandleServerAvatarDataMessage(Reader, deliveryMethod); }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -342,10 +327,12 @@ public static class BasisNetworkEvents
                 Reader.Recycle();
                 return;
             }
+            var serverSceneDataMessage = new SerializableBasis.ServerSceneDataMessage();
+            serverSceneDataMessage.Deserialize(Reader);
+            Reader.Recycle();
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkGenericMessages.HandleDirectServerSceneDataMessage(Reader, deliveryMethod);
-                Reader.Recycle();
+                BasisNetworkGenericMessages.DispatchServerSceneDataMessage(serverSceneDataMessage, deliveryMethod, true);
             });
         });
 
@@ -358,8 +345,8 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkGenericMessages.HandleServerAvatarDataMessage(Reader, deliveryMethod, true);
-                Reader.Recycle();
+                try { BasisNetworkGenericMessages.HandleServerAvatarDataMessage(Reader, deliveryMethod, true); }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -372,9 +359,12 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.NetIDAssigns, Reader.AvailableBytes);
-                BasisNetworkGenericMessages.MassNetIDAssign(Reader, deliveryMethod);
-                Reader.Recycle();
+                try
+                {
+                    BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.NetIDAssigns, Reader.AvailableBytes);
+                    BasisNetworkGenericMessages.MassNetIDAssign(Reader, deliveryMethod);
+                }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -387,9 +377,12 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.NetIDAssign, Reader.AvailableBytes);
-                BasisNetworkGenericMessages.NetIDAssign(Reader, deliveryMethod);
-                Reader.Recycle();
+                try
+                {
+                    BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.NetIDAssign, Reader.AvailableBytes);
+                    BasisNetworkGenericMessages.NetIDAssign(Reader, deliveryMethod);
+                }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -402,9 +395,12 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(async () =>
             {
-                BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.LoadResource, Reader.AvailableBytes);
-                await BasisNetworkGenericMessages.LoadResourceMessage(Reader, deliveryMethod);
-                Reader.Recycle();
+                try
+                {
+                    BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.LoadResource, Reader.AvailableBytes);
+                    await BasisNetworkGenericMessages.LoadResourceMessage(Reader, deliveryMethod);
+                }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -417,9 +413,12 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(async () =>
             {
-               BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.UnloadResource, Reader.AvailableBytes);
-               await BasisNetworkGenericMessages.UnloadResourceMessage(Reader, deliveryMethod);
-                Reader.Recycle();
+                try
+                {
+                    BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.UnloadResource, Reader.AvailableBytes);
+                    await BasisNetworkGenericMessages.UnloadResourceMessage(Reader, deliveryMethod);
+                }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -432,8 +431,8 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(async () =>
             {
-                await BasisNetworkGenericMessages.ModifyResourceMessage(Reader, deliveryMethod);
-                Reader.Recycle();
+                try { await BasisNetworkGenericMessages.ModifyResourceMessage(Reader, deliveryMethod); }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -444,17 +443,23 @@ public static class BasisNetworkEvents
                 Reader.Recycle();
                 return;
             }
-            BasisDeviceManagement.EnqueueOnMainThread(() =>
+            // Decompress + deserialize on the receive thread (same shape as the
+            // ServerSideSyncPlayer channel above); only the publish, which raises
+            // main-thread UI events, hops to the frame thread.
+            try
             {
-                try
+                if (TryDecodeServerLibrary(Reader, out ServerLibraryMessage libraryMessage))
                 {
-                    HandleServerLibraryReceive(Reader);
+                    BasisDeviceManagement.EnqueueOnMainThread(() =>
+                    {
+                        BasisServerProvidedItems.SetFromServer(libraryMessage.Items);
+                    });
                 }
-                finally
-                {
-                    Reader.Recycle();
-                }
-            });
+            }
+            finally
+            {
+                Reader.Recycle();
+            }
         });
 
         BasisClientMessageRegistry.RegisterCore(BasisNetworkCommons.AdminChannel, (peer, Reader, channel, deliveryMethod) =>
@@ -466,9 +471,12 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.Admin, Reader.AvailableBytes);
-                BasisNetworkModeration.AdminMessage(Reader);
-                Reader.Recycle();
+                try
+                {
+                    BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.Admin, Reader.AvailableBytes);
+                    BasisNetworkModeration.AdminMessage(Reader);
+                }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -481,21 +489,24 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                // Multiplexed: first byte selects drop vs cleanup (ContentShareSub_*).
-                if (Reader.TryGetByte(out byte sub))
+                try
                 {
-                    if (sub == BasisNetworkCommons.ContentShareSub_Cleanup)
+                    // Multiplexed: first byte selects drop vs cleanup (ContentShareSub_*).
+                    if (Reader.TryGetByte(out byte sub))
                     {
-                        BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.ContentShareCleanup, Reader.AvailableBytes);
-                        BasisContentShareManager.HandleContentShareCleanup(Reader);
-                    }
-                    else
-                    {
-                        BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.ContentShare, Reader.AvailableBytes);
-                        BasisContentShareManager.HandleContentShareMessage(Reader);
+                        if (sub == BasisNetworkCommons.ContentShareSub_Cleanup)
+                        {
+                            BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.ContentShareCleanup, Reader.AvailableBytes);
+                            BasisContentShareManager.HandleContentShareCleanup(Reader);
+                        }
+                        else
+                        {
+                            BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.ContentShare, Reader.AvailableBytes);
+                            BasisContentShareManager.HandleContentShareMessage(Reader);
+                        }
                     }
                 }
-                Reader.Recycle();
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -508,9 +519,12 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
-                BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.Chat, Reader.AvailableBytes);
-                BasisNetworkHandleChat.HandleServerChatMessage(Reader);
-                Reader.Recycle();
+                try
+                {
+                    BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.Chat, Reader.AvailableBytes);
+                    BasisNetworkHandleChat.HandleServerChatMessage(Reader);
+                }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -530,7 +544,13 @@ public static class BasisNetworkEvents
             BasisLocalPlayer.Instance.DisplayName = SMDM.ClientMetaDataMessage.playerDisplayName;
             BasisNetworkManagement.ServerMetaDataMessage = SMDM;
             BasisNetworkManagement.LocalPermissions = SMDM.GetPermissions();
-            BasisNetworkManagement.OnlocalPermissionsChanged?.Invoke();
+            BasisDeviceManagement.EnqueueOnMainThread(() =>
+            {
+#if UNITY_SERVER
+                BasisVerticalSyncModule.ApplyHeadlessFrameRate();
+#endif
+                BasisNetworkManagement.OnlocalPermissionsChanged?.Invoke();
+            });
             if (BasisNetworkConnection.LocalPlayerIsConnected == false)
             {
                 BasisNetworkConnection.SetupLocalPlayer(peer);
@@ -560,8 +580,8 @@ public static class BasisNetworkEvents
             BasisDeviceManagement.EnqueueOnMainThread(() =>
             {
                 CameraPIPStateMessage pipState = new CameraPIPStateMessage();
-                pipState.Deserialize(Reader);
-                Reader.Recycle();
+                try { pipState.Deserialize(Reader); }
+                finally { Reader.Recycle(); }
                 BasisNetworkPIPCameraDriver.OnRemotePIPState(pipState);
             });
         });
@@ -594,9 +614,12 @@ public static class BasisNetworkEvents
             }
             BasisDeviceManagement.EnqueueOnMainThread(async () =>
             {
-                BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.SpawnPreloaded, Reader.AvailableBytes);
-                await BasisNetworkGenericMessages.SpawnPreloadedMessage(Reader, deliveryMethod);
-                Reader.Recycle();
+                try
+                {
+                    BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.SpawnPreloaded, Reader.AvailableBytes);
+                    await BasisNetworkGenericMessages.SpawnPreloadedMessage(Reader, deliveryMethod);
+                }
+                finally { Reader.Recycle(); }
             });
         });
 
@@ -617,6 +640,7 @@ public static class BasisNetworkEvents
                 Reader.Recycle();
                 return;
             }
+            try
             {
                 BasisNetworkProfiler.AddToCounter(BasisNetworkProfilerCounter.Events, Reader.AvailableBytes);
                 byte eventType = Reader.GetByte();
@@ -737,6 +761,14 @@ public static class BasisNetworkEvents
                         break;
                 }
             }
+            catch (Exception ex)
+            {
+                BNL.LogError($"Malformed EventsChannel message from peer {peer.Id}: {ex.Message}");
+                if (Reader.IsNull == false)
+                {
+                    Reader.Recycle();
+                }
+            }
         });
 
         BasisClientMessageRegistry.RegisterCore(BasisNetworkCommons.RegistryControlChannel, (peer, Reader, channel, deliveryMethod) =>
@@ -753,8 +785,13 @@ public static class BasisNetworkEvents
                 Reader.Recycle();
             }
         });
+
+        BasisClientMessageRegistry.RegisterCore(BasisNetworkCommons.StorageChannel, BasisServerStorageClient.HandleReply);
+        BasisAvatarHostClient.Initialize();
+        BasisContentKeyClient.Initialize();
+        BasisNetworkPreloadManager.Initialize();
     }
-    public static Action<BasisNetworkStatistics.Snapshot> Snapshotdata;
+    [AutoStaticsCleanup] public static Action<BasisNetworkStatistics.Snapshot> Snapshotdata;
     public static void IncomingData(NetPacketReader Reader)
     {
         BasisNetworkStatistics.Snapshot Snapshot = BasisNetworkStatistics.Snapshot.Decode(Reader.GetRemainingBytesSegment(), true);
@@ -765,7 +802,7 @@ public static class BasisNetworkEvents
     }
     // Reused across both stat-frame calls: RequestStatFrames fires on a 0.1s timer while the
     // stats view is open, so a fresh writer per call was garbage every tick for one bool.
-    private static readonly NetDataWriter StatFrameWriter = new NetDataWriter();
+    [NoAutoStaticsCleanup] private static readonly NetDataWriter StatFrameWriter = new NetDataWriter();
 
     public static void RequestStatFrames()
     {
@@ -796,7 +833,7 @@ public static class BasisNetworkEvents
             return;
         }
         BasisDebug.Log("Validated Size " + Reader.AvailableBytes);
-        if (BasisDIDAuthIdentityClient.IdentityMessage(peer, Reader, out NetDataWriter Writer))
+        if (BasisDIDAuthIdentityClient.IdentityMessage(BasisNetworkConnection.NetworkClient, Reader, out NetDataWriter Writer))
         {
             BasisDebug.Log("Sent Identity To Server!");
             BasisNetworkConnection.LocalPlayerPeer.Send(Writer, BasisNetworkCommons.AuthIdentityChannel, DeliveryMethod.ReliableOrdered);
@@ -816,19 +853,21 @@ public static class BasisNetworkEvents
         }
         BasisDebug.Log("Completed");
     }
-    // Reused on the main thread (every ServerLibraryChannel receive enqueues onto
-    // it) — keeps the per-join NetDataReader allocation out of GC. Library messages
-    // arrive sequentially, so a single instance is enough.
-    private static NetDataReader _libraryPayloadReader;
+    // Reused on the LiteNetLib receive thread (every ServerLibraryChannel receive
+    // decodes on it) — keeps the per-join NetDataReader allocation out of GC.
+    // Library messages arrive sequentially on that one thread, so a single
+    // instance is enough.
+    [AutoStaticsCleanup] private static NetDataReader _libraryPayloadReader;
 
-    private static void HandleServerLibraryReceive(NetPacketReader reader)
+    private static bool TryDecodeServerLibrary(NetPacketReader reader, out ServerLibraryMessage libraryMessage)
     {
+        libraryMessage = default;
         // Wire format from BasisNetworkServerLibrary:
         //   [u16 rawLen][u16 compressedLen][bytes payload]
         // compressedLen == 0 means the payload is the raw message bytes.
         ushort rawLen = reader.GetUShort();
         ushort compressedLen = reader.GetUShort();
-        if (rawLen == 0) return;
+        if (rawLen == 0) return false;
 
         byte[] payload = ArrayPool<byte>.Shared.Rent(rawLen);
         try
@@ -850,7 +889,7 @@ public static class BasisNetworkEvents
                     {
                         BasisDebug.LogError(
                             $"Server library decompression mismatch: expected {rawLen} bytes, got {decoded}");
-                        return;
+                        return false;
                     }
                 }
                 finally
@@ -861,11 +900,11 @@ public static class BasisNetworkEvents
 
             NetDataReader payloadReader = _libraryPayloadReader ??= new NetDataReader();
             payloadReader.SetSource(payload, 0, rawLen);
-            ServerLibraryMessage libraryMessage = new ServerLibraryMessage();
+            libraryMessage = new ServerLibraryMessage();
             libraryMessage.Deserialize(payloadReader);
             // Items array becomes BasisServerProvidedItems' source of truth — fine
             // to release the byte buffer once Deserialize has copied strings out.
-            BasisServerProvidedItems.SetFromServer(libraryMessage.Items);
+            return true;
         }
         finally
         {
@@ -943,7 +982,7 @@ public static class BasisNetworkEvents
                     {
                         BasisMainMenu.Instance.OpenDialogue(BasisLocalization.Get("menu.servers.connection.title"), reason, BasisLocalization.Get("ui.ok"), value =>
                         {
-                        });
+                        }, category: BasisNotificationCategory.Network);
                     }
                 }
                 BasisDebug.LogError(reason);
@@ -964,7 +1003,7 @@ public static class BasisNetworkEvents
                 {
                     BasisMainMenu.Instance.OpenDialogue(BasisLocalization.Get("menu.servers.connection.title"), Reason, BasisLocalization.Get("ui.ok"), value =>
                     {
-                    });
+                    }, category: BasisNotificationCategory.Network);
                 }
                 BasisDebug.LogError(Reason);
             }
@@ -984,23 +1023,52 @@ public static class BasisNetworkEvents
 
             // A current server attaches a structured, kind-tagged reject payload (version mismatch,
             // server full, ...). Older servers send a bare reason string, handled by the else path.
-            if (rejected && TryReadStructuredReject(extra, out byte kind, out ushort aux0, out ushort aux1, out string structuredMsg))
+            if (rejected && TryReadStructuredReject(extra, out byte kind, out ushort aux0, out _, out string structuredMsg))
             {
                 switch (kind)
                 {
                     case BasisNetworkCommons.RejectKind_VersionMismatch:
-                        title = "Update Required";
-                        body = !string.IsNullOrEmpty(structuredMsg)
-                            ? structuredMsg
-                            : $"This server requires Basis protocol v{aux0}; your client is v{aux1}. Please update.";
+                    {
+                        if (BasisNetworkConnection.TryRetryWithLegacyLogin(aux0))
+                        {
+                            return;
+                        }
+                        ushort localVersion = BasisNetworkVersion.ServerVersion;
+                        if (aux0 > localVersion)
+                        {
+                            title = BasisLocalization.Get("menu.servers.reject.updateClient.title");
+                            body = BasisLocalization.Get("menu.servers.reject.updateClient.body", aux0, localVersion);
+                        }
+                        else
+                        {
+                            title = BasisLocalization.Get("menu.servers.reject.updateServer.title");
+                            body = BasisLocalization.Get("menu.servers.reject.updateServer.body", aux0, localVersion);
+                        }
                         break;
+                    }
                     case BasisNetworkCommons.RejectKind_ServerFull:
-                        title = "Server Full";
-                        body = !string.IsNullOrEmpty(structuredMsg) ? structuredMsg : "This server is full. Please try again later.";
+                        title = BasisLocalization.Get("menu.servers.reject.serverFull.title");
+                        body = !string.IsNullOrEmpty(structuredMsg) ? structuredMsg : BasisLocalization.Get("menu.servers.reject.serverFull.body");
                         break;
+                    case BasisNetworkCommons.RejectKind_PasswordRejected:
+                    {
+#if UNITY_SERVER
+                        bool canPrompt = canShowMenu;
+#else
+                        bool canPrompt = true;
+#endif
+                        if (canPrompt && BasisConnectionService.TryRequestPassword())
+                        {
+                            BasisDebug.LogWarning("The server rejected the password; asking for it.", BasisDebug.LogTag.Networking);
+                            return;
+                        }
+                        title = BasisLocalization.Get("menu.servers.reject.title");
+                        body = !string.IsNullOrEmpty(structuredMsg) ? structuredMsg : BasisLocalization.Get("menu.servers.reject.body");
+                        break;
+                    }
                     default:
-                        title = "Connection Rejected";
-                        body = !string.IsNullOrEmpty(structuredMsg) ? structuredMsg : "The server rejected the connection.";
+                        title = BasisLocalization.Get("menu.servers.reject.title");
+                        body = !string.IsNullOrEmpty(structuredMsg) ? structuredMsg : BasisLocalization.Get("menu.servers.reject.body");
                         break;
                 }
             }
@@ -1009,11 +1077,13 @@ public static class BasisNetworkEvents
                 // Legacy bare-string reject, or a non-rejection disconnect (timeout, etc.). PeekString
                 // is defensive: an empty/malformed payload yields "".
                 string reason = extra?.PeekString();
-                title = rejected ? "Connection Rejected" : "Server Disconnected";
+                title = rejected
+                    ? BasisLocalization.Get("menu.servers.reject.title")
+                    : BasisLocalization.Get("menu.servers.disconnected.title");
                 body = !string.IsNullOrEmpty(reason)
                     ? reason
                     : (rejected
-                        ? "The server rejected the connection. It may be full, running a different Basis version, or you may not be authorized."
+                        ? BasisLocalization.Get("menu.servers.reject.bodyUnknown")
                         : disconnectInfo.Reason.ToString());
             }
 
@@ -1024,9 +1094,9 @@ public static class BasisNetworkEvents
                 BasisMainMenu.Open();
                 if (BasisMainMenu.Instance != null)
                 {
-                    BasisMainMenu.Instance.OpenDialogue(title, body, "ok", value =>
+                    BasisMainMenu.Instance.OpenDialogue(title, body, BasisLocalization.Get("ui.ok"), value =>
                     {
-                    });
+                    }, category: BasisNotificationCategory.Network);
                 }
             }
 

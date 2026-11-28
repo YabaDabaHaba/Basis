@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+﻿using Unity.Scripting.LifecycleManagement;
+using System.Collections.Generic;
 using System.Text;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Drivers;
@@ -22,12 +23,13 @@ using UnityEngine;
 /// Every entry point is [Conditional], so the calls themselves are stripped outside the
 /// editor and development builds.
 /// </summary>
-public static class BasisFiniteWatchdog
+[AutoStaticsCleanup]
+public static partial class BasisFiniteWatchdog
 {
     /// <summary>Master toggle, off by default; the event driver only ticks the scan while this is set.</summary>
     public static bool Enabled;
 
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
+#if UNITY_EDITOR || UNITY_INCLUDE_INSTRUMENTATION
     static bool sDisarmed;
     static float sNextFullSweepTime;
 
@@ -176,7 +178,7 @@ public static class BasisFiniteWatchdog
     }
 
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void Tick()
     {
         if (!Enabled)
@@ -299,7 +301,7 @@ public static class BasisFiniteWatchdog
     /// names the writer.
     /// </summary>
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void Checkpoint(string stage)
     {
         if (!Enabled || sDisarmed)
@@ -331,7 +333,7 @@ public static class BasisFiniteWatchdog
     /// the wrong end of that. Budgeted by <see cref="RemotePlayersPerCheckpoint"/>.
     /// </summary>
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void CheckpointRemote(string stage)
     {
         if (!Enabled || sDisarmed || !ScanRemotePlayers)
@@ -360,7 +362,7 @@ public static class BasisFiniteWatchdog
     /// written is known and is the only one worth looking at.
     /// </summary>
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void CheckpointRemote(string stage, BasisRemotePlayer remote)
     {
         if (!Enabled || sDisarmed || !ScanRemotePlayers || remote == null || remote.IsDestroyed)
@@ -396,7 +398,7 @@ public static class BasisFiniteWatchdog
 
     /// <summary>Reports a bad value that lives outside the transform hierarchy, then disarms.</summary>
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void ReportValue(string stage, string what, string detail)
     {
         if (!Enabled || sDisarmed || !ShouldReportValue(what))
@@ -419,7 +421,7 @@ public static class BasisFiniteWatchdog
     /// a bad head target is attributed to the device, the chain solve, or neither.
     /// </summary>
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void CheckpointBoneControls(string stage)
     {
         if (!Enabled || sDisarmed)
@@ -466,7 +468,7 @@ public static class BasisFiniteWatchdog
             var incoming = control.IncomingData;
             if (!IsSane(incoming.position) || !IsSaneRotation(incoming.rotation))
             {
-                ReportValue(stage, $"bone control '{control.name}' IncomingData (device / virtual pose)",
+                ReportValue(stage, $"bone control '{control.Role}' IncomingData (device / virtual pose)",
                     $"position={incoming.position} rotation={DescribeRotation(incoming.rotation)}");
                 return true;
             }
@@ -474,7 +476,7 @@ public static class BasisFiniteWatchdog
             var outgoing = control.OutGoingData;
             if (!IsSane(outgoing.position) || !IsSaneRotation(outgoing.rotation))
             {
-                ReportValue(stage, $"bone control '{control.name}' OutGoingData (chain job local output)",
+                ReportValue(stage, $"bone control '{control.Role}' OutGoingData (chain job local output)",
                     $"position={outgoing.position} rotation={DescribeRotation(outgoing.rotation)}");
                 return true;
             }
@@ -482,7 +484,7 @@ public static class BasisFiniteWatchdog
             var world = control.OutgoingWorldData;
             if (!IsSane(world.position) || !IsSaneRotation(world.rotation))
             {
-                ReportValue(stage, $"bone control '{control.name}' OutgoingWorldData (the IK's raw target)",
+                ReportValue(stage, $"bone control '{control.Role}' OutgoingWorldData (the IK's raw target)",
                     $"position={world.position} rotation={DescribeRotation(world.rotation)}");
                 return true;
             }
@@ -832,37 +834,37 @@ public static class BasisFiniteWatchdog
     }
 #else
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void Tick()
     {
     }
 
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void Checkpoint(string stage)
     {
     }
 
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void CheckpointRemote(string stage)
     {
     }
 
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void CheckpointRemote(string stage, Basis.Scripts.BasisSdk.Players.BasisRemotePlayer remote)
     {
     }
 
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void CheckpointBoneControls(string stage)
     {
     }
 
     [System.Diagnostics.Conditional("UNITY_EDITOR")]
-    [System.Diagnostics.Conditional("DEVELOPMENT_BUILD")]
+    [System.Diagnostics.Conditional("UNITY_INCLUDE_INSTRUMENTATION")]
     public static void ReportValue(string stage, string what, string detail)
     {
     }

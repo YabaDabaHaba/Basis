@@ -1,11 +1,14 @@
+using Unity.Scripting.LifecycleManagement;
 #if !BASIS_DISABLE_MICROPHONE
 using UnityEngine;
 using System;
 using System.Linq;
+using Basis.Scripts.Audio;
 using Basis.Scripts.Device_Management;
 using System.Threading;
 
-public static class BasisLocalMicrophoneDriver
+[AutoStaticsCleanup]
+public static partial class BasisLocalMicrophoneDriver
 {
     private static int head = 0;
     private static int captured = 0;
@@ -23,8 +26,8 @@ public static class BasisLocalMicrophoneDriver
     // race where MicrophoneUpdate.Set() lands between the worker's WaitOne return and
     // a manual Reset(), stalling one tick of processing.
     private static AutoResetEvent processingEvent = new AutoResetEvent(false);
-    private static readonly object processingLock = new object();
-    private static readonly object ringLock = new object();
+    [NoAutoStaticsCleanup] private static readonly object processingLock = new object();
+    [NoAutoStaticsCleanup] private static readonly object ringLock = new object();
 
     public const string MicrophoneState = "MicrophoneState";
     public const string SettingStartOff = "Muted";
@@ -36,6 +39,15 @@ public static class BasisLocalMicrophoneDriver
 
     private static bool IsSuppressMuteMode =>
         Basis.BasisUI.BasisSettingsDefaults.MicMuteBehavior?.RawValue == SettingMuteSuppress;
+
+    private static int captureHolds;
+    private static int muteBypasses;
+
+    public static bool HasCaptureHold => Volatile.Read(ref captureHolds) > 0;
+
+    public static bool MuteBypassed => Volatile.Read(ref muteBypasses) > 0;
+
+    private static bool KeepCaptureWhilePaused => IsSuppressMuteMode || HasCaptureHold;
 
     public static Action OnHasAudio;
     public static Action OnHasSilence;
@@ -66,7 +78,7 @@ public static class BasisLocalMicrophoneDriver
     public static int rmsIndex = 0;
     public static float averageRms;
 
-    public static RNNoise.NET.Denoiser Denoiser = new RNNoise.NET.Denoiser();
+    [NoAutoStaticsCleanup] public static RNNoise.NET.Denoiser Denoiser = new RNNoise.NET.Denoiser();
     public static int minFreq = 48000;
     public static int maxFreq = 48000;
 
@@ -85,7 +97,7 @@ public static class BasisLocalMicrophoneDriver
 
     public static bool isPaused = false;
 
-    private static CancellationTokenSource processingTokenSource;
+    [NoAutoStaticsCleanup] private static CancellationTokenSource processingTokenSource;
 
     private static int warmupSamples = 0;
     private static bool inWarmup = false;
@@ -93,7 +105,10 @@ public static class BasisLocalMicrophoneDriver
     public const int ProcessFrameSize = 960;  // 20ms at 48kHz
     public const int DenoiserFrameSize = 480; // 10ms at 48kHz
 
-    private static readonly BasisMicrophoneAgc _agc = new BasisMicrophoneAgc();
+    [NoAutoStaticsCleanup] private static readonly BasisMicrophonePacer _pacer = new BasisMicrophonePacer();
+    private const int PaceMaxWaitMilliseconds = 20;
+
+    [NoAutoStaticsCleanup] private static readonly BasisMicrophoneAgc _agc = new BasisMicrophoneAgc();
     private static BasisMicrophoneAgc.Settings _agcSettings;
     private static float _prevAgcAmp = 1f;
 
@@ -116,7 +131,7 @@ public static class BasisLocalMicrophoneDriver
 
     private const float AutoGateOverNoise = 2.5f;
 
-    private static readonly BasisNoiseFloorTracker _gateNoiseFloor = new BasisNoiseFloorTracker();
+    [NoAutoStaticsCleanup] private static readonly BasisNoiseFloorTracker _gateNoiseFloor = new BasisNoiseFloorTracker();
     private static float _lastGateThreshold;
 
     private static float _noiseGateGain = 0f; // 0 = closed, 1 = open
@@ -136,7 +151,7 @@ public static class BasisLocalMicrophoneDriver
     // straight off the clip; the processing thread downmixes them into the mono ring and
     // carries everything from there (AGC, limiter, denoise, gate, Opus encode, network
     // send). This keeps the capture read as the ONLY main-thread stage of the pipeline.
-    private static readonly object stagingLock = new object();
+    [NoAutoStaticsCleanup] private static readonly object stagingLock = new object();
     private static float[] stagingBuffer;
     private static int stagingChunkStride; // ProcessFrameSize * channels at alloc time
     private static int stagingChannels = 1;
@@ -158,7 +173,7 @@ public static class BasisLocalMicrophoneDriver
             isPaused = value;
             PlayerPrefs.SetInt(MicrophoneState, isPaused ? 1 : 0);
 
-            bool suppress = IsSuppressMuteMode;
+            bool suppress = KeepCaptureWhilePaused;
 
             if (isPaused)
             {
@@ -213,7 +228,9 @@ public static class BasisLocalMicrophoneDriver
             _knownDevices = SMDMicrophone.MicrophoneDevices;
             _deviceScanTimer = 0f;
 
+#if !UNITY_WEBGL || UNITY_EDITOR
             StartProcessingThread();
+#endif
             IsInitialize = true;
             OnInitializedAction?.Invoke(true);
             return true;
@@ -246,6 +263,8 @@ public static class BasisLocalMicrophoneDriver
 
         rmsValues = null;
         _denoiseDry = null;
+
+        BasisVoiceLevel.LocalVoiceRms = 0f;
 
         channels = 1;
         IsInitialize = false;
@@ -318,8 +337,48 @@ public static class BasisLocalMicrophoneDriver
         IsPaused = !IsPaused;
     }
 
+    public static void AddCaptureHold()
+    {
+        Interlocked.Increment(ref captureHolds);
+        if (!IsInitialize || !isPaused || MicrophoneIsStarted) return;
+
+        string desired = SMDMicrophone.Current.Microphone;
+        if (string.IsNullOrEmpty(desired)) desired = _pendingDeviceWhenPaused;
+        if (string.IsNullOrEmpty(desired)) desired = MicrophoneDevice;
+
+        if (!string.IsNullOrEmpty(desired)) ResetMicrophones(desired);
+    }
+
+    public static void ReleaseCaptureHold()
+    {
+        int remaining = Interlocked.Decrement(ref captureHolds);
+        if (remaining < 0)
+        {
+            Interlocked.Exchange(ref captureHolds, 0);
+            return;
+        }
+
+        if (remaining > 0) return;
+        if (isPaused && !IsSuppressMuteMode) StopSelectedMicrophone();
+    }
+
+    public static void AddMuteBypass()
+    {
+        AddCaptureHold();
+        Interlocked.Increment(ref muteBypasses);
+    }
+
+    public static void ReleaseMuteBypass()
+    {
+        if (Interlocked.Decrement(ref muteBypasses) < 0) Interlocked.Exchange(ref muteBypasses, 0);
+        ReleaseCaptureHold();
+    }
+
     public static bool ResetMicrophones(string newMicrophone)
     {
+#if UNITY_WEBGL && !UNITY_EDITOR
+        return ResetWebMicrophone(newMicrophone);
+#else
         lock (processingLock)
         {
             processingEvent.Reset();
@@ -461,17 +520,22 @@ public static class BasisLocalMicrophoneDriver
             MicrophoneDevice = newMicrophone;
             return true;
         }
+#endif
     }
 
     private static void StopSelectedMicrophone_Internal()
     {
         if (string.IsNullOrEmpty(MicrophoneDevice)) return;
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+        StopWebMicrophone();
+#else
         if (Microphone.IsRecording(MicrophoneDevice))
         {
             Microphone.End(MicrophoneDevice);
             BasisDebug.Log("Stopped Microphone " + MicrophoneDevice);
         }
+#endif
 
         MicrophoneDevice = null;
         MicrophoneIsStarted = false;
@@ -492,6 +556,8 @@ public static class BasisLocalMicrophoneDriver
             if (_micDelta != null) Array.Clear(_micDelta, 0, _micDelta.Length);
             if (microphoneBufferArray != null) Array.Clear(microphoneBufferArray, 0, microphoneBufferArray.Length);
         }
+
+        BasisMicrophoneWaveform.Clear();
 
         // Drop any raw chunks captured for the old device/config.
         lock (stagingLock)
@@ -516,6 +582,8 @@ public static class BasisLocalMicrophoneDriver
             rmsIndex = 0;
             averageRms = 0f;
         }
+
+        BasisVoiceLevel.LocalVoiceRms = 0f;
 
         if (_denoiseDry != null) Array.Clear(_denoiseDry, 0, _denoiseDry.Length);
     }
@@ -544,7 +612,11 @@ public static class BasisLocalMicrophoneDriver
         if (_deviceScanTimer < DeviceScanIntervalSeconds) return;
         _deviceScanTimer = 0f;
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+        string[] devices = WebMicrophoneDevices;
+#else
         string[] devices = Microphone.devices;
+#endif
 
         if (!DeviceListsMatch(_knownDevices, devices))
         {
@@ -554,7 +626,7 @@ public static class BasisLocalMicrophoneDriver
             _recoveryBackoffSeconds = 0f;
         }
 
-        bool micShouldRun = !IsPaused || IsSuppressMuteMode;
+        bool micShouldRun = !IsPaused || KeepCaptureWhilePaused;
         if (!micShouldRun) return;
 
         string preferred = SMDMicrophone.Current.Microphone;
@@ -572,10 +644,14 @@ public static class BasisLocalMicrophoneDriver
             return;
         }
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+        bool needsRestart = WebMicrophoneNeedsRestart(target);
+#else
         bool needsRestart =
             !MicrophoneIsStarted ||
             !string.Equals(MicrophoneDevice, target, StringComparison.Ordinal) ||
             !Microphone.IsRecording(target);
+#endif
 
         if (!needsRestart) return;
 
@@ -624,6 +700,9 @@ public static class BasisLocalMicrophoneDriver
             MainThreadOnHasSilence?.Invoke();
         }
 
+#if UNITY_WEBGL && !UNITY_EDITOR
+        PumpWebCapture();
+#else
         if (!MicrophoneIsStarted || string.IsNullOrEmpty(MicrophoneDevice) || clip == null) return;
 
         int currentPosition = Microphone.GetPosition(MicrophoneDevice);
@@ -688,6 +767,7 @@ public static class BasisLocalMicrophoneDriver
         {
             processingEvent.Set();
         }
+#endif
     }
 
     /// <summary>
@@ -742,17 +822,19 @@ public static class BasisLocalMicrophoneDriver
         processingTokenSource = new CancellationTokenSource();
         processingThread = new Thread(() =>
         {
+            int waitMilliseconds = Timeout.Infinite;
             while (!processingTokenSource.IsCancellationRequested)
             {
                 try
                 {
-                    processingEvent.WaitOne();
+                    processingEvent.WaitOne(waitMilliseconds);
                     if (processingTokenSource.IsCancellationRequested) break;
 
-                    ProcessPendingFrames();
+                    waitMilliseconds = ProcessPendingFrames();
                 }
                 catch (Exception ex)
                 {
+                    waitMilliseconds = Timeout.Infinite;
                     BasisDebug.LogErrorOnce($"Microphone processing thread: {ex}", BasisDebug.LogTag.Voice);
                 }
             }
@@ -775,7 +857,12 @@ public static class BasisLocalMicrophoneDriver
         processingTokenSource = null;
     }
 
-    public static void ProcessPendingFrames()
+    /// <summary>
+    /// Processes as many captured frames as the pacer will release, and returns how long
+    /// the caller should wait before calling again — <see cref="Timeout.Infinite"/> when
+    /// the ring is empty and the capture pump will be the next thing to wake it.
+    /// </summary>
+    public static int ProcessPendingFrames()
     {
         while (true)
         {
@@ -783,14 +870,71 @@ public static class BasisLocalMicrophoneDriver
             {
                 DrainStagingIntoRing();
 
+#if UNITY_WEBGL && !UNITY_EDITOR
                 if (!TryDequeueCapturedFrame())
                 {
-                    return;
+                    return Timeout.Infinite;
                 }
+#else
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (!_pacer.TryRelease(now, PendingFrameCount(), PaceFramePeriodTicks(), out long waitTicks))
+                {
+                    return waitTicks > 0 ? PaceWaitMilliseconds(waitTicks) : Timeout.Infinite;
+                }
+
+                if (!TryDequeueCapturedFrame())
+                {
+                    _pacer.Resync(now);
+                    return Timeout.Infinite;
+                }
+#endif
 
                 ProcessCurrentFrame();
             }
         }
+    }
+
+    private static int PendingFrameCount()
+    {
+        lock (ringLock)
+        {
+            if (!MicrophoneIsStarted || microphoneBufferArray == null || processBufferArray == null || bufferLength <= 0)
+            {
+                return 0;
+            }
+
+            int available = GetDataLength(bufferLength, head, written);
+            if (inWarmup)
+            {
+                available -= warmupSamples;
+            }
+            return available > 0 ? available / ProcessFrameSize : 0;
+        }
+    }
+
+    private static long PaceFramePeriodTicks()
+    {
+        int rate = LocalOpusSettings.MicrophoneSampleRate;
+        if (rate <= 0)
+        {
+            rate = 48000;
+        }
+        return System.Diagnostics.Stopwatch.Frequency * ProcessFrameSize / rate;
+    }
+
+    private static int PaceWaitMilliseconds(long ticks)
+    {
+        long frequency = System.Diagnostics.Stopwatch.Frequency;
+        long milliseconds = (ticks * 1000L + frequency - 1L) / frequency;
+        if (milliseconds < 1L)
+        {
+            milliseconds = 1L;
+        }
+        else if (milliseconds > PaceMaxWaitMilliseconds)
+        {
+            milliseconds = PaceMaxWaitMilliseconds;
+        }
+        return (int)milliseconds;
     }
 
     // Downmixes every staged raw chunk into the mono ring, advancing `written`. Runs on
@@ -878,12 +1022,23 @@ public static class BasisLocalMicrophoneDriver
         // Read snapshot ONCE per processing call so settings are consistent for the frame.
         // This assumes SMDMicrophone.Current changes on main thread; the lock makes it coherent with ApplyMicSettings.
         var s = SMDMicrophone.Current;
+        bool scope = BasisMicrophoneWaveform.Enabled;
 
         ApplyUserGain();
+
+        if (scope)
+        {
+            BasisMicrophoneWaveform.MeasureInput(processBufferArray, ProcessFrameSize);
+        }
 
         if (s.UseDenoiser)
         {
             ApplyDeNoise(s);
+
+            if (scope)
+            {
+                BasisMicrophoneWaveform.MeasureDenoised(processBufferArray, ProcessFrameSize);
+            }
         }
 
         if (s.UseNoiseGate)
@@ -900,11 +1055,25 @@ public static class BasisLocalMicrophoneDriver
             _prevAgcAmp = 1f;
         }
 
+        if (scope)
+        {
+            BasisMicrophoneWaveform.MeasurePreLimit(processBufferArray, ProcessFrameSize);
+        }
+
         ApplyLimiter(s);
 
         RollingRMS();
 
-        if (!isPaused && IsTransmitWorthy())
+        BasisVoiceLevel.LocalVoiceRms = isPaused ? 0f : averageRms;
+
+        bool transmit = !isPaused && IsTransmitWorthy();
+
+        if (scope)
+        {
+            CommitScopeFrame(s, transmit);
+        }
+
+        if (transmit)
         {
             OnHasAudio?.Invoke();
             Interlocked.Exchange(ref _scheduleMainHasAudio, 1);
@@ -916,6 +1085,18 @@ public static class BasisLocalMicrophoneDriver
             Interlocked.Exchange(ref _scheduleMainHasSilence, 1);
             Interlocked.Exchange(ref _scheduleMainHasAudio, 0);
         }
+    }
+
+    private static void CommitScopeFrame(SMDMicrophone.MicSettings s, bool transmit)
+    {
+        int flags = 0;
+        if (transmit && !Basis.Scripts.Networking.BasisTalkModeManager.TransmitBlockedLocally) flags |= BasisMicrophoneWaveform.FlagSent;
+        if (isPaused && !MuteBypassed) flags |= BasisMicrophoneWaveform.FlagMuted;
+        if (s.UseDenoiser) flags |= BasisMicrophoneWaveform.FlagDenoiser;
+        if (s.UseNoiseGate) flags |= s.AutoNoiseGate ? BasisMicrophoneWaveform.FlagGate | BasisMicrophoneWaveform.FlagAutoGate : BasisMicrophoneWaveform.FlagGate;
+        if (s.UseAGC) flags |= BasisMicrophoneWaveform.FlagAgc;
+
+        BasisMicrophoneWaveform.CommitFrame(processBufferArray, ProcessFrameSize, _lastGateThreshold, s.UseNoiseGate ? _noiseGateGain : 1f, s.UseAGC ? _agc.GainDb : 0f, flags);
     }
 
     public static void AdjustVolume(SMDMicrophone.MicSettings s)

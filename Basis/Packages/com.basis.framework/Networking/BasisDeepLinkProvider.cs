@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Network.Core;
 using Basis.Scripts.Common;
@@ -24,7 +25,8 @@ namespace Basis.Scripts.Networking
     /// URL format:  <c>scheme://host[:port][?password=xxx]</c>
     ///   Password must be in the query string — URL fragments are stripped by some OSes.
     /// </summary>
-    public static class BasisDeepLinkProvider
+    [AutoStaticsCleanup]
+    public static partial class BasisDeepLinkProvider
     {
         /// <summary>URL scheme registered with the OS. Change before building — not runtime-configurable.</summary>
         public const string DeepLinkScheme = "basisdemo";
@@ -46,21 +48,28 @@ namespace Basis.Scripts.Networking
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         private static void Initialize()
         {
+            Application.deepLinkActivated -= OnDeepLinkActivated;
             Application.deepLinkActivated += OnDeepLinkActivated;
-            Application.quitting += () =>
-            {
-                if (_pendingShow != null)
-                {
-                    BasisNetworkManagement.OnIstanceCreated -= _pendingShow;
-                    _pendingShow = null;
-                }
-            };
+            Application.quitting -= OnQuitting;
+            Application.quitting += OnQuitting;
 #if UNITY_STANDALONE_WIN && !UNITY_EDITOR
             if (SingleInstance && !InitializeSingleInstance()) return;
             RegisterPlatformUrlScheme();
 #elif UNITY_STANDALONE_LINUX && !UNITY_EDITOR
             RegisterPlatformUrlScheme();
 #endif
+        }
+
+        private static void OnQuitting()
+        {
+            Application.quitting -= OnQuitting;
+            Application.deepLinkActivated -= OnDeepLinkActivated;
+            if (_pendingShow != null)
+            {
+                BasisNetworkManagement.OnIstanceCreated -= _pendingShow;
+                _pendingShow = null;
+            }
+            _deepLinkActive = false;
         }
 
         /// <summary>
@@ -117,7 +126,7 @@ namespace Basis.Scripts.Networking
             string addr = entry.Target?.Get(ConnectionTarget.Keys.Address) ?? string.Empty;
             if (string.IsNullOrEmpty(addr)) return string.Empty;
             string portStr = entry.Target?.Get(ConnectionTarget.Keys.Port) ?? string.Empty;
-            ushort port = ushort.TryParse(portStr, out ushort p) ? p : LNLConnectionTargetParser.DefaultPort;
+            ushort port = ushort.TryParse(portStr, out ushort p) ? p : HostPortConnectionTargetParser.DefaultPort;
             return FormatDeepLink(addr, port, !string.IsNullOrEmpty(entry.Password) ? entry.Password : null);
         }
 
@@ -163,7 +172,8 @@ namespace Basis.Scripts.Networking
                     serverLabel,
                     AddressableAssets.Sprites.Network,
                     reopen: () => ShowConfirmation(entry, forceShow: true),
-                    onDismiss: () => { _deepLinkActive = false; });
+                    onDismiss: () => { _deepLinkActive = false; },
+                    category: BasisNotificationCategory.Network);
                 return;
             }
 
@@ -193,12 +203,13 @@ namespace Basis.Scripts.Networking
                             BasisLocalization.Get("menu.servers.deepLink.usernameRequired.title"),
                             BasisLocalization.Get("menu.servers.deepLink.usernameRequired.body"),
                             BasisLocalization.Get("ui.ok"),
-                            _ => { });
+                            _ => { },
+                            category: BasisNotificationCategory.Network);
                         return;
                     }
 
                     _ = ConnectAndUnlock(entry, userName);
-                });
+                }, category: BasisNotificationCategory.Network);
         }
 
         private static async Task ConnectAndUnlock(ServerDirectoryEntry entry, string userName)
@@ -230,7 +241,7 @@ namespace Basis.Scripts.Networking
                 password = ParsePasswordFromQuery(rest.Substring(queryIdx + 1));
             }
 
-            if (!LNLConnectionTargetParser.TryParseConnectionString(
+            if (!HostPortConnectionTargetParser.TryParseConnectionString(
                     connectionPart, out string addr, out ushort port, out _, out _))
                 return false;
 
@@ -385,7 +396,7 @@ namespace Basis.Scripts.Networking
                         BasisDebug.LogWarning("[BasisDeepLink] Pipe read hit buffer limit — URL may be truncated.");
                     string url = System.Text.Encoding.UTF8.GetString(buf, 0, (int)read);
                     Basis.Scripts.Device_Management.BasisDeviceManagement.mainThreadActions
-                        .Enqueue(() => OnDeepLinkActivated(url));
+                        .Enqueue(() => { if (BasisBeeFileDrop.HasBeeExtension(url)) OpenBeeFile(url); else OnDeepLinkActivated(url); });
                 }
 
                 CloseHandle(pipe);
@@ -411,7 +422,7 @@ namespace Basis.Scripts.Networking
                         return arg;
             }
             catch { }
-            return null;
+            return OwnsBeeFiles ? GetCliBeePath() : null;
         }
 
         // ── Registry URL scheme registration ──────────────────────────────────

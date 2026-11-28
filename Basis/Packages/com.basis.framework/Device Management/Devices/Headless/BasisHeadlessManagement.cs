@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Network.Core;
 using Basis.Scripts.Common;
@@ -20,7 +21,8 @@ using UnityEngine.SceneManagement;
 /// Handles scene stripping (textures, probes, UI), config load, and network connect.
 /// </summary>
 #if UNITY_SERVER
-public class BasisHeadlessManagement : BasisBaseTypeManagement
+[AutoStaticsCleanup]
+public partial class BasisHeadlessManagement : BasisBaseTypeManagement
 {
     /// <summary>Injected/created headless eye input.</summary>
     public BasisHeadlessInput BasisHeadlessInput;
@@ -54,6 +56,7 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
     private bool reconnectScheduled;
     private bool configuredAvatarApplied;
     private bool strictMemoryCleanupInProgress;
+    private bool strictMemoryCleanupRearmRequested;
     private bool headlessAudioPolicyKnown;
     private bool headlessAudioOff;
     private bool headlessAudioControlReady;
@@ -537,6 +540,11 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
         BasisDebug.Log(nameof(StartSDK), BasisDebug.LogTag.Device);
     }
 
+    private void Update()
+    {
+        BasisHeadlessMemoryProbe.Tick();
+    }
+
     private void OnDestroy()
     {
         isShuttingDown = true;
@@ -615,6 +623,18 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
             return;
         }
 
+        if (string.IsNullOrWhiteSpace(AvatarFileLocation))
+        {
+            try
+            {
+                await Basis.Scripts.UI.UI_Panels.BasisDataStoreItemKeys.LoadKeys();
+            }
+            catch (Exception ex)
+            {
+                BasisDebug.LogWarning($"Headless avatar selection could not read the item key store: {ex.Message}", BasisDebug.LogTag.Avatar);
+            }
+        }
+
         if (!TryResolveHeadlessAvatarSelection(out string avatarLocation, out byte avatarLoadMode, out string avatarPassword, out string avatarSource))
         {
             configuredAvatarApplied = true;
@@ -656,6 +676,11 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
             return true;
         }
 
+        if (TryResolveStoredKeyHeadlessAvatar(out avatarLocation, out avatarLoadMode, out avatarPassword, out avatarSource))
+        {
+            return true;
+        }
+
         if (TryResolveEmbeddedDefaultHeadlessAvatar(out avatarLocation, out avatarLoadMode, out avatarPassword, out avatarSource))
         {
             return true;
@@ -682,6 +707,43 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
             avatarPassword = AvatarPassword ?? string.Empty;
             avatarSource = "headless override";
             return true;
+        }
+
+        avatarLocation = string.Empty;
+        avatarLoadMode = BasisPlayer.LoadModeLocal;
+        avatarPassword = string.Empty;
+        avatarSource = string.Empty;
+        return false;
+    }
+
+    private static bool TryResolveStoredKeyHeadlessAvatar(out string avatarLocation, out byte avatarLoadMode, out string avatarPassword, out string avatarSource)
+    {
+        var storedKeys = Basis.Scripts.UI.UI_Panels.BasisDataStoreItemKeys.DisplayKeys();
+        if (storedKeys != null)
+        {
+            List<Basis.Scripts.UI.UI_Panels.BasisDataStoreItemKeys.ItemKey> eligibleAvatars = new List<Basis.Scripts.UI.UI_Panels.BasisDataStoreItemKeys.ItemKey>();
+
+            foreach (var item in storedKeys)
+            {
+                if (item == null ||
+                    item.Mode != BundledContentHolder.Mode.Avatar ||
+                    string.IsNullOrWhiteSpace(item.Url))
+                {
+                    continue;
+                }
+
+                eligibleAvatars.Add(item);
+            }
+
+            if (eligibleAvatars.Count > 0)
+            {
+                var selectedAvatar = eligibleAvatars[new System.Random().Next(eligibleAvatars.Count)];
+                avatarLocation = selectedAvatar.Url;
+                avatarLoadMode = ResolveAvatarLoadMode(avatarLocation, BasisPlayer.LoadModeLocal);
+                avatarPassword = selectedAvatar.Pass ?? string.Empty;
+                avatarSource = $"random stored avatar key ({eligibleAvatars.Count} available)";
+                return true;
+            }
         }
 
         avatarLocation = string.Empty;
@@ -803,7 +865,7 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
         healthCheck = null;
     }
 
-    private void AttemptConnect()
+    private async void AttemptConnect()
     {
         if (isShuttingDown || !BasisNetworkManagement.IsInitialized)
         {
@@ -813,10 +875,30 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
         ResetServerHeadlessAudioPolicy();
         reconnectScheduled = false;
         BasisHeadlessRuntimeStatus.MarkConnecting();
-        BasisNetworkManagement.Ip = Ip;
+        string ip = Ip;
+        ushort port = (ushort)Port;
+        if (port == HostPortConnectionTargetParser.DefaultPort && BasisSrvResolver.TryBuildServiceName(ip, BasisSrvResolver.UdpProtocol, out string serviceName))
+        {
+            try
+            {
+                BasisSrvRecord[] records = await BasisSrvResolver.ResolveAsync(serviceName, 1500, CancellationToken.None);
+                if (records.Length > 0)
+                {
+                    BasisDebug.Log($"SRV {ip} -> {records[0].Target}:{records[0].Port}");
+                    ip = records[0].Target;
+                    port = records[0].Port;
+                }
+            }
+            catch (Exception ex)
+            {
+                BasisDebug.LogWarning($"SRV lookup for {ip} failed: {ex.Message}");
+            }
+            if (isShuttingDown || !BasisNetworkManagement.IsInitialized) return;
+        }
+        BasisNetworkManagement.Ip = ip;
         BasisNetworkManagement.Password = Password;
         BasisNetworkManagement.IsHostMode = false;
-        BasisNetworkManagement.Port = (ushort)Port;
+        BasisNetworkManagement.Port = port;
         BasisNetworkManagement.Connect();
         BasisDebug.Log("connecting to default");
         BasisMainMenu.Close();
@@ -824,8 +906,17 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
 
     private void TriggerStrictMemoryCleanup(string reason)
     {
-        if (!StrictMemoryCleanupEnabled || strictMemoryCleanupInProgress || isShuttingDown)
+        if (!StrictMemoryCleanupEnabled || isShuttingDown)
         {
+            return;
+        }
+
+        if (strictMemoryCleanupInProgress)
+        {
+            // A join storm installs avatars faster than one unload pass completes. Dropping these
+            // requests outright would leave whatever loaded during the pass unswept until the next
+            // unrelated trigger, so re-arm instead and run one more pass when this one finishes.
+            strictMemoryCleanupRearmRequested = true;
             return;
         }
 
@@ -855,6 +946,9 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
             }
 
             BasisDebug.Log($"Headless strict memory cleanup starting unload pass for {reason}.", BasisDebug.LogTag.Device);
+            long reservedBefore = UnityEngine.Profiling.Profiler.GetTotalReservedMemoryLong();
+            long heapBefore = GC.GetTotalMemory(false);
+
             AsyncOperation unloadOperation = Resources.UnloadUnusedAssets();
             while (!unloadOperation.isDone)
             {
@@ -865,7 +959,13 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
             GC.WaitForPendingFinalizers();
             GC.Collect();
 
-            BasisDebug.Log($"Headless strict memory cleanup completed after {reason}.", BasisDebug.LogTag.Device);
+            const double ToMb = 1024d * 1024d;
+            BasisDebug.Log(
+                $"Headless strict memory cleanup completed after {reason}: reserved {reservedBefore / ToMb:F1} -> " +
+                $"{UnityEngine.Profiling.Profiler.GetTotalReservedMemoryLong() / ToMb:F1} MB, " +
+                $"managed heap {heapBefore / ToMb:F1} -> {GC.GetTotalMemory(false) / ToMb:F1} MB.",
+                BasisDebug.LogTag.Device);
+            BasisHeadlessMemoryProbe.RequestImmediateSample();
         }
         catch (Exception ex)
         {
@@ -874,6 +974,12 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
         finally
         {
             strictMemoryCleanupInProgress = false;
+        }
+
+        if (strictMemoryCleanupRearmRequested && !isShuttingDown)
+        {
+            strictMemoryCleanupRearmRequested = false;
+            TriggerStrictMemoryCleanup($"{reason} (re-armed)");
         }
     }
 
@@ -885,6 +991,41 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
     public static void StripTextureReferencesFromRoot(GameObject root)
     {
         RemoveMaterialTexturesFromRoot(root);
+    }
+
+    /// <summary>
+    /// Clears texture slots using an already-gathered renderer set. Avatar install has just
+    /// walked the tree for its harvest, so re-walking it here would double the cost of every
+    /// join in a load test.
+    /// </summary>
+    public static void StripTextureReferencesFromRenderers(Renderer[] renderers)
+    {
+        if (renderers == null)
+        {
+            return;
+        }
+
+        HashSet<Material> processedMats = new HashSet<Material>();
+        for (int rendererIndex = 0; rendererIndex < renderers.Length; rendererIndex++)
+        {
+            Renderer renderer = renderers[rendererIndex];
+            if (renderer == null)
+            {
+                continue;
+            }
+
+            Material[] materials = renderer.sharedMaterials;
+            for (int materialIndex = 0; materialIndex < materials.Length; materialIndex++)
+            {
+                Material mat = materials[materialIndex];
+                if (mat == null || !processedMats.Add(mat))
+                {
+                    continue;
+                }
+
+                ShaderUtilSafe.ClearAllKnownTextures(mat);
+            }
+        }
     }
 
     private void OnDisconnectedAfterReboot(DisconnectInfo disconnectInfo)
@@ -1116,12 +1257,12 @@ public class BasisHeadlessManagement : BasisBaseTypeManagement
         return false;
     }
 
-    public static string[] adjectives = { "Swift", "Brave", "Clever", "Fierce", "Nimble", "Silent", "Bold", "Lucky", "Strong", "Mighty", "Sneaky", "Fearless", "Wise", "Vicious", "Daring" };
-    public static string[] nouns = { "Warrior", "Hunter", "Mage", "Rogue", "Paladin", "Shaman", "Knight", "Archer", "Monk", "Druid", "Assassin", "Sorcerer", "Ranger", "Guardian", "Berserker" };
-    public static string[] titles = { "the Swift", "the Bold", "the Silent", "the Brave", "the Fierce", "the Wise", "the Protector", "the Shadow", "the Flame", "the Phantom" };
-    public static string[] animals = { "Wolf", "Tiger", "Eagle", "Dragon", "Lion", "Bear", "Hawk", "Panther", "Raven", "Serpent", "Fox", "Falcon" };
+    [NoAutoStaticsCleanup] public static string[] adjectives = { "Swift", "Brave", "Clever", "Fierce", "Nimble", "Silent", "Bold", "Lucky", "Strong", "Mighty", "Sneaky", "Fearless", "Wise", "Vicious", "Daring" };
+    [NoAutoStaticsCleanup] public static string[] nouns = { "Warrior", "Hunter", "Mage", "Rogue", "Paladin", "Shaman", "Knight", "Archer", "Monk", "Druid", "Assassin", "Sorcerer", "Ranger", "Guardian", "Berserker" };
+    [NoAutoStaticsCleanup] public static string[] titles = { "the Swift", "the Bold", "the Silent", "the Brave", "the Fierce", "the Wise", "the Protector", "the Shadow", "the Flame", "the Phantom" };
+    [NoAutoStaticsCleanup] public static string[] animals = { "Wolf", "Tiger", "Eagle", "Dragon", "Lion", "Bear", "Hawk", "Panther", "Raven", "Serpent", "Fox", "Falcon" };
 
-    public static (string Name, string Hex)[] colors =
+    [NoAutoStaticsCleanup] public static (string Name, string Hex)[] colors =
     {
         ("Red", "#FF0000"),
         ("Blue", "#0000FF"),

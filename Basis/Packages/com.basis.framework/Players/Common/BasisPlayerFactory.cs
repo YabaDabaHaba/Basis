@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Scripts.BasisSdk.Players;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -15,7 +16,8 @@ namespace Basis.Scripts.Player
     /// Call <see cref="Initialize"/> once at startup to load the local/remote player prefabs.
     /// When shutting down or changing scenes, call <see cref="DeInitialize"/> to release Addressables handles.
     /// </remarks>
-    public static class BasisPlayerFactory
+    [AutoStaticsCleanup]
+    public static partial class BasisPlayerFactory
     {
         /// <summary>
         /// Prefab asset for the local player, loaded via Addressables by <see cref="Initialize"/>.
@@ -66,8 +68,18 @@ namespace Basis.Scripts.Player
         /// </remarks>
         public static void DeInitialize()
         {
-            Addressables.Release(LocalHandle);
-            Addressables.Release(TposeController);
+            if (LocalHandle.IsValid())
+            {
+                Addressables.Release(LocalHandle);
+                LocalHandle = default;
+            }
+            if (TposeHandle.IsValid())
+            {
+                Addressables.Release(TposeHandle);
+                TposeHandle = default;
+            }
+            LocalPlayerReadyToSpawn = null;
+            TposeController = null;
         }
 
         /// <summary>
@@ -123,14 +135,16 @@ namespace Basis.Scripts.Player
         public static BasisRemotePlayer CreateRemotePlayer(
             InstantiationParameters InstantiationParameters,
             ClientAvatarChangeMessage AvatarURL,
-            ClientMetaDataMessage PlayerMetaDataMessage)
+            ClientMetaDataMessage PlayerMetaDataMessage,
+            string PreparedSafeDisplayName = null)
         {
             // The remote player is a plain managed object with no dedicated root GameObject.
             // RemoteInitialize creates its own scene-root marker transforms (mouth, nameplate),
             // and the avatar loads as its own scene root — each a distinct Transform.root so
             // the bone jobs spread across worker threads.
             BasisRemotePlayer CreatedRemotePlayer = new BasisRemotePlayer();
-            CreatedRemotePlayer.RemoteInitialize(AvatarURL, PlayerMetaDataMessage);
+            CreatedRemotePlayer.RemoteInitialize(AvatarURL, PlayerMetaDataMessage,
+                PreparedSafeDisplayName: PreparedSafeDisplayName);
             return CreatedRemotePlayer;
         }
     }

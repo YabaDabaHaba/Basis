@@ -1,5 +1,6 @@
 #ifndef UNIVERSAL_FALLBACK_2D_INCLUDED
 #define UNIVERSAL_FALLBACK_2D_INCLUDED
+#include "Packages/com.unity.render-pipelines.universal/Shaders/Utils/AlphaBlend.hlsl"
 
 struct Attributes
 {
@@ -13,6 +14,7 @@ struct Varyings
     float2 uv        : TEXCOORD0;
     float4 vertex : SV_POSITION;
     UNITY_VERTEX_INPUT_INSTANCE_ID
+    UNITY_VERTEX_OUTPUT_STEREO
 };
 
 Varyings vert(Attributes input)
@@ -21,6 +23,7 @@ Varyings vert(Attributes input)
 
     UNITY_SETUP_INSTANCE_ID(input);
     UNITY_TRANSFER_INSTANCE_ID(input, output);
+    UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
 
     VertexPositionInputs vertexInput = GetVertexPositionInputs(input.positionOS.xyz);
     output.vertex = vertexInput.positionCS;
@@ -32,15 +35,15 @@ Varyings vert(Attributes input)
 half4 frag(Varyings input) : SV_Target
 {
     UNITY_SETUP_INSTANCE_ID(input);
+    UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
     half2 uv = input.uv;
-    half4 texColor = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, uv);
+    half4 texColor = SampleBaseMap(uv);
     half3 color = texColor.rgb * _BaseColor.rgb;
     half alpha = texColor.a * _BaseColor.a;
     AlphaDiscard(alpha, _Cutoff);
+    if (UseAlphaPremultiply())
+        color = ApplyAlphaPremultiply(color, alpha);
 
-#ifdef _ALPHAPREMULTIPLY_ON
-    color *= alpha;
-#endif
     return half4(color, alpha);
 }
 

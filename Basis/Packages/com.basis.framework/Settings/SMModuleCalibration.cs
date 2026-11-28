@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Device_Management;
@@ -7,22 +8,16 @@ using System.Collections.Generic;
 using UnityEngine;
 using Basis.IK;
 
-public class SMModuleCalibration : BasisSettingsBase
+[AutoStaticsCleanup]
+public partial class SMModuleCalibration : BasisSettingsBase
 {
     public static BasisSelectedHeightMode HeightMode = BasisSelectedHeightMode.Auto;
-    public static BasisIKLockMode CurrentIKLockMode = BasisIKLockMode.LockHead;
     public static bool ApplyCustomScale = false;
     public static float SelectedScale = 1.6f;
     public static float SelectedEyeHeight = 1.61f;
 
-    /// <summary>
-    /// Per-sphere calibration scale multipliers. Default is 1.0 for each role.
-    /// </summary>
     public static readonly Dictionary<BasisBoneTrackedRole, float> SphereScaleMultipliers = new Dictionary<BasisBoneTrackedRole, float>();
 
-    /// <summary>
-    /// Returns the user-configured sphere scale multiplier for a given role (defaults to 1.0).
-    /// </summary>
     public static float GetSphereScale(BasisBoneTrackedRole role)
     {
         if (SphereScaleMultipliers.TryGetValue(role, out float scale))
@@ -40,15 +35,13 @@ public class SMModuleCalibration : BasisSettingsBase
 
     // --- Canonical setting keys (from defaults) ---
     private static string K_IK_MODE => BasisSettingsDefaults.IKMode.BindingKey;                    // "ikmode"
-    private static string K_IK_LOCK_MODE => BasisSettingsDefaults.IKLockMode.BindingKey;          // "iklockmode"
     private static string K_SELECTED_HEIGHT => BasisSettingsDefaults.SelectedHeight.BindingKey;    // "selectedheight"
     private static string K_CUSTOM_SCALE => BasisSettingsDefaults.CustomScale.BindingKey;         // "custom scale"
     private static string K_SELECTED_SCALE => BasisSettingsDefaults.SelectedScale.BindingKey;     // "selected scale"
     private static string K_REALWORLD_EYE_HEIGHT => BasisSettingsDefaults.realworldeyeheight.BindingKey; // "real world eye height"
-    private static string K_ENABLE_ARM_TO_HEIGHT_BLEND => BasisSettingsDefaults.EnableArmToHeightBlend.BindingKey; // "enablearmtoheightblend"
-    private static string K_ARM_TO_HEIGHT_BLEND => BasisSettingsDefaults.ArmToHeightBlend.BindingKey;              // "armtoheightblend"
     private static string K_FBIK_BODY_FIT => BasisSettingsDefaults.FBIKBodyFit.BindingKey;                         // "fbikbodyfit"
     private static string K_FBIK_BODY_FIT_MAX_DEVIATION => BasisSettingsDefaults.FBIKBodyFitMaxDeviation.BindingKey; // "fbikbodyfitmaxdeviation"
+    private static string K_ARM_SPAN_ESTIMATE_RATIO => BasisSettingsDefaults.ArmRatio.BindingKey;       // "armratio"
 
     // One Euro globals
     private static string K_FBIK_MINCUTOFF => BasisSettingsDefaults.FBIKMinCutoff.BindingKey;                 // "fbikmincutoff"
@@ -157,12 +150,8 @@ public class SMModuleCalibration : BasisSettingsBase
     private static string K_FBIK_HAND_RADIUS => BasisSettingsDefaults.FBIKHandRadius.BindingKey;
     private static string K_FBIK_HAND_SKIN => BasisSettingsDefaults.FBIKHandSkin.BindingKey;
     private static string K_FBIK_SHOULDER_SOLVE => BasisSettingsDefaults.FBIKShoulderSolveEnabled.BindingKey;
-    private static string K_FBIK_SHOULDER_SHRUG => BasisSettingsDefaults.FBIKShoulderShrug.BindingKey;
-    private static string K_FBIK_SHOULDER_RETRACTION => BasisSettingsDefaults.FBIKShoulderRetraction.BindingKey;
     private static string K_FBIK_SHOULDER_ELEVATION => BasisSettingsDefaults.FBIKShoulderElevation.BindingKey;
     private static string K_FBIK_SHOULDER_PROTRACTION => BasisSettingsDefaults.FBIKShoulderProtraction.BindingKey;
-    private static string K_FBIK_MAX_BEND_DEG => BasisSettingsDefaults.FBIKMaxBendDeg.BindingKey;
-    private static string K_FBIK_MAX_CHEST_DELTA => BasisSettingsDefaults.FBIKMaxChestDelta.BindingKey;
 
     // Calibration sphere scale keys
     private static string K_CALIB_HIPS => BasisSettingsDefaults.CalibSphereScaleHips.BindingKey;
@@ -223,10 +212,15 @@ public class SMModuleCalibration : BasisSettingsBase
                             HeightMode = BasisDeviceManagement.IsUserInDesktop() ? BasisSelectedHeightMode.EyeHeight : BasisSelectedHeightMode.ArmSpan;
                             break;
 
+                        case "best fit":
+                            BasisDebug.Log($"Height Mode Set To {optionValue}");
+                            HeightMode = BasisDeviceManagement.IsUserInDesktop() ? BasisSelectedHeightMode.EyeHeight : BasisSelectedHeightMode.BestFit;
+                            break;
+
                         case "auto":
                             BasisDebug.Log($"Height Mode Set To {optionValue}");
-                            // Stored as Auto; BasisHeightDriver.ResolveHeightMode picks the concrete
-                            // metric pair per avatar (and forces EyeHeight on desktop).
+                            // Stored as Auto; BasisHeightDriver.ResolveHeightMode picks ArmSpan without
+                            // hips/leg trackers, EyeHeight with them, and EyeHeight on desktop.
                             HeightMode = BasisSelectedHeightMode.Auto;
                             break;
                     }
@@ -234,26 +228,6 @@ public class SMModuleCalibration : BasisSettingsBase
                     if (HeightMode != old) _dirty = true;
                     break;
                 }
-
-            case var s when s == K_IK_LOCK_MODE:
-                {
-                    switch (optionValue)
-                    {
-                        case "lock hips":
-                            CurrentIKLockMode = BasisIKLockMode.LockHips;
-                            break;
-                        case "lock head":
-                            CurrentIKLockMode = BasisIKLockMode.LockHead;
-                            break;
-                        case "lock both":
-                            CurrentIKLockMode = BasisIKLockMode.LockBoth;
-                            break;
-                    }
-                    ApplyIKLockMode();
-                    BasisDebug.Log($"IK Lock Mode Set To {CurrentIKLockMode}");
-                    break;
-                }
-
             case var s when s == K_SELECTED_HEIGHT:
                 // (Your original code intentionally did nothing here)
                 break;
@@ -306,20 +280,22 @@ public class SMModuleCalibration : BasisSettingsBase
                     break;
                 }
 
-            case var s when s == K_ENABLE_ARM_TO_HEIGHT_BLEND:
-                // Toggling the arm-to-height ratio swaps the scaling metric pair: re-apply height/scale
-                // now so DeviceScale picks up the new denominator. Applied directly (not via the _dirty
-                // path, which only re-applies on height-mode/scale/custom-scale changes).
-                BasisHeightDriver.ApplyScaleAndHeight();
-                break;
-
-            case var s when s == K_ARM_TO_HEIGHT_BLEND:
-                BasisHeightDriver.ApplyScaleAndHeight();
-                break;
-
             case var s when s == K_FBIK_BODY_FIT:
-            case var s2 when s2 == K_FBIK_BODY_FIT_MAX_DEVIATION:
-                BasisLocalPlayer.Instance?.LocalRigDriver?.RefreshBodyFit();
+                if (_lastBodyFit != null && optionValue == _lastBodyFit) break;
+                _pendingBodyFit = optionValue;
+                _bodyFitPending = true;
+                break;
+
+            case var s when s == K_FBIK_BODY_FIT_MAX_DEVIATION:
+                if (_lastBodyFitDeviation != null && optionValue == _lastBodyFitDeviation) break;
+                _pendingBodyFitDeviation = optionValue;
+                _bodyFitPending = true;
+                break;
+
+            case var s when s == K_ARM_SPAN_ESTIMATE_RATIO:
+                if (_lastArmRatio != null && optionValue == _lastArmRatio) break;
+                _pendingArmRatio = optionValue;
+                _armRatioPending = true;
                 break;
 
             // ---------- GLOBAL ONE EURO PARAMS ----------
@@ -344,262 +320,262 @@ public class SMModuleCalibration : BasisSettingsBase
                 break;
 
             case var s when s == K_FBIK_SMOOTHING_STRENGTH:
-                if (SliderReadOption(optionValue, out var f5)) BasisLocalRigDriver.SmoothingStrength = Mathf.Max(1f, f5);
+                if (SliderReadOption(optionValue, out var f5)) BasisLocalRigDriver.SmoothingStrength = Mathf.Max(0f, f5);
                 break;
 
             // ---------- HIPS ----------
             case var s when s == K_HIPS_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var b0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_Hips] = b0;
+                if (bool.TryParse(optionValue, out var b0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sHips] = b0;
                 break;
 
             case var s when s == K_HIPS_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var b1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_Hips] = b1;
+                if (bool.TryParse(optionValue, out var b1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sHips] = b1;
                 break;
 
             case var s when s == K_HIPS_EURO_POS:
-                if (bool.TryParse(optionValue, out var b2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_Hips] = b2;
+                if (bool.TryParse(optionValue, out var b2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sHips] = b2;
                 break;
 
             case var s when s == K_HIPS_EURO_ROT:
-                if (bool.TryParse(optionValue, out var b3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_Hips] = b3;
+                if (bool.TryParse(optionValue, out var b3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sHips] = b3;
                 break;
 
             // ---------- HEAD ----------
             case var s when s == K_HEAD_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var bh0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_Head] = bh0;
+                if (bool.TryParse(optionValue, out var bh0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sHead] = bh0;
                 break;
 
             case var s when s == K_HEAD_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var bh1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_Head] = bh1;
+                if (bool.TryParse(optionValue, out var bh1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sHead] = bh1;
                 break;
 
             case var s when s == K_HEAD_EURO_POS:
-                if (bool.TryParse(optionValue, out var bh2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_Head] = bh2;
+                if (bool.TryParse(optionValue, out var bh2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sHead] = bh2;
                 break;
 
             case var s when s == K_HEAD_EURO_ROT:
-                if (bool.TryParse(optionValue, out var bh3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_Head] = bh3;
+                if (bool.TryParse(optionValue, out var bh3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sHead] = bh3;
                 break;
 
             // ---------- LEFT FOOT ----------
             case var s when s == K_LF_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var blf0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_LeftFoot] = blf0;
+                if (bool.TryParse(optionValue, out var blf0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sLeftFoot] = blf0;
                 break;
 
             case var s when s == K_LF_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var blf1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_LeftFoot] = blf1;
+                if (bool.TryParse(optionValue, out var blf1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sLeftFoot] = blf1;
                 break;
 
             case var s when s == K_LF_EURO_POS:
-                if (bool.TryParse(optionValue, out var blf2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_LeftFoot] = blf2;
+                if (bool.TryParse(optionValue, out var blf2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sLeftFoot] = blf2;
                 break;
 
             case var s when s == K_LF_EURO_ROT:
-                if (bool.TryParse(optionValue, out var blf3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_LeftFoot] = blf3;
+                if (bool.TryParse(optionValue, out var blf3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sLeftFoot] = blf3;
                 break;
 
             // ---------- RIGHT FOOT ----------
             case var s when s == K_RF_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var brf0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_RightFoot] = brf0;
+                if (bool.TryParse(optionValue, out var brf0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sRightFoot] = brf0;
                 break;
 
             case var s when s == K_RF_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var brf1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_RightFoot] = brf1;
+                if (bool.TryParse(optionValue, out var brf1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sRightFoot] = brf1;
                 break;
 
             case var s when s == K_RF_EURO_POS:
-                if (bool.TryParse(optionValue, out var brf2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_RightFoot] = brf2;
+                if (bool.TryParse(optionValue, out var brf2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sRightFoot] = brf2;
                 break;
 
             case var s when s == K_RF_EURO_ROT:
-                if (bool.TryParse(optionValue, out var brf3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_RightFoot] = brf3;
+                if (bool.TryParse(optionValue, out var brf3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sRightFoot] = brf3;
                 break;
 
             // ---------- CHEST ----------
             case var s when s == K_CHEST_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var bc0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_Chest] = bc0;
+                if (bool.TryParse(optionValue, out var bc0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sChest] = bc0;
                 break;
 
             case var s when s == K_CHEST_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var bc1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_Chest] = bc1;
+                if (bool.TryParse(optionValue, out var bc1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sChest] = bc1;
                 break;
 
             case var s when s == K_CHEST_EURO_POS:
-                if (bool.TryParse(optionValue, out var bc2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_Chest] = bc2;
+                if (bool.TryParse(optionValue, out var bc2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sChest] = bc2;
                 break;
 
             case var s when s == K_CHEST_EURO_ROT:
-                if (bool.TryParse(optionValue, out var bc3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_Chest] = bc3;
+                if (bool.TryParse(optionValue, out var bc3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sChest] = bc3;
                 break;
 
             // ---------- LEFT LOWER LEG ----------
             case var s when s == K_LLL_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var blll0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_LeftLowerLeg] = blll0;
+                if (bool.TryParse(optionValue, out var blll0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sLeftLowerLeg] = blll0;
                 break;
 
             case var s when s == K_LLL_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var blll1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_LeftLowerLeg] = blll1;
+                if (bool.TryParse(optionValue, out var blll1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sLeftLowerLeg] = blll1;
                 break;
 
             case var s when s == K_LLL_EURO_POS:
-                if (bool.TryParse(optionValue, out var blll2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_LeftLowerLeg] = blll2;
+                if (bool.TryParse(optionValue, out var blll2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sLeftLowerLeg] = blll2;
                 break;
 
             case var s when s == K_LLL_EURO_ROT:
-                if (bool.TryParse(optionValue, out var blll3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_LeftLowerLeg] = blll3;
+                if (bool.TryParse(optionValue, out var blll3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sLeftLowerLeg] = blll3;
                 break;
 
             // ---------- RIGHT LOWER LEG ----------
             case var s when s == K_RLL_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var brll0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_RightLowerLeg] = brll0;
+                if (bool.TryParse(optionValue, out var brll0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sRightLowerLeg] = brll0;
                 break;
 
             case var s when s == K_RLL_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var brll1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_RightLowerLeg] = brll1;
+                if (bool.TryParse(optionValue, out var brll1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sRightLowerLeg] = brll1;
                 break;
 
             case var s when s == K_RLL_EURO_POS:
-                if (bool.TryParse(optionValue, out var brll2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_RightLowerLeg] = brll2;
+                if (bool.TryParse(optionValue, out var brll2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sRightLowerLeg] = brll2;
                 break;
 
             case var s when s == K_RLL_EURO_ROT:
-                if (bool.TryParse(optionValue, out var brll3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_RightLowerLeg] = brll3;
+                if (bool.TryParse(optionValue, out var brll3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sRightLowerLeg] = brll3;
                 break;
 
             // ---------- LEFT HAND ----------
             case var s when s == K_LH_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var blh0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_LeftHand] = blh0;
+                if (bool.TryParse(optionValue, out var blh0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sLeftHand] = blh0;
                 break;
 
             case var s when s == K_LH_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var blh1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_LeftHand] = blh1;
+                if (bool.TryParse(optionValue, out var blh1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sLeftHand] = blh1;
                 break;
 
             case var s when s == K_LH_EURO_POS:
-                if (bool.TryParse(optionValue, out var blh2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_LeftHand] = blh2;
+                if (bool.TryParse(optionValue, out var blh2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sLeftHand] = blh2;
                 break;
 
             case var s when s == K_LH_EURO_ROT:
-                if (bool.TryParse(optionValue, out var blh3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_LeftHand] = blh3;
+                if (bool.TryParse(optionValue, out var blh3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sLeftHand] = blh3;
                 break;
 
             // ---------- RIGHT HAND ----------
             case var s when s == K_RH_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var brh0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_RightHand] = brh0;
+                if (bool.TryParse(optionValue, out var brh0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sRightHand] = brh0;
                 break;
 
             case var s when s == K_RH_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var brh1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_RightHand] = brh1;
+                if (bool.TryParse(optionValue, out var brh1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sRightHand] = brh1;
                 break;
 
             case var s when s == K_RH_EURO_POS:
-                if (bool.TryParse(optionValue, out var brh2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_RightHand] = brh2;
+                if (bool.TryParse(optionValue, out var brh2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sRightHand] = brh2;
                 break;
 
             case var s when s == K_RH_EURO_ROT:
-                if (bool.TryParse(optionValue, out var brh3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_RightHand] = brh3;
+                if (bool.TryParse(optionValue, out var brh3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sRightHand] = brh3;
                 break;
 
             // ---------- LEFT LOWER ARM ----------
             case var s when s == K_LLA_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var blla0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_LeftLowerArm] = blla0;
+                if (bool.TryParse(optionValue, out var blla0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sLeftLowerArm] = blla0;
                 break;
 
             case var s when s == K_LLA_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var blla1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_LeftLowerArm] = blla1;
+                if (bool.TryParse(optionValue, out var blla1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sLeftLowerArm] = blla1;
                 break;
 
             case var s when s == K_LLA_EURO_POS:
-                if (bool.TryParse(optionValue, out var blla2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_LeftLowerArm] = blla2;
+                if (bool.TryParse(optionValue, out var blla2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sLeftLowerArm] = blla2;
                 break;
 
             case var s when s == K_LLA_EURO_ROT:
-                if (bool.TryParse(optionValue, out var blla3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_LeftLowerArm] = blla3;
+                if (bool.TryParse(optionValue, out var blla3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sLeftLowerArm] = blla3;
                 break;
 
             // ---------- RIGHT LOWER ARM ----------
             case var s when s == K_RLA_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var brla0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_RightLowerArm] = brla0;
+                if (bool.TryParse(optionValue, out var brla0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sRightLowerArm] = brla0;
                 break;
 
             case var s when s == K_RLA_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var brla1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_RightLowerArm] = brla1;
+                if (bool.TryParse(optionValue, out var brla1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sRightLowerArm] = brla1;
                 break;
 
             case var s when s == K_RLA_EURO_POS:
-                if (bool.TryParse(optionValue, out var brla2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_RightLowerArm] = brla2;
+                if (bool.TryParse(optionValue, out var brla2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sRightLowerArm] = brla2;
                 break;
 
             case var s when s == K_RLA_EURO_ROT:
-                if (bool.TryParse(optionValue, out var brla3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_RightLowerArm] = brla3;
+                if (bool.TryParse(optionValue, out var brla3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sRightLowerArm] = brla3;
                 break;
 
             // ---------- LEFT TOE ----------
             case var s when s == K_LT_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var blt0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_LeftToe] = blt0;
+                if (bool.TryParse(optionValue, out var blt0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sLeftToe] = blt0;
                 break;
 
             case var s when s == K_LT_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var blt1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_LeftToe] = blt1;
+                if (bool.TryParse(optionValue, out var blt1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sLeftToe] = blt1;
                 break;
 
             case var s when s == K_LT_EURO_POS:
-                if (bool.TryParse(optionValue, out var blt2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_LeftToe] = blt2;
+                if (bool.TryParse(optionValue, out var blt2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sLeftToe] = blt2;
                 break;
 
             case var s when s == K_LT_EURO_ROT:
-                if (bool.TryParse(optionValue, out var blt3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_LeftToe] = blt3;
+                if (bool.TryParse(optionValue, out var blt3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sLeftToe] = blt3;
                 break;
 
             // ---------- RIGHT TOE ----------
             case var s when s == K_RT_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var brt0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_RightToe] = brt0;
+                if (bool.TryParse(optionValue, out var brt0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sRightToe] = brt0;
                 break;
 
             case var s when s == K_RT_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var brt1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_RightToe] = brt1;
+                if (bool.TryParse(optionValue, out var brt1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sRightToe] = brt1;
                 break;
 
             case var s when s == K_RT_EURO_POS:
-                if (bool.TryParse(optionValue, out var brt2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_RightToe] = brt2;
+                if (bool.TryParse(optionValue, out var brt2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sRightToe] = brt2;
                 break;
 
             case var s when s == K_RT_EURO_ROT:
-                if (bool.TryParse(optionValue, out var brt3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_RightToe] = brt3;
+                if (bool.TryParse(optionValue, out var brt3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sRightToe] = brt3;
                 break;
 
             // ---------- LEFT SHOULDER ----------
             case var s when s == K_LS_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var bls0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_LeftShoulder] = bls0;
+                if (bool.TryParse(optionValue, out var bls0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sLeftShoulder] = bls0;
                 break;
 
             case var s when s == K_LS_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var bls1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_LeftShoulder] = bls1;
+                if (bool.TryParse(optionValue, out var bls1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sLeftShoulder] = bls1;
                 break;
 
             case var s when s == K_LS_EURO_POS:
-                if (bool.TryParse(optionValue, out var bls2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_LeftShoulder] = bls2;
+                if (bool.TryParse(optionValue, out var bls2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sLeftShoulder] = bls2;
                 break;
 
             case var s when s == K_LS_EURO_ROT:
-                if (bool.TryParse(optionValue, out var bls3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_LeftShoulder] = bls3;
+                if (bool.TryParse(optionValue, out var bls3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sLeftShoulder] = bls3;
                 break;
 
             // ---------- RIGHT SHOULDER ----------
             case var s when s == K_RS_SMOOTH_POS:
-                if (bool.TryParse(optionValue, out var brs0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.S_RightShoulder] = brs0;
+                if (bool.TryParse(optionValue, out var brs0)) BasisLocalRigDriver.SmoothPos[BasisLocalRigDriver.sRightShoulder] = brs0;
                 break;
 
             case var s when s == K_RS_SMOOTH_ROT:
-                if (bool.TryParse(optionValue, out var brs1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.S_RightShoulder] = brs1;
+                if (bool.TryParse(optionValue, out var brs1)) BasisLocalRigDriver.SmoothRot[BasisLocalRigDriver.sRightShoulder] = brs1;
                 break;
 
             case var s when s == K_RS_EURO_POS:
-                if (bool.TryParse(optionValue, out var brs2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.S_RightShoulder] = brs2;
+                if (bool.TryParse(optionValue, out var brs2)) BasisLocalRigDriver.EuroPos[BasisLocalRigDriver.sRightShoulder] = brs2;
                 break;
 
             case var s when s == K_RS_EURO_ROT:
-                if (bool.TryParse(optionValue, out var brs3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.S_RightShoulder] = brs3;
+                if (bool.TryParse(optionValue, out var brs3)) BasisLocalRigDriver.EuroRot[BasisLocalRigDriver.sRightShoulder] = brs3;
                 break;
 
             // ---------- IK COLLIDER & TUNING ----------
@@ -635,28 +611,12 @@ public class SMModuleCalibration : BasisSettingsBase
                 if (bool.TryParse(optionValue, out var ssVal)) ApplyIKDataBool((ref BasisEerieMovement d) => d.shoulderSolveEnabled = ssVal);
                 break;
 
-            case var s when s == K_FBIK_SHOULDER_SHRUG:
-                if (bool.TryParse(optionValue, out var shrugVal)) ApplyIKDataBool((ref BasisEerieMovement d) => d.shoulderShrugEnabled = shrugVal);
-                break;
-
-            case var s when s == K_FBIK_SHOULDER_RETRACTION:
-             //   if (bool.TryParse(optionValue, out var retractVal)) ApplyIKDataBool((ref BasisEerieMovement d) => d.shoulderRetractionEnabled = retractVal);
-                break;
-
             case var s when s == K_FBIK_SHOULDER_ELEVATION:
                 if (SliderReadOption(optionValue, out var seVal)) ApplyIKDataFloat((ref BasisEerieMovement d) => d.shoulderElevationFactor = seVal);
                 break;
 
             case var s when s == K_FBIK_SHOULDER_PROTRACTION:
                 if (SliderReadOption(optionValue, out var spVal)) ApplyIKDataFloat((ref BasisEerieMovement d) => d.shoulderProtractionFactor = spVal);
-                break;
-
-            case var s when s == K_FBIK_MAX_BEND_DEG:
-                if (SliderReadOption(optionValue, out var mbVal)) ApplyIKDataFloat((ref BasisEerieMovement d) => d.maxBendDeg = mbVal);
-                break;
-
-            case var s when s == K_FBIK_MAX_CHEST_DELTA:
-                if (SliderReadOption(optionValue, out var mcdVal)) ApplyIKDataFloat((ref BasisEerieMovement d) => d.maxChestDeltaDeg = mcdVal);
                 break;
 
             // ---------- CALIBRATION SPHERE SCALE ----------
@@ -673,10 +633,29 @@ public class SMModuleCalibration : BasisSettingsBase
         }
     }
 
+    private static bool _bodyFitPending, _armRatioPending;
+    private static string _lastBodyFit, _lastBodyFitDeviation, _lastArmRatio, _pendingBodyFit, _pendingBodyFitDeviation, _pendingArmRatio;
+
     public override void ChangedSettings()
     {
+        bool bodyFit = _bodyFitPending, armRatio = _armRatioPending;
+        _bodyFitPending = false;
+        _armRatioPending = false;
+        if (BasisLocalPlayer.Instance != null && BasisLocalPlayer.PlayerReady)
+        {
+            if (_pendingBodyFit != null) _lastBodyFit = _pendingBodyFit;
+            if (_pendingBodyFitDeviation != null) _lastBodyFitDeviation = _pendingBodyFitDeviation;
+            if (_pendingArmRatio != null) _lastArmRatio = _pendingArmRatio;
+        }
+        if (ApplyHeightSettings()) return;
+        if (bodyFit) BasisHeightDriver.ApplyScaleAndHeight();
+        else if (armRatio) BasisHeightDriver.OnArmSpanRatioChanged();
+    }
+
+    private static bool ApplyHeightSettings()
+    {
         if (!_dirty && _hasApplied)
-            return;
+            return false;
 
         bool sameAsLast =
             _hasApplied &&
@@ -687,12 +666,15 @@ public class SMModuleCalibration : BasisSettingsBase
         if (sameAsLast)
         {
             _dirty = false;
-            return;
+            return false;
         }
 
-        if (ApplyCustomScale || (!ApplyCustomScale && _lastApplyCustomScale == true))
+        bool modeChanged = _hasApplied && _lastHeightMode != HeightMode;
+        bool applied = false;
+        if ((ApplyCustomScale || _lastApplyCustomScale || modeChanged) && BasisLocalPlayer.Instance != null && BasisLocalPlayer.PlayerReady)
         {
             BasisHeightDriver.ApplyScaleAndHeight();
+            applied = true;
         }
 
         _hasApplied = true;
@@ -706,18 +688,7 @@ public class SMModuleCalibration : BasisSettingsBase
             $"Applied height settings. HeightMode {HeightMode} " +
             $"SelectedScale {SelectedScale}, ApplyCustomScale {ApplyCustomScale}"
         );
-    }
-
-    private static void ApplyIKLockMode()
-    {
-        if (BasisLocalPlayer.Instance == null || BasisLocalPlayer.Instance.LocalRigDriver == null)
-            return;
-
-        var rig = BasisLocalPlayer.Instance.LocalRigDriver;
-        if (!rig.IKDataReady)
-            return;
-
-        rig.IKJob.ikLockMode = CurrentIKLockMode;
+        return applied;
     }
 
     private delegate void IKDataAction(ref BasisEerieMovement data);

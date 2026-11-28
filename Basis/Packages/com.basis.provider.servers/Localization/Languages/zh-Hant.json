@@ -4,20 +4,20 @@
   "entries": [
     {
       "key": "menu.servers.username",
-      "value": "用户名"
+      "value": "使用者名稱"
     },
     { "key": "menu.servers.username.hint", "value": "輸入使用者名稱以連線" },
     {
       "key": "menu.servers.connect",
-      "value": "连接"
+      "value": "連接"
     },
     {
       "key": "menu.servers.reconnect",
-      "value": "重新连接"
+      "value": "重新連接"
     },
     {
       "key": "menu.servers.host",
-      "value": "主机"
+      "value": "本機自架"
     },
     {
       "key": "menu.servers.ipAddress",
@@ -29,23 +29,23 @@
     },
     {
       "key": "menu.servers.password",
-      "value": "密码"
+      "value": "密碼"
     },
     {
       "key": "menu.servers.hostMode",
-      "value": "主机模式"
+      "value": "主機模式"
     },
     {
       "key": "menu.servers.hostMode.description",
-      "value": "运行本地服务器并连接到它。"
+      "value": "執行本機伺服器並連線至該伺服器。"
     },
     {
       "key": "menu.servers.autoConnect",
-      "value": "自动连接"
+      "value": "自動重新加入"
     },
     {
       "key": "menu.servers.autoConnect.description",
-      "value": "启动时自动连接到上次的服务器。"
+      "value": "Basis 啟動時自動重新加入你上次的伺服器。"
     },
     {
       "key": "menu.servers.list.empty",
@@ -112,6 +112,10 @@
       "value": "★ {0}"
     },
     {
+      "key": "menu.servers.list.sourceBadge",
+      "value": "{0} ({1})"
+    },
+    {
       "key": "menu.servers.list.share",
       "value": "分享"
     },
@@ -146,6 +150,90 @@
     {
       "key": "menu.servers.usernamePrompt.body",
       "value": "選擇其他玩家會看到的名稱，然後按「連接」。"
+    },
+    {
+      "key": "menu.servers.passwordPrompt.title",
+      "value": "加入 {0}"
+    },
+    {
+      "key": "menu.servers.passwordPrompt.body",
+      "value": "密碼遭拒絕。請輸入伺服器密碼。"
+    },
+    {
+      "key": "menu.servers.search.byNameOrAddress",
+      "value": "依伺服器名稱或位址篩選。"
+    },
+    {
+      "key": "menu.servers.sortMode",
+      "value": "排序方式"
+    },
+    {
+      "key": "menu.servers.sortMode.description",
+      "value": "★ 預設伺服器一律排在最前。"
+    },
+    {
+      "key": "menu.servers.sortMode.default",
+      "value": "預設"
+    },
+    {
+      "key": "menu.servers.sortMode.default.tooltip",
+      "value": "保留已儲存的順序，你的主機伺服器排在最後。"
+    },
+    {
+      "key": "menu.servers.sortMode.name",
+      "value": "名稱"
+    },
+    {
+      "key": "menu.servers.sortMode.name.tooltip",
+      "value": "依伺服器名稱的字母順序排列清單。"
+    },
+    {
+      "key": "menu.servers.sortMode.ping",
+      "value": "Ping"
+    },
+    {
+      "key": "menu.servers.sortMode.ping.tooltip",
+      "value": "依回應時間排列清單，最快的排在最前。"
+    },
+    {
+      "key": "menu.servers.sortMode.players",
+      "value": "玩家"
+    },
+    {
+      "key": "menu.servers.sortMode.players.tooltip",
+      "value": "依線上玩家數量排列清單，人數最多的排在最前。"
+    },
+    {
+      "key": "menu.servers.header",
+      "value": "伺服器（{0}）"
+    },
+    {
+      "key": "menu.servers.header.filtered",
+      "value": "伺服器（{0}/{1}）"
+    },
+    {
+      "key": "menu.servers.header.description",
+      "value": "在下方連線至伺服器，或新增你自己的伺服器。"
+    },
+    {
+      "key": "menu.servers.list.noMatches",
+      "value": "沒有伺服器符合你的搜尋。"
+    },
+    {
+      "key": "menu.servers.list.connected",
+      "value": "已連線"
+    },
+    {
+      "key": "menu.servers.list.server",
+      "value": "伺服器"
+    },
+    {
+      "key": "menu.servers.list.share.needsConnection",
+      "value": "連線至伺服器後才能分享它。"
+    },
+    {
+      "key": "menu.servers.list.remove.protected",
+      "value": "此伺服器無法移除。"
     },
     {
       "key": "menu.servers.hostMotd",
@@ -198,6 +286,17 @@
     {
       "key": "menu.servers.hostThirdPersonDisabled",
       "value": "停用第三人稱"
-    }
+    },
+    {
+      "key": "menu.servers.portInvalid",
+      "value": "連接埠必須介於 1-65535 之間"
+    },
+    { "key": "menu.servers.list.portal", "value": "放置傳送門" },
+    { "key": "menu.servers.list.portalLifetime", "value": "傳送門持續時間" },
+    { "key": "menu.servers.list.portalLifetime.timed", "value": "60 秒" },
+    { "key": "menu.servers.list.portalLifetime.persistent", "value": "永久" },
+    { "key": "menu.servers.list.portalStyle", "value": "傳送門樣式" },
+    { "key": "menu.servers.list.portalStyle.orb", "value": "球體" },
+    { "key": "menu.servers.list.portalStyle.rift", "value": "次元裂隙" }
   ]
 }

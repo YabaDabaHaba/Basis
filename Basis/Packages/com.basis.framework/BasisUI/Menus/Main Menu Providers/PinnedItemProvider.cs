@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -5,23 +6,45 @@ using Basis.Scripts.UI.UI_Panels;
 
 namespace Basis.BasisUI
 {
-    public class PinnedItemProvider : BasisMenuActionProvider<BasisMainMenu>
+    [AutoStaticsCleanup]
+    public partial class PinnedItemProvider : BasisMenuActionProvider<BasisMainMenu>
     {
         private BasisDataStoreItemKeys.ItemKey _key;
-        private readonly string _title;
+        private readonly CachedMetaData.CachedContent _meta;
         private readonly string _iconAddress;
 
         public PinnedItemProvider(BasisDataStoreItemKeys.ItemKey item, CachedMetaData.CachedContent cachedItemData)
         {
             _key = item;
-            _title = LibraryProviderStrUtil.TitleToCase(cachedItemData.BasisBundleConnector.BasisBundleDescription.AssetBundleName);
+            _meta = cachedItemData;
             _iconAddress = (item.EmbeddedSettings.IsEmbedded && item.EmbeddedSettings.SourceType == BasisDataStoreItemKeys.EmbeddedSource.Addressable) ? EmbeddedItems.GetAddressableSpriteForEmbeddedItem(item) : AddressableAssets.Sprites.Items;
         }
 
-        public override string Title => _title; // or a nicer name
+        public override string Title => _meta.Name;
         public override string IconAddress => _iconAddress;
         public override int Order => 50; // after static items
         public override bool Hidden => false;
+        public override string FavouriteKey => PinnedFavouriteKey(_key.Url);
+        public override bool FavouriteIsToggle => true;
+        public override bool FavouriteOn => IsSpawned;
+        public override void SetFavouriteOn(bool on)
+        {
+            if (on != IsSpawned) RunAction();
+        }
+
+        public static string PinnedFavouriteKey(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return null;
+            uint hash = 2166136261;
+            var chars = new System.Text.StringBuilder("menu.pinned.", 12 + System.Math.Min(url.Length, 96) + 9);
+            for (int i = 0; i < url.Length; i++)
+            {
+                char c = url[i];
+                hash = (hash ^ c) * 16777619;
+                if (i < 96) chars.Append((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' ? c : '_');
+            }
+            return chars.Append('.').Append(hash.ToString("x8")).ToString();
+        }
 
         private PanelButton _boundButton;
         private static bool _registryHooked;
@@ -51,7 +74,11 @@ namespace Basis.BasisUI
         {
             if (_registryHooked) return;
             _registryHooked = true;
-            BasisRuntimeSpawnRegistry.OnRegistryChanged += (_, __) => RefreshAllIndicators();
+            BasisRuntimeSpawnRegistry.OnRegistryChanged += (_, __) =>
+            {
+                RefreshAllIndicators();
+                BasisSettingFavourites.MenuChanged();
+            };
         }
 
         private static void RefreshAllIndicators()
@@ -67,6 +94,13 @@ namespace Basis.BasisUI
         {
             if (IsSpawned)
             {
+                if (ContentLoader.PropDespawnClaimed(_key.Url))
+                {
+                    BasisDebug.Log($"Pinned Provider Despawn claimed for item = {_key.Url}");
+                    RefreshIndicator();
+                    return;
+                }
+
                 BasisDebug.Log($"Pinned Provider Despawn for item = {_key.Url}");
                 await DespawnAll();
                 RefreshIndicator();

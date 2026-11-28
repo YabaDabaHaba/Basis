@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -9,7 +10,8 @@ using UnityEngine;
 /// Manages BEE file storage on disk: tracks total size, enforces a configurable max (default 128 GB),
 /// evicts oldest files (LRU by file write time), and provides listing/deletion APIs.
 /// </summary>
-public static class BasisStorageManagement
+[AutoStaticsCleanup]
+public static partial class BasisStorageManagement
 {
     /// <summary>
     /// Default maximum cache size in bytes (128 GB).
@@ -80,12 +82,12 @@ public static class BasisStorageManagement
             remoteUrl = meta.StoredRemote.RemoteBeeFileLocation;
 
             string beePath = meta.StoredLocal.DownloadedBeeFileLocation;
-            if (string.IsNullOrEmpty(beePath))
+            if (BasisLoadHandler.TryResolveRecordedCachePath(beePath, out string resolvedBee))
             {
-                beePath = BasisIOManagement.GetBeeCacheFilePath(meta.UniqueVersion, meta.DownloadedPlatform);
+                beePath = resolvedBee;
             }
 
-            string metaFilePath = BasisIOManagement.GetMetaCacheFilePath(meta.UniqueVersion, meta.DownloadedPlatform);
+            BasisIOManagement.TryGetMetaCacheFilePath(meta, out string metaFilePath);
 
             long fileSize = 0;
             DateTime lastWrite = DateTime.MinValue;
@@ -208,12 +210,35 @@ public static class BasisStorageManagement
         BasisDebug.Log("All BEE cache cleared.", BasisDebug.LogTag.Event);
     }
 
+    private static int _enforceRunning;
+
     /// <summary>
     /// Enforces the cache size limit by evicting the oldest (LRU) files
     /// that are not currently loaded in memory, until total size is under MaxCacheSizeBytes.
     /// Call this after downloading a new file.
     /// </summary>
     public static void EnforceCacheSizeLimit()
+    {
+        if (System.Threading.Interlocked.CompareExchange(ref _enforceRunning, 1, 0) != 0)
+            return;
+        BasisTasks.Run(() =>
+        {
+            try
+            {
+                EnforceCacheSizeLimitBlocking();
+            }
+            catch (Exception ex)
+            {
+                BasisDebug.LogError($"Cache size enforcement failed: {ex}");
+            }
+            finally
+            {
+                System.Threading.Interlocked.Exchange(ref _enforceRunning, 0);
+            }
+        });
+    }
+
+    public static void EnforceCacheSizeLimitBlocking()
     {
         long currentSize = GetTotalCacheSizeBytes();
         if (currentSize <= MaxCacheSizeBytes)
@@ -269,22 +294,20 @@ public static class BasisStorageManagement
             return false;
         }
 
-        string beePath = meta.StoredLocal.DownloadedBeeFileLocation;
-        if (string.IsNullOrEmpty(beePath))
+        if (BasisLoadHandler.TryResolveRecordedCachePath(meta.StoredLocal?.DownloadedBeeFileLocation, out string beePath))
         {
-            beePath = BasisIOManagement.GetBeeCacheFilePath(meta.UniqueVersion, meta.DownloadedPlatform);
+            TryDeleteFile(beePath);
         }
-        TryDeleteFile(beePath);
 
-        string connectorPath = meta.StoredLocal.DownloadedConnectorFileLocation;
-        if (string.IsNullOrEmpty(connectorPath))
+        if (BasisLoadHandler.TryResolveRecordedCachePath(meta.StoredLocal?.DownloadedConnectorFileLocation, out string connectorPath))
         {
-            connectorPath = BasisIOManagement.GetConnectorCacheFilePath(meta.UniqueVersion, meta.DownloadedPlatform);
+            TryDeleteFile(connectorPath);
         }
-        TryDeleteFile(connectorPath);
 
-        string metaPath = BasisIOManagement.GetMetaCacheFilePath(meta.UniqueVersion, meta.DownloadedPlatform);
-        TryDeleteFile(metaPath);
+        if (BasisIOManagement.TryGetMetaCacheFilePath(meta, out string metaPath))
+        {
+            TryDeleteFile(metaPath);
+        }
 
         BasisDebug.Log($"Deleted stored BEE file: {meta.UniqueVersion} [{meta.DownloadedPlatform}] (source: {meta.StoredRemote.RemoteBeeFileLocation})", BasisDebug.LogTag.Event);
         return true;

@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Network.Core.Compression;
 using Basis.Scripts.BasisSdk.Helpers;
 using Basis.Scripts.BasisSdk.Players;
@@ -11,126 +12,84 @@ using System.Collections.Generic;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.Mathematics;
-using Unity.Profiling;
 using UnityEngine;
 
 namespace Basis.Scripts.Drivers
 {
-    /// <summary>
-    /// Drives setup and runtime behavior for a remote player's avatar:
-    /// calibration, TPose swap-in/out, nameplate/mouth job registration,
-    /// jiggle physics setup, and renderer configuration.
-    /// </summary>
+    [AutoStaticsCleanup]
     [System.Serializable]
-    public class BasisRemoteAvatarDriver : BasisAvatarDriver
+    public partial class BasisRemoteAvatarDriver : BasisAvatarDriver
     {
         // Remote calibration is the main-thread half of every avatar load, reload, far LOD swap
         // and range re-entry, and it reported one number for ~20 different stages. These split it
         // so a load-in spike attributes to the stage that owns it instead of "calibration".
-        static readonly ProfilerMarker sMarkerCalibrate = new ProfilerMarker("BasisDriver.Avatar.Calibrate");
-        static readonly ProfilerMarker sMarkerTpose = new ProfilerMarker("BasisDriver.Avatar.Calibrate.Tpose");
-        static readonly ProfilerMarker sMarkerDetect = new ProfilerMarker("BasisDriver.Avatar.Calibrate.DetectReferences");
-        static readonly ProfilerMarker sMarkerBoneData = new ProfilerMarker("BasisDriver.Avatar.Calibrate.BoneData");
-        static readonly ProfilerMarker sMarkerBodyFit = new ProfilerMarker("BasisDriver.Avatar.Calibrate.BodyFit");
-        static readonly ProfilerMarker sMarkerFace = new ProfilerMarker("BasisDriver.Avatar.Calibrate.Face");
-        static readonly ProfilerMarker sMarkerRenderers = new ProfilerMarker("BasisDriver.Avatar.Calibrate.Renderers");
-        static readonly ProfilerMarker sMarkerRegister = new ProfilerMarker("BasisDriver.Avatar.Calibrate.BoneJobRegister");
         // BoneJobRegister measured as ~92% of calibration, so it gets split again. Three
         // candidates live under it and they have completely different fixes: a main-thread job
         // fence, TransformAccessArray mutation of the SyncBoneCount x players skeleton array, and
         // the per-player interpolation slot seed (which fences the interpolation job separately).
-        static readonly ProfilerMarker sMarkerRegisterSlot = new ProfilerMarker("BasisDriver.Avatar.Calibrate.BoneJobRegister.SlotSeed");
-        static readonly ProfilerMarker sMarkerRegisterAdd = new ProfilerMarker("BasisDriver.Avatar.Calibrate.BoneJobRegister.Add");
-        static readonly ProfilerMarker sMarkerJiggle = new ProfilerMarker("BasisDriver.Avatar.Calibrate.Jiggle");
 
-        /// <summary>
-        /// Invoked after calibration completes successfully.
-        /// </summary>
         public Action CalibrationComplete;
 
-        /// <summary>
-        /// Cached transform references (head, hips, etc.) auto-detected at calibration.
-        /// </summary>
         [SerializeField]
         public BasisTransformMapping References = new BasisTransformMapping();
 
-        /// <summary>
-        /// This avatar's curl/splay → finger rotation map. Rebuilt on every avatar change;
-        /// <see cref="HandGridGeneration"/> ticks with it so buffers decoded against the previous
-        /// avatar re-expand instead of holding stale finger rotations across the swap.
-        /// </summary>
         public readonly BasisHandPoseGrid HandGrid = new BasisHandPoseGrid();
         public int HandGridGeneration = 1;
 
-        /// <summary>
-        /// All skinned renderers under the avatar's animator (filled during calibration).
-        /// </summary>
         public SkinnedMeshRenderer[] SkinnedMeshRenderer;
 
-        /// <summary>
-        /// The associated high-level player wrapper for this avatar.
-        /// </summary>
         public IBasisPlayer Player;
 
-        /// <summary>
-        /// Whether event hookups (like visibility checks) were made.
-        /// </summary>
         public bool HasEvents = false;
 
-        /// <summary>
-        /// Cached length of <see cref="SkinnedMeshRenderer"/> to avoid repeated property lookups.
-        /// </summary>
         public int SkinnedMeshRendererLength;
 
-        /// <summary>
-        /// Initial avatar local scale captured during calibration. Its one consumer was the bone
-        /// job's nameplate height, which divided the live root scale by it to get a resize ratio and
-        /// multiplied a fixed 1.2 m by that; the measured placement stores model units instead, so
-        /// nothing reads this now. Kept because it is a captured fact about the avatar that a
-        /// serialized driver field exposes to inspectors and external tooling.
-        /// </summary>
         public Vector3 AvatarInitialScale = Vector3.one;
 
-        /// <summary>
-        /// Hips → nameplate-bottom distance for this avatar in model units, measured at calibration
-        /// while the rig is guaranteed to be in T-pose. 0 until measured. Cached rather than
-        /// recomputed per registration because the renderer-bounds half of the measurement is only
-        /// meaningful in T-pose: re-registering a live avatar mid-wave would read its raised arms as
-        /// the top of its head. See <see cref="CaptureNamePlateAnchor"/>.
-        /// </summary>
-        public float NamePlateHeightAboveHipsModel;
+        public float NamePlateHeightAboveHipsModel, NamePlateBaseModel;
 
-        /// <summary>
-        /// Tracks whether this avatar has been registered with the remote bone job system.
-        /// </summary>
+        public Quaternion DerivedRootToCharacterBasis = Quaternion.identity;
+        public Quaternion HipsToCharacterBasis = Quaternion.identity;
+
         public bool InBoneDriver = false;
 
-        /// <summary>
-        /// Jiggle rigs on the current avatar (filled during calibration).
-        /// </summary>
-        /// <summary>Filtered out of the content-harvest snapshot by BasisAvatarFactory at load;
-        /// include-inactive, entries can be destroyed later — null-and-activity gate on use.</summary>
         public JiggleRig[] JiggleRigs = Array.Empty<JiggleRig>();
         private static Vector3[] sJiggleRootsBeforeSnap = Array.Empty<Vector3>();
 
+        /// <summary>Whether this remote's jiggle rigs are currently registered with the simulation. See BasisJiggleSimulationLOD.</summary>
+        public bool JiggleSimulating = true;
+
         /// <summary>
-        /// The wearer's networked body fit (see Basis.IK.BasisBodyFitCore). They stretch/collapse their
-        /// own avatar's arm, leg and spine segments to match their real proportions; without replaying
-        /// that here every remote would render them at the avatar's authored proportions instead.
-        /// Identity (all 1) is a no-op end to end.
+        /// Enables/disables every jiggle rig on this remote. Disabling runs each JiggleRig's own
+        /// OnDisable -&gt; JigglePhysics.RemoveJiggleTreeSegment; re-enabling re-adds and reseeds from
+        /// the current bone pose. A rig authored disabled (JiggleRigs entries include inactive ones,
+        /// same convention as the calibration loops below) is left alone either way.
         /// </summary>
-        public Basis.IK.BasisBodyFitResult AppliedBodyFit = Basis.IK.BasisBodyFitResult.Identity;
+        public void SetJiggleSimulating(bool simulating)
+        {
+            if (JiggleSimulating == simulating)
+            {
+                return;
+            }
+            JiggleSimulating = simulating;
+            int count = JiggleRigs.Length;
+            for (int i = 0; i < count; i++)
+            {
+                JiggleRig rig = JiggleRigs[i];
+                if (rig != null && rig.gameObject.activeInHierarchy)
+                {
+                    rig.enabled = simulating;
+                }
+            }
+        }
+
+        [NonSerialized] public Basis.IK.BasisBodyFitResult AppliedBodyFit = Basis.IK.BasisBodyFitResult.Identity;
 
         readonly Transform[] _fitBones = new Transform[Basis.IK.BasisBodyFitApply.BoneCount];
         readonly Vector3[] _fitRestLocal = new Vector3[Basis.IK.BasisBodyFitApply.BoneCount];
         readonly float[] _fitScales = new float[Basis.IK.BasisBodyFitApply.BoneCount];
         bool _fitRestCaptured;
 
-        /// <summary>
-        /// Performs remote-avatar calibration and registers it with the job system.
-        /// Initializes TPose, references, face visibility, eye/blink drivers, and physics colliders.
-        /// </summary>
-        /// <param name="RemotePlayer">The remote player whose avatar is being configured.</param>
         public void RemoteCalibration(BasisRemotePlayer RemotePlayer)
         {
             if (!IsAble(RemotePlayer))
@@ -173,12 +132,25 @@ namespace Basis.Scripts.Drivers
             // locals straight onto the bones — the hierarchy is already in the pose before we get
             // here. The pair costs two runtimeAnimatorController assignments (an animator rebind
             // each) plus a full humanoid Animator.Update, per install, on the transmit tick.
+            // The same pair is skipped a second way below: once any instance of this model has been
+            // posed, the locals it landed on are cached against the Avatar asset and replayed
+            // straight onto the bones. The loading dummy is one prefab shared by every remote, so
+            // the range-exit install that runs inline on the transmit tick never rebinds at all
+            // after the first one in the session.
             NeedsTposeReset = !Player.BasisAvatar.IsFarLodAvatar;
             if (NeedsTposeReset)
             {
-                using (sMarkerTpose.Auto())
+                using (BasisAvatarMarkers.CalibrateTpose.Auto())
                 {
-                    PutAvatarIntoTPose();
+                    if (BasisAvatarModelCache.TryReplayTposeHierarchy(Player.BasisAvatar.Animator))
+                    {
+                        NeedsTposeReset = false;
+                    }
+                    else
+                    {
+                        PutAvatarIntoTPose();
+                        BasisAvatarModelCache.StoreTposeHierarchy(Player.BasisAvatar.Animator);
+                    }
                 }
             }
 
@@ -197,7 +169,7 @@ namespace Basis.Scripts.Drivers
             // segments, and the twist helpers sit partway along those segments. Scaling the arm without
             // moving the twists leaves them at the wrong fraction of a now-longer bone, which shows up as
             // mesh distortion around the elbow. Cost is a one-time child-name search per arm at load.
-            using (sMarkerDetect.Auto())
+            using (BasisAvatarMarkers.CalibrateDetectReferences.Auto())
             {
                 BasisTransformMapping.AutoDetectReferences(Player.BasisAvatar.Animator, Player.BasisAvatar.Animator.transform, ref References, detectArmTwist: true, humanoidBones: Player.BasisAvatar.TransformStorage?.HumanoidBones);
                 BasisAvatarModelCache.RecordPosesCached(References, Player.BasisAvatar.Animator);
@@ -205,7 +177,7 @@ namespace Basis.Scripts.Drivers
 
             // ── Capture T-pose bone rotations and bone transforms for the receiver ──
             // This enables direct bone transform writes (no SetHumanPose needed).
-            using (sMarkerBoneData.Auto())
+            using (BasisAvatarMarkers.CalibrateBoneData.Auto())
             {
                 CaptureReceiverBoneData(RemotePlayer);
             }
@@ -215,7 +187,7 @@ namespace Basis.Scripts.Drivers
             // Seeding from CACM covers every path that supplies an avatar record — a live avatar change,
             // initial load, and the server's late-join replay all set it before calibration runs — while
             // a fit-only update that arrived since is already in AppliedBodyFit and survives the reseed.
-            using (sMarkerBodyFit.Auto())
+            using (BasisAvatarMarkers.CalibrateBodyFit.Auto())
             {
                 SeedBodyFitFromAvatarRecord(RemotePlayer);
                 CaptureBodyFitRestLocal();
@@ -240,7 +212,7 @@ namespace Basis.Scripts.Drivers
                 BasisDebug.LogError("Missing Avatar On Remote", BasisDebug.LogTag.Avatar);
             }
             SkinnedMeshRenderer faceVisemeMesh = RemotePlayer.BasisAvatar.FaceVisemeMesh;
-            using (sMarkerFace.Auto())
+            using (BasisAvatarMarkers.CalibrateFace.Auto())
             {
                 if (Player.FaceRenderer != null)
                 {
@@ -269,18 +241,20 @@ namespace Basis.Scripts.Drivers
                 // gracefully (sets BlinkingEnabled = false) and eye calibration still runs
                 // for avatars that only have eye bones.
                 RemotePlayer.RemoteFaceDriver.Initialize(Player, RemotePlayer.BasisAvatar);
+                RemotePlayer.IdleExpressionDriver.Initialize(RemotePlayer.BasisAvatar, RemotePlayer);
             }
-            using (sMarkerRenderers.Auto())
+            using (BasisAvatarMarkers.CalibrateRenderers.Auto())
             {
                 // Renderer perf flags
-                RemoteRenderMeshSettings(BasisLayerMapper.RemoteAvatarLayer, SkinnedMeshRendererLength, SkinnedMeshRenderer);
+                RemoteRenderMeshSettings(SkinnedMeshRendererLength, SkinnedMeshRenderer);
                 // Seed the skin LOD for the distance this avatar loaded at — ChangeMeshLOD is only
                 // edge-triggered on LOD boundary crossings, so a reload at a stable distance never
                 // reaches these fresh renderers.
-                BasisAvatarSkinLOD.Apply(SkinnedMeshRenderer, SkinnedMeshRendererLength, RemotePlayer.CurrentLodLevel);
+                RemotePlayer.ForceMeshLod(RemotePlayer.CurrentMeshLodLevel);
+                BasisAvatarSkinLOD.Apply(SkinnedMeshRenderer, SkinnedMeshRendererLength, RemotePlayer.CurrentMeshLodLevel);
                 // Snapshot the authored shadow modes before anything reduces them, then seed the tier.
                 BasisAvatarShadowLOD.Capture(RemotePlayer);
-                BasisAvatarShadowLOD.Apply(RemotePlayer, RemotePlayer.CurrentLodLevel);
+                BasisAvatarShadowLOD.Apply(RemotePlayer, RemotePlayer.CurrentMeshLodLevel);
                 Basis.Scripts.Rendering.BasisAvatarVisibility.Register(RemotePlayer);
             }
 
@@ -294,7 +268,7 @@ namespace Basis.Scripts.Drivers
             // Sampled before the network rescale below writes this same transform — jiggle collider
             // radii are authored in metres against this scale and rebased off it at build time.
             ColliderScaleReference = animatorRoot.localScale;
-            using (sMarkerRegister.Auto())
+            using (BasisAvatarMarkers.CalibrateBoneJobRegister.Auto())
             {
                 RegisterAvatarWithBoneJobSystem(RemotePlayer, snapToNetworkPose: false);
             }
@@ -302,13 +276,13 @@ namespace Basis.Scripts.Drivers
             // player.RemoteBoneDriver.InitializeFromAvatar(player);
             RemotePlayer.BasisAvatar.Animator.enabled = false;
 
-            using (sMarkerJiggle.Auto())
+            using (BasisAvatarMarkers.CalibrateJiggle.Auto())
             {
                 SetupAvatarJiggleColliders();
             }
             if (NeedsTposeReset)
             {
-                using (sMarkerTpose.Auto())
+                using (BasisAvatarMarkers.CalibrateTpose.Auto())
                 {
                     ResetAvatarAnimator();
                 }
@@ -326,7 +300,7 @@ namespace Basis.Scripts.Drivers
             for (int Index = 0; Index < jiggleRigCount; Index++)
             {
                 JiggleRig snapRig = JiggleRigs[Index];
-                if (snapRig == null || !snapRig.gameObject.activeInHierarchy)
+                if (snapRig == null || !snapRig.gameObject.activeInHierarchy || !snapRig.enabled)
                 {
                     continue;
                 }
@@ -360,6 +334,7 @@ namespace Basis.Scripts.Drivers
             receiver.GetLatestNetworkPose(out var hipsWorldPos, out var hipsWorldRot, out var networkScale);
             animatorRoot.localScale = networkScale;
             BasisRemoteNetworkDriver.SeedScaleState(receiver.playerId, networkScale);
+            BasisRemoteNetworkDriver.SeedPoseState(receiver.playerId, hipsWorldPos, hipsWorldRot);
 
             // Derive an approximate root pose using the same inverse math as
             // BulkCopyHipsAndDeriveJob (assumes hips is effectively a child of
@@ -377,18 +352,21 @@ namespace Basis.Scripts.Drivers
             // doesn't disturb the result — hips lands exactly at the received
             // high-precision world pose.
             References.Hips.SetPositionAndRotation(hipsWorldPos, hipsWorldRot);
+            SnapNamePlateAndMouth(RemotePlayer, hipsWorldPos, networkScale.y);
 
             // Initialize any jiggle rigs. Performance-limit enforcement lives in
             // BasisAvatarPerformanceLimits.TrimExcessComponents (called earlier by
             // BasisAvatarFactory.InitializePlayerAvatar), so by the time we get
             // here the tree has already been trimmed to the allowed count — this
             // loop just wires up whatever's left.
-            using (sMarkerJiggle.Auto())
+            using (BasisAvatarMarkers.CalibrateJiggle.Auto())
             {
                 for (int Index = 0; Index < jiggleRigCount; Index++)
                 {
                     JiggleRig Rig = JiggleRigs[Index];
-                    if (Rig == null || !Rig.gameObject.activeInHierarchy)
+                    // !Rig.enabled also catches BasisJiggleSimulationLOD holding this rig off for
+                    // distance — a recalibration snap must not force it back into the simulation.
+                    if (Rig == null || !Rig.gameObject.activeInHierarchy || !Rig.enabled)
                     {
                         continue;
                     }
@@ -412,15 +390,7 @@ namespace Basis.Scripts.Drivers
             BasisFiniteWatchdog.CheckpointRemote("RemoteCalibration/Complete", RemotePlayer);
         }
 
-        /// <summary>
-        /// (Re)registers the real avatar's transforms with the bone job system. Split out of
-        /// <see cref="RemoteCalibration"/> so the far LOD swap can restore the registration
-        /// without a full recalibration. With <paramref name="snapToNetworkPose"/> the avatar is
-        /// also snapped onto the latest network pose (scale, derived root, hips world) and the
-        /// jiggle rigs are teleported by the travel delta — used when the avatar wakes back up
-        /// after the far LOD hid it.
-        /// </summary>
-        public void RegisterAvatarWithBoneJobSystem(BasisRemotePlayer RemotePlayer, bool snapToNetworkPose)
+        public void RegisterAvatarWithBoneJobSystem(BasisRemotePlayer RemotePlayer, bool snapToNetworkPose, bool measureNamePlate = true)
         {
             var receiver = RemotePlayer.NetworkReceiver;
             if (receiver == null || RemotePlayer.BasisAvatar == null || References?.AnimatorRoot == null ||
@@ -465,24 +435,31 @@ namespace Basis.Scripts.Drivers
                 BasisGenericBoneRotationUtils.GetRestLocal(References, HumanBodyBones.Hips),
                 out quaternion hipsDecodePre, out quaternion hipsDecodePost);
 
+            // Measured off the same two rest rotations, here rather than per frame: the difference
+            // between them is exactly what the derived root pose below carries on top of this
+            // avatar's facing, and anything aiming at the player (the follow camera) has to divide
+            // it back out.
+            DerivedRootToCharacterBasis = BasisGenericBoneRotationUtils.GetDerivedRootToCharacterBasis(References);
+            HipsToCharacterBasis = math.conjugate(BasisGenericBoneRotationUtils.GetRestFrame(References, HumanBodyBones.Hips));
+
             // Initialize this player's interpolation slot before registering it with the bone
             // job system. The bone Schedule reads _filtered*[playerId] earlier in LateUpdate than
             // BeginWrite's lazy init runs (LateUpdate tail), so a cached/fallback avatar that
             // calibrates within a frame of joining would otherwise be read from uninitialized
             // memory and pose as NaN.
-            using (sMarkerRegisterSlot.Auto())
+            using (BasisAvatarMarkers.CalibrateBoneJobRegisterSlotSeed.Auto())
             {
                 BasisRemoteNetworkDriver.EnsureSlotInitialized(receiver.playerId);
             }
             // T-pose only. The calibration path is the one that arrives here with the rig posed and
             // References freshly recorded; a far-LOD wake-up or any other re-registration reuses
             // what that measured rather than re-reading a live pose.
-            if (!snapToNetworkPose || NamePlateHeightAboveHipsModel <= 0f)
+            if ((!snapToNetworkPose && measureNamePlate) || NamePlateHeightAboveHipsModel <= 0f)
             {
                 CaptureNamePlateAnchor(RemotePlayer);
             }
 
-            using (sMarkerRegisterAdd.Auto())
+            using (BasisAvatarMarkers.CalibrateBoneJobRegisterAdd.Auto())
             {
                 RemoteBoneJobSystem.AddRemotePlayer(
                     key: receiver.playerId,
@@ -512,7 +489,9 @@ namespace Basis.Scripts.Drivers
                     namePlateHeightAboveHipsModel: NamePlateHeightAboveHipsModel,
                     boneDecodePre: receiver.BoneDecodePre,
                     boneDecodePost: receiver.BoneDecodePost,
-                    boneTransforms: receiver.BoneTransforms
+                    boneTransforms: receiver.BoneTransforms,
+                    cachedDecodePre: receiver.CachedDecodePre,
+                    cachedDecodePost: receiver.CachedDecodePost
                 );
             }
             InBoneDriver = true;
@@ -531,6 +510,7 @@ namespace Basis.Scripts.Drivers
             receiver.GetLatestNetworkPose(out var hipsWorldPos, out var hipsWorldRot, out var networkScale);
             animatorRoot.localScale = networkScale;
             BasisRemoteNetworkDriver.SeedScaleState(receiver.playerId, networkScale);
+            BasisRemoteNetworkDriver.SeedPoseState(receiver.playerId, hipsWorldPos, hipsWorldRot);
             // conjugate, not inverse — unit quaternions only. The rest hips LOCAL rotation, not a
             // generic-space value: this snap has no network rotation to decode, it just backs the
             // root out of the hips world pose with the avatar at rest.
@@ -540,6 +520,7 @@ namespace Basis.Scripts.Drivers
             float3 rootPos = (float3)hipsWorldPos - math.mul(rootRot, scaledLocal);
             animatorRoot.SetPositionAndRotation(rootPos, rootRot);
             References.Hips.SetPositionAndRotation(hipsWorldPos, hipsWorldRot);
+            SnapNamePlateAndMouth(RemotePlayer, hipsWorldPos, networkScale.y);
 
             // Teleport jiggle rigs by the travel delta so they don't whip across the distance
             // the player covered while the avatar was asleep.
@@ -558,56 +539,84 @@ namespace Basis.Scripts.Drivers
             BasisFiniteWatchdog.CheckpointRemote("RemoteRegister/PostNetworkPoseSnap (far-LOD wake)", RemotePlayer);
         }
 
-        /// <summary>
-        /// Measures how far above the hips this avatar's nameplate belongs, once, at T-pose.
-        ///
-        /// Everything is gathered in ONE frame — root-relative RENDERED metres, i.e. heights above
-        /// the animator root, which is at the avatar's feet. <c>References.TposeWorld</c> is stored
-        /// in exactly that frame ("no division by localScale") and
-        /// <c>BasisAvatar.AvatarEyePosition.x</c> is authored in it, so the bones and the eye need no
-        /// conversion. Renderer bounds are world-space and are brought in by subtracting the root's
-        /// world height; that is a pure Y subtraction rather than a full inverse transform because a
-        /// remote is registered standing upright, and the crown clamp inside
-        /// <see cref="BasisNamePlateAnchorMath"/> bounds the error if one somehow is not.
-        ///
-        /// Falls back to the old fixed height only when the rig has neither a hips nor a head bone
-        /// recorded, which would mean the avatar has no humanoid mapping at all.
-        /// </summary>
-        private void CaptureNamePlateAnchor(BasisRemotePlayer RemotePlayer)
+        private void SnapNamePlateAndMouth(BasisRemotePlayer RemotePlayer, float3 hipsWorldPos, float rootScaleY)
         {
-            float rootScaleY = References.RootScale.y;
-            if (float.IsNaN(rootScaleY) || float.IsInfinity(rootScaleY) || rootScaleY <= 1e-6f)
+            Transform namePlate = RemotePlayer.NamePlateTransformProvider?.Invoke();
+            if (namePlate != null)
             {
-                rootScaleY = 1f;
+                float3 platePosition = new float3(
+                    hipsWorldPos.x,
+                    BasisNamePlateAnchorMath.AnchorWorldY(
+                        hipsWorldPos.y,
+                        NamePlateHeightAboveHipsModel * rootScaleY,
+                        BasisRemoteNamePlateDriver.PanelHalfHeightWorld()),
+                    hipsWorldPos.z);
+
+                float3 toCamera = (float3)BasisLocalCameraDriver.Position - platePosition;
+                float2 flat = new float2(toCamera.x, toCamera.z);
+                float yaw = math.lengthsq(flat) > 1e-12f ? math.atan2(flat.x, flat.y) : 0f;
+                namePlate.SetPositionAndRotation(platePosition, quaternion.RotateY(yaw));
             }
 
+            Transform mouth = RemotePlayer.MouthTransform;
+            if (mouth != null && References.head != null)
+            {
+                References.head.GetPositionAndRotation(out Vector3 headPosition, out Quaternion headRotation);
+                mouth.SetPositionAndRotation(headPosition, headRotation);
+            }
+        }
+
+        private void CaptureNamePlateAnchor(BasisRemotePlayer RemotePlayer)
+        {
+            float rootScaleY = NamePlateRootScaleY();
             if (References.TposeWorld == null ||
                 !References.TposeWorld.TryGetValue(HumanBodyBones.Hips, out var tposeHips) ||
                 !References.TposeWorld.TryGetValue(HumanBodyBones.Head, out var tposeHead))
             {
-                NamePlateHeightAboveHipsModel = BasisNamePlateAnchorMath.LegacyHeightAboveHips / rootScaleY;
+                NamePlateBaseModel = BasisNamePlateAnchorMath.LegacyHeightAboveHips / rootScaleY;
+                NamePlateHeightAboveHipsModel = NamePlateBaseModel;
                 return;
             }
 
             float eyeAboveRoot = RemotePlayer.BasisAvatar != null ? RemotePlayer.BasisAvatar.AvatarEyePosition.x : 0f;
             bool hasBounds = TryGetTposeRenderedTop(RemotePlayer, out float boundsTopAboveRoot);
 
-            NamePlateHeightAboveHipsModel = BasisNamePlateAnchorMath.MeasureHeightAboveHipsModelUnits(
+            NamePlateBaseModel = BasisNamePlateAnchorMath.MeasureHeightAboveHipsModelUnits(
                 hipsAboveRoot: tposeHips.position.y,
                 headAboveRoot: tposeHead.position.y,
                 eyeAboveRoot: eyeAboveRoot,
                 boundsTopAboveRoot: boundsTopAboveRoot,
                 hasBounds: hasBounds,
                 rootScaleY: rootScaleY);
+            ApplyNamePlateTorsoLift();
         }
 
-        /// <summary>
-        /// Highest renderer bounds top on the avatar, expressed as a height above the animator root.
-        /// This is what puts the plate above hair, ears, horns and hats instead of above the bare
-        /// skull the bone-and-eye estimate describes. In T-pose the arms are horizontal, so the only
-        /// things that reach over the head are head geometry and deliberately-tall props — and the
-        /// caller's clamp is what keeps the latter from dragging the plate into the sky.
-        /// </summary>
+        private float NamePlateRootScaleY()
+        {
+            float rootScaleY = References.RootScale.y;
+            return float.IsNaN(rootScaleY) || float.IsInfinity(rootScaleY) || rootScaleY <= 1e-6f ? 1f : rootScaleY;
+        }
+
+        private void ApplyNamePlateTorsoLift()
+        {
+            NamePlateHeightAboveHipsModel = NamePlateBaseModel + (References.TposeWorld != null && References.TposeWorld.TryGetValue(HumanBodyBones.Hips, out var tposeHips) ? TorsoFitLift(tposeHips.position.y) / NamePlateRootScaleY() : 0f);
+        }
+
+        private float TorsoFitLift(float tposeHipsY)
+        {
+            if (!AppliedBodyFit.HasBodyFit || Mathf.Approximately(AppliedBodyFit.TorsoScale, 1f) || References.TposeWorld == null)
+            {
+                return 0f;
+            }
+            Transform top = Basis.IK.BasisBodyFitApply.TorsoTop(References);
+            HumanBodyBones topBone = top != null && top == References.Upperchest ? HumanBodyBones.UpperChest : top != null && top == References.chest ? HumanBodyBones.Chest : HumanBodyBones.Spine;
+            if (!References.TposeWorld.TryGetValue(topBone, out var tposeTop))
+            {
+                return 0f;
+            }
+            return (AppliedBodyFit.TorsoScale - 1f) * Mathf.Max(0f, tposeTop.position.y - tposeHipsY);
+        }
+
         private bool TryGetTposeRenderedTop(BasisRemotePlayer RemotePlayer, out float topAboveRoot)
         {
             topAboveRoot = 0f;
@@ -664,19 +673,6 @@ namespace Basis.Scripts.Drivers
             return true;
         }
 
-        /// <summary>
-        /// Captures this avatar's rest pose and bone Transform references for all 54 humanoid bones.
-        /// Populates the receiver's BoneDecodePre/BoneDecodePost operator tables and BoneTransforms
-        /// so that Apply() can write bone transforms directly without SetHumanPose.
-        ///
-        /// The operators are what convert the rig-neutral network rotations into THIS rig's local
-        /// rotations (BasisGenericBoneRotation). They need two rest quantities per bone — the
-        /// parent-relative rest rotation (TposeLocal) and the root-relative one (TposeFromRoot) —
-        /// and both come out of the same BasisTransformMapping.RecordPoses capture, so they always
-        /// describe one consistent T-pose.
-        ///
-        /// Must be called while the avatar is in T-pose (before ResetAvatarAnimator).
-        /// </summary>
         private unsafe void CaptureReceiverBoneData(BasisRemotePlayer remotePlayer)
         {
             var receiver = remotePlayer.NetworkReceiver;
@@ -717,7 +713,7 @@ namespace Basis.Scripts.Drivers
             // a freshly measured F would build an operator pair describing two different rest
             // poses, which is a silent, small, everywhere-at-once pose error.
             EntityId cacheKey = BasisAvatarModelCache.GetKey(animator);
-            var cacheEntry = cacheKey != EntityId.None ? BasisAvatarModelCache.GetOrCreate(cacheKey) : null;
+            var cacheEntry = cacheKey != EntityId.None ? BasisAvatarModelCache.GetOrCreate(cacheKey, animator.avatar) : null;
             bool hasCachedRest = cacheEntry?.TposeLocal != null && cacheEntry.TposeFromRoot != null;
 
             quaternion[] restLocalByBone = hasCachedRest ? cacheEntry.TposeLocal.Rotations : null;
@@ -732,6 +728,32 @@ namespace Basis.Scripts.Drivers
                 ? BasisGenericBoneRotationUtils.GetCharacterBasis(
                     cacheEntry.TposeFromRoot.AvatarForward, cacheEntry.TposeFromRoot.AvatarUp)
                 : BasisGenericBoneRotationUtils.GetCharacterBasis(References);
+
+            // Every input to the operator loop below is model-determined once the rest tables are
+            // cached, so a second wearer of this avatar only needs the per-instance half: the bone
+            // Transforms. The operators come back as one memcpy each, and the managed arrays are
+            // handed to the bone-job registration as its deferred snapshot (see CachedDecodePre).
+            var cachedOperators = hasCachedRest ? cacheEntry.BoneDecodeOperators : null;
+            if (cachedOperators != null)
+            {
+                receiver.BoneDecodePre.CopyFrom(cachedOperators.Pre);
+                receiver.BoneDecodePost.CopyFrom(cachedOperators.Post);
+                receiver.CachedDecodePre = cachedOperators.Pre;
+                receiver.CachedDecodePost = cachedOperators.Post;
+                bool[] hasBone = cachedOperators.HasBone;
+                for (int slot = 0; slot < boneCount; slot++)
+                {
+                    boneTransforms[slot] = hasBone[slot]
+                        && References.GetTransform((HumanBodyBones)writeOrder[slot], out var cachedTransform)
+                        ? cachedTransform
+                        : null;
+                }
+                return;
+            }
+
+            // First wearer of this model: build the operators, and record which slots resolved a
+            // bone so the copy path above reproduces this loop's null-transform decisions exactly.
+            bool[] slotHasBone = cacheEntry != null ? new bool[boneCount] : null;
 
             for (int slot = 0; slot < boneCount; slot++)
             {
@@ -750,6 +772,10 @@ namespace Basis.Scripts.Drivers
                     postOut[slot] = quaternion.identity;
                     boneTransforms[slot] = null;
                     continue;
+                }
+                if (slotHasBone != null)
+                {
+                    slotHasBone[slot] = true;
                 }
 
                 quaternion restLocal, restFrame;
@@ -781,6 +807,40 @@ namespace Basis.Scripts.Drivers
                 boneTransforms[slot] = transform;
             }
 
+            // Publish the operators for the next wearer, and use the same arrays as this player's
+            // registration snapshot so even the first wearer stops paying two ToArray() copies.
+            // Only when the rest tables they were built from are the cached ones — otherwise the
+            // pair would describe a rest pose the cache does not hold.
+            if (cacheEntry != null && hasCachedRest && cacheEntry.BoneDecodeOperators == null)
+            {
+                var operators = new BasisAvatarModelCache.BoneDecodeOperatorData
+                {
+                    Pre = receiver.BoneDecodePre.ToArray(),
+                    Post = receiver.BoneDecodePost.ToArray(),
+                    HasBone = slotHasBone,
+                };
+                cacheEntry.BoneDecodeOperators = operators;
+                receiver.CachedDecodePre = operators.Pre;
+                receiver.CachedDecodePost = operators.Post;
+            }
+            else
+            {
+                // No Avatar asset to key an entry on, so there is nothing to share. Mirror into
+                // receiver-owned managed arrays rather than letting the registration hold the
+                // NativeArrays: the add is DEFERRED and the receiver disposes those on teardown,
+                // so a held reference would be a use-after-free rather than merely stale. Reused
+                // across recalibrations, exactly like receiver.BoneTransforms.
+                if (receiver.OwnedDecodePre == null || receiver.OwnedDecodePre.Length != boneCount)
+                {
+                    receiver.OwnedDecodePre = new quaternion[boneCount];
+                    receiver.OwnedDecodePost = new quaternion[boneCount];
+                }
+                receiver.BoneDecodePre.CopyTo(receiver.OwnedDecodePre);
+                receiver.BoneDecodePost.CopyTo(receiver.OwnedDecodePost);
+                receiver.CachedDecodePre = receiver.OwnedDecodePre;
+                receiver.CachedDecodePost = receiver.OwnedDecodePost;
+            }
+
             // Store both rest tables for other instances of this avatar. StorePosesToCache fills
             // the same two slots from RecordPosesCached; whichever runs first wins and the other
             // is a no-op, so the pair can never come from two different captures.
@@ -809,10 +869,6 @@ namespace Basis.Scripts.Drivers
             }
         }
 
-        /// <summary>
-        /// Allocates (or keeps) a persistent per-slot operator buffer of exactly
-        /// <paramref name="boneCount"/> entries.
-        /// </summary>
         private static void EnsureDecodeBuffer(ref NativeArray<quaternion> buffer, int boneCount)
         {
             if (buffer.IsCreated && buffer.Length == boneCount)
@@ -826,10 +882,6 @@ namespace Basis.Scripts.Drivers
             buffer = new NativeArray<quaternion>(boneCount, Allocator.Persistent);
         }
 
-        /// <summary>
-        /// Flattens one of the calibration pose dictionaries into the by-bone arrays the model
-        /// cache stores. Absent bones become (identity, zero), matching StorePosesToCache.
-        /// </summary>
         private static quaternion[] SnapshotRotations(
             System.Collections.Generic.Dictionary<HumanBodyBones, Basis.Scripts.Common.BasisCalibratedCoords> source,
             int totalBones, out Unity.Mathematics.float3[] positions)
@@ -852,15 +904,15 @@ namespace Basis.Scripts.Drivers
             return rotations;
         }
 
-        /// <summary>
-        /// Applies the wearer's networked body fit to this remote avatar. Safe to call before the avatar
-        /// has loaded — the fit is stored and replayed by RemoteCalibration once the bind is captured.
-        /// Main thread only (touches Transform.localPosition).
-        /// </summary>
         public void SetBodyFit(in Basis.IK.BasisBodyFitResult fit)
         {
             AppliedBodyFit = fit;
             ApplyRemoteBodyFit();
+            if (InBoneDriver && Player is BasisRemotePlayer remote && remote.BasisAvatar != null && remote.NetworkReceiver != null)
+            {
+                ApplyNamePlateTorsoLift();
+                RegisterAvatarWithBoneJobSystem(remote, snapToNetworkPose: false, measureNamePlate: NamePlateBaseModel <= 0f);
+            }
         }
 
         private void SeedBodyFitFromAvatarRecord(BasisRemotePlayer RemotePlayer)
@@ -873,20 +925,37 @@ namespace Basis.Scripts.Drivers
                 RemotePlayer.CACM.ArmScale, RemotePlayer.CACM.LegScale, RemotePlayer.CACM.TorsoScale);
         }
 
-        /// <summary>
-        /// Snapshots the authored local positions of every fitted bone. Keying off this copy rather than
-        /// the live value is what makes re-applying idempotent — writing rest*scale over an already
-        /// scaled transform would compound the fit every time a new one arrived.
-        /// </summary>
         private void CaptureBodyFitRestLocal()
         {
             Basis.IK.BasisBodyFitApply.CollectBones(References, _fitBones);
+
+            // Authored bind positions are a property of the model, so the first wearer measures and
+            // everyone after copies. This is not only cheaper — it removes a drift hazard. Reading
+            // the LIVE localPosition means a recalibration of an avatar that already has a fit
+            // applied records the SCALED positions as "rest", and the next apply compounds on top.
+            Animator animator = Player?.BasisAvatar != null ? Player.BasisAvatar.Animator : null;
+            EntityId cacheKey = BasisAvatarModelCache.GetKey(animator);
+            BasisAvatarModelCache.Entry entry = null;
+            if (cacheKey != EntityId.None && BasisAvatarModelCache.TryGet(cacheKey, out entry)
+                && entry.BodyFitRest != null && entry.BodyFitRest.Local.Length == _fitRestLocal.Length)
+            {
+                System.Array.Copy(entry.BodyFitRest.Local, _fitRestLocal, _fitRestLocal.Length);
+                _fitRestCaptured = true;
+                return;
+            }
+
             for (int i = 0; i < _fitBones.Length; i++)
             {
                 Transform bone = _fitBones[i];
                 _fitRestLocal[i] = bone != null ? bone.localPosition : Vector3.zero;
             }
             _fitRestCaptured = true;
+
+            if (cacheKey != EntityId.None)
+            {
+                BasisAvatarModelCache.GetOrCreate(cacheKey, animator.avatar).BodyFitRest =
+                    new BasisAvatarModelCache.BodyFitRestData { Local = (Vector3[])_fitRestLocal.Clone() };
+            }
         }
 
         private void ApplyRemoteBodyFit()
@@ -907,26 +976,12 @@ namespace Basis.Scripts.Drivers
             }
         }
 
-        /// <summary>
-        /// True while the avatar is temporarily swapped to a TPose animator.
-        /// </summary>
         public bool CurrentlyTposing;
 
-        /// <summary>
-        /// Set by <see cref="RemoteCalibration"/> when it swapped the animator into TPose, so the
-        /// restore at the end of calibration is skipped for avatars that never needed the swap.
-        /// </summary>
         private bool NeedsTposeReset;
 
-        /// <summary>
-        /// Stores the original animator controller while TPose is active.
-        /// </summary>
         public RuntimeAnimatorController SavedruntimeAnimatorController;
 
-        /// <summary>
-        /// Loads and applies a TPose controller to the avatar's animator,
-        /// forcing an update so bone poses are consistent for reference capture.
-        /// </summary>
         public void PutAvatarIntoTPose()
         {
             // BasisDebug.Log("PutAvatarIntoTPose", BasisDebug.LogTag.Avatar);
@@ -936,14 +991,15 @@ namespace Basis.Scripts.Drivers
                 SavedruntimeAnimatorController = Player.BasisAvatar.Animator.runtimeAnimatorController;
             }
 
-            Player.BasisAvatar.Animator.runtimeAnimatorController = BasisPlayerFactory.TposeController;
-            ForceUpdateAnimator(Player.BasisAvatar.Animator);
+            Animator animator = Player.BasisAvatar.Animator;
+            animator.runtimeAnimatorController = BasisPlayerFactory.TposeController;
+            // Force the animator's culling mode to be "AlwaysAnimate" to ensure the enforced t-pose applies.
+            AnimatorCullingMode cullingMode = animator.cullingMode;
+            animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            ForceUpdateAnimator(animator);
+            animator.cullingMode = cullingMode;
         }
 
-        /// <summary>
-        /// Forces the animator to advance by <see cref="Time.deltaTime"/> to apply state changes immediately.
-        /// </summary>
-        /// <param name="Anim">Animator to update.</param>
         public void ForceUpdateAnimator(Animator Anim)
         {
             // Specify the time you want the Animator to update to (in seconds)
@@ -953,9 +1009,6 @@ namespace Basis.Scripts.Drivers
             Anim.Update(desiredTime);
         }
 
-        /// <summary>
-        /// Restores the original animator controller after TPose operations and clears flags.
-        /// </summary>
         public void ResetAvatarAnimator()
         {
             // BasisDebug.Log("ResetAvatarAnimator", BasisDebug.LogTag.Avatar);
@@ -964,17 +1017,20 @@ namespace Basis.Scripts.Drivers
             CurrentlyTposing = false;
         }
 
-        /// <summary>
-        /// Rebuilds jiggle rig colliders based on player settings (async).
-        /// Removes existing colliders, fetches settings, then conditionally adds new ones.
-        /// </summary>
         private int JiggleColliderSetupGeneration;
 
         public async void SetupAvatarJiggleColliders()
         {
             RemoveJiggleRigColliders();
             int generation = ++JiggleColliderSetupGeneration;
-            BasisPlayerSettingsData BasisPlayerSettingsData = await BasisPlayerSettingsManager.RequestPlayerSettings(Player.UUID);
+            // Synchronous on a cache hit, which is the normal case by the time calibration runs —
+            // CreateAvatar asked for this same UUID moments ago. The await allocated a
+            // Task<BasisPlayerSettingsData> and a state machine per calibration otherwise, and
+            // every avatar install reaches here.
+            if (!BasisPlayerSettingsManager.TryGetCached(Player.UUID, out BasisPlayerSettingsData BasisPlayerSettingsData))
+            {
+                BasisPlayerSettingsData = await BasisPlayerSettingsManager.RequestPlayerSettings(Player.UUID);
+            }
             if (Player == null || Player.IsDestroyed)
             {
                 return;
@@ -989,11 +1045,6 @@ namespace Basis.Scripts.Drivers
             }
         }
 
-        /// <summary>
-        /// Validates that the provided remote player and its avatar/animator are present.
-        /// </summary>
-        /// <param name="remotePlayer">Remote player to test.</param>
-        /// <returns>True if calibration may proceed; otherwise false.</returns>
         public bool IsAble(BasisRemotePlayer remotePlayer)
         {
             if (IsNull(remotePlayer.BasisAvatar))
@@ -1012,11 +1063,6 @@ namespace Basis.Scripts.Drivers
             return true;
         }
 
-        /// <summary>
-        /// Logs and returns whether the provided Unity object reference is null.
-        /// </summary>
-        /// <param name="obj">Unity object to test.</param>
-        /// <returns>True if null; otherwise false.</returns>
         public bool IsNull(UnityEngine.Object obj)
         {
             if (obj == null)

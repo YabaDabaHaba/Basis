@@ -1,4 +1,6 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis;
+using Basis.BasisUI;
 using Basis.Network.Core;
 using Basis.Scripts.BasisSdk;
 using Basis.Scripts.BasisSdk.Players;
@@ -16,7 +18,8 @@ using UnityEngine.SceneManagement;
 using static BasisNetworkContentBase;
 using static BundledContentHolder;
 using static SerializableBasis;
-public static class BasisNetworkSpawnItem
+[AutoStaticsCleanup]
+public static partial class BasisNetworkSpawnItem
 {
     private static CancellationTokenSource _loadCts = new CancellationTokenSource();
     public static bool RequestSceneLoad(string UnlockPassword, string CombinedURL, bool Persist, bool Admin, out LocalLoadResource localLoadResource, byte loadStrategy = 0)
@@ -35,7 +38,7 @@ public static class BasisNetworkSpawnItem
             LoadedNetID = BasisGenerateUniqueID.GenerateUniqueID(),
             Mode = 1,
             CombinedURL = CombinedURL,
-            UnlockPassword = UnlockPassword,
+            UnlockPassword = BasisContentKeyClient.Share(CombinedURL, string.Empty, CombinedURL, UnlockPassword),
             UUIDOfCreator = BasisLocalPlayer.Instance.UUID,
             IsAdminLocked = Admin,
             Persist = Persist,
@@ -67,7 +70,7 @@ public static class BasisNetworkSpawnItem
             LoadedNetID = BasisGenerateUniqueID.GenerateUniqueID(),
             Mode = 0,
             CombinedURL = CombinedURL,
-            UnlockPassword = UnlockPassword,
+            UnlockPassword = BasisContentKeyClient.Share(CombinedURL, string.Empty, CombinedURL, UnlockPassword),
             UUIDOfCreator = BasisLocalPlayer.Instance.UUID,
             IsAdminLocked = Admin,
             Persist = Persistent,
@@ -157,20 +160,55 @@ public static class BasisNetworkSpawnItem
         BasisNetworkConnection.LocalPlayerPeer?.Send(writer, BasisNetworkCommons.ModifyResourceChannel, DeliveryMethod.ReliableOrdered);
     }
 
+    /// <summary>
+    /// Asks the server to save an already-spawned item into its initial resources (so it loads again
+    /// after a server restart) or to forget it again. Needs basis.resource.savetodisk; the server
+    /// answers with a status message and broadcasts the new state. A prop is saved where it is now.
+    /// </summary>
+    public static void RequestSaveToDisk(string LoadedNetID, byte Mode, bool Save)
+    {
+        if (string.IsNullOrEmpty(LoadedNetID))
+        {
+            BasisDebug.Log("Invalid LoadedNetID for save to disk request.", BasisDebug.LogTag.Networking);
+            return;
+        }
+
+        ModifyResource modifyResource = new ModifyResource { LoadedNetID = LoadedNetID, Mode = Mode, Op = Save ? ModifyResource.OpSaveToDisk : ModifyResource.OpRemoveFromDisk };
+        if (Save && Mode == 0 && BasisRuntimeSpawnRegistry.SpawnedGameobjects.TryGetValue(LoadedNetID, out GameObject spawned) && spawned != null)
+        {
+            spawned.transform.GetPositionAndRotation(out Vector3 position, out Quaternion rotation);
+            Vector3 scale = spawned.transform.localScale;
+            modifyResource.HasTransform = true;
+            modifyResource.PositionX = position.x; modifyResource.PositionY = position.y; modifyResource.PositionZ = position.z;
+            modifyResource.QuaternionX = rotation.x; modifyResource.QuaternionY = rotation.y; modifyResource.QuaternionZ = rotation.z; modifyResource.QuaternionW = rotation.w;
+            modifyResource.ScaleX = scale.x; modifyResource.ScaleY = scale.y; modifyResource.ScaleZ = scale.z;
+        }
+        NetDataWriter writer = new NetDataWriter();
+        modifyResource.Serialize(writer);
+
+        BasisDebug.Log($"Sending save to disk request with NetID: {LoadedNetID} Save={Save}", BasisDebug.LogTag.Networking);
+        BasisNetworkConnection.LocalPlayerPeer?.Send(writer, BasisNetworkCommons.ModifyResourceChannel, DeliveryMethod.ReliableOrdered);
+    }
+
     public static async Task<Scene> SpawnScene(LocalLoadResource localLoadResource)
     {
-        _loadCts.Token.ThrowIfCancellationRequested();
+        CancellationToken sessionToken = _loadCts.Token;
+        sessionToken.ThrowIfCancellationRequested();
         BasisDebug.Log($"Spawning scene with NetID: {localLoadResource.LoadedNetID}", BasisDebug.LogTag.Networking);
 
         BasisLoadableBundle loadBundle = new BasisLoadableBundle
         {
             BasisRemoteBundleEncrypted = new BasisRemoteEncyptedBundle()
             {
-                RemoteBeeFileLocation = localLoadResource.CombinedURL
+                RemoteBeeFileLocation = localLoadResource.CombinedURL,
+                IsNetworkSourced = true
             },
             UnlockPassword = localLoadResource.UnlockPassword,
         };
 
+        using CancellationTokenSource loadCancel = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+        BasisProgressReport report = new BasisProgressReport();
+        report.OnProgressReport += BasisSceneLoad.progressCallback.ReportProgress;
         BasisRuntimeSpawnRegistry.PendingLoad pending = BasisRuntimeSpawnRegistry.BeginPendingLoad(
             localLoadResource.CombinedURL,
             BasisRuntimeSpawnRegistry.SpawnMode.Scene,
@@ -178,14 +216,16 @@ public static class BasisNetworkSpawnItem
             localLoadResource.UUIDOfCreator,
             localLoadResource.IsAdminLocked,
             localLoadResource.Persist,
-            localLoadResource.LoadedNetID);
+            localLoadResource.LoadedNetID,
+            loadCancel);
         void ForwardPendingProgress(string uniqueId, float progress, string info) =>
             BasisRuntimeSpawnRegistry.ReportPendingLoadProgress(pending.PendingId, progress, info);
-        BasisSceneLoad.progressCallback.OnProgressReport += ForwardPendingProgress;
+        report.OnProgressReport += ForwardPendingProgress;
+        BasisDownload download = BasisDownloadCenter.Begin(BasisDownloadKind.World, localLoadResource.CombinedURL, loadBundle, loadCancel, report);
         try
         {
-            Scene scene = await BasisSceneLoad.LoadSceneAssetBundle(loadBundle);
-            _loadCts.Token.ThrowIfCancellationRequested();
+            Scene scene = await BasisSceneLoad.LoadSceneAssetBundle(loadBundle, report, loadCancel.Token);
+            await BasisLoadHandler.ThrowIfSceneLoadCancelled(scene, loadCancel.Token);
 
             if (!scene.IsValid())
             {
@@ -214,8 +254,8 @@ public static class BasisNetworkSpawnItem
         }
         catch (OperationCanceledException)
         {
-            // Disconnect/reset cancelled the load — the server session it belonged to is gone, so
-            // there is nothing left to list or remove.
+            // Cancelled by a disconnect, a server unload or the user: nothing was spawned, so there
+            // is nothing left to list or remove.
             throw;
         }
         catch (Exception e)
@@ -225,7 +265,9 @@ public static class BasisNetworkSpawnItem
         }
         finally
         {
-            BasisSceneLoad.progressCallback.OnProgressReport -= ForwardPendingProgress;
+            BasisDownloadCenter.End(download);
+            report.OnProgressReport -= ForwardPendingProgress;
+            report.OnProgressReport -= BasisSceneLoad.progressCallback.ReportProgress;
             BasisRuntimeSpawnRegistry.EndPendingLoad(pending.PendingId);
         }
     }
@@ -266,22 +308,26 @@ public static class BasisNetworkSpawnItem
             Static = LoadResource.Static,
             StaticAdminLocked = LoadResource.StaticAdminLocked,
             UUIDOfCreator = LoadResource.UUIDOfCreator,
+            SpawnedByLocalPlayer = BasisLocalPlayer.Instance != null && !string.IsNullOrEmpty(LoadResource.UUIDOfCreator) && LoadResource.UUIDOfCreator == BasisLocalPlayer.Instance.UUID,
         };
         return Information;
     }
     public static async Task<GameObject> SpawnGameObject(LocalLoadResource localLoadResource, Selector Selector)
     {
+        CancellationToken sessionToken = _loadCts.Token;
         BasisDebug.Log($"Spawning GameObject with NetID: {localLoadResource.LoadedNetID}", BasisDebug.LogTag.Networking);
 
         BasisLoadableBundle loadBundle = new BasisLoadableBundle
         {
             BasisRemoteBundleEncrypted = new BasisRemoteEncyptedBundle()
             {
-                RemoteBeeFileLocation = localLoadResource.CombinedURL
+                RemoteBeeFileLocation = localLoadResource.CombinedURL,
+                IsNetworkSourced = true
             },
             UnlockPassword = localLoadResource.UnlockPassword,
 
         };
+        using CancellationTokenSource loadCancel = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
         BasisProgressReport BasisProgressReport = new BasisProgressReport();
         BasisProgressReport.OnProgressReport += BasisUILoadingBar.ProgressReport;
         BasisRuntimeSpawnRegistry.PendingLoad pending = BasisRuntimeSpawnRegistry.BeginPendingLoad(
@@ -291,20 +337,31 @@ public static class BasisNetworkSpawnItem
             localLoadResource.UUIDOfCreator,
             localLoadResource.IsAdminLocked,
             localLoadResource.Persist,
-            localLoadResource.LoadedNetID);
+            localLoadResource.LoadedNetID,
+            loadCancel);
         void ForwardPendingProgress(string uniqueId, float progress, string info) =>
             BasisRuntimeSpawnRegistry.ReportPendingLoadProgress(pending.PendingId, progress, info);
         BasisProgressReport.OnProgressReport += ForwardPendingProgress;
+        BasisDownload download = BasisDownloadCenter.Begin(Selector == Selector.Avatar ? BasisDownloadKind.Avatar : BasisDownloadKind.Prop, localLoadResource.CombinedURL, loadBundle, loadCancel, BasisProgressReport);
         var position = new Vector3(localLoadResource.PositionX, localLoadResource.PositionY, localLoadResource.PositionZ);
         var rotation = new Quaternion(localLoadResource.QuaternionX, localLoadResource.QuaternionY, localLoadResource.QuaternionZ, localLoadResource.QuaternionW);
         var scale = new Vector3(localLoadResource.ScaleX, localLoadResource.ScaleY, localLoadResource.ScaleZ);
         try
         {
-            GameObject reference = await BasisLoadHandler.LoadGameObjectBundle(BasisDeviceManagement.Instance.CreationGameobject, loadBundle, true, BasisProgressReport, _loadCts.Token,
+            GameObject reference = await BasisLoadHandler.LoadGameObjectBundle(BasisDeviceManagement.Instance.CreationGameobject, loadBundle, true, BasisProgressReport, loadCancel.Token,
                 position,
                 rotation,
                 scale,
                 localLoadResource.ModifyScale, Selector, BasisDeviceManagement.Instance.transform);
+
+            if (loadCancel.IsCancellationRequested)
+            {
+                if (reference != null)
+                {
+                    GameObject.Destroy(reference);
+                }
+                throw new OperationCanceledException(loadCancel.Token);
+            }
 
             if (reference == null)
             {
@@ -322,6 +379,10 @@ public static class BasisNetworkSpawnItem
             else
             {
                 BasisDebug.LogWarning($"Gameobject Did not have a class deriving from {nameof(BasisNetworkContentBase)} on it!");
+            }
+            if (reference.TryGetComponent(out global::BasisContentBase ContentRoot) && ReferenceEquals(ContentRoot, BasisContentBase) == false)
+            {
+                ContentRoot.AssignContentIdentifier(Generator(localLoadResource));
             }
             //BasisDebug.Log( $"SpawnGameObject -> was spawned does it have metadata? asset bundle name = {loadBundle.BasisBundleConnector.BasisBundleDescription.AssetBundleName}" );
             BasisRuntimeSpawnRegistry.EndPendingLoad(pending.PendingId);
@@ -349,8 +410,8 @@ public static class BasisNetworkSpawnItem
         }
         catch (OperationCanceledException)
         {
-            // Disconnect/reset cancelled the load — the server session it belonged to is gone, so
-            // there is nothing left to list or remove.
+            // Cancelled by a disconnect, a server unload or the user: nothing was spawned, so there
+            // is nothing left to list or remove.
             throw;
         }
         catch (Exception e)
@@ -360,6 +421,7 @@ public static class BasisNetworkSpawnItem
         }
         finally
         {
+            BasisDownloadCenter.End(download);
             BasisProgressReport.OnProgressReport -= ForwardPendingProgress;
             BasisProgressReport.OnProgressReport -= BasisUILoadingBar.ProgressReport;
             BasisRuntimeSpawnRegistry.EndPendingLoad(pending.PendingId);
@@ -385,8 +447,36 @@ public static class BasisNetworkSpawnItem
       await  BasisRuntimeSpawnRegistry.RemoveByLoadedNetId(resource.LoadedNetID);
     }
 
+    private static readonly Dictionary<string, byte> _saveToDiskOnSpawn = new Dictionary<string, byte>();
+
+    /// <summary>
+    /// Saves a network spawn this client just requested to the server's disk once it has spawned here,
+    /// so the server already knows the item. Ignored without basis.resource.savetodisk; the server checks again.
+    /// </summary>
+    public static void SaveToDiskOnceSpawned(string LoadedNetID, byte Mode)
+    {
+        if (string.IsNullOrEmpty(LoadedNetID) || !BasisNetworkModeration.LocalPlayerHasNode(BasisPermissions.PermNodes.ResourceSaveToDisk)) return;
+        if (BasisRuntimeSpawnRegistry.TryGetByLoadedNetId(LoadedNetID, out _))
+        {
+            RequestSaveToDisk(LoadedNetID, Mode, true);
+            return;
+        }
+        if (_saveToDiskOnSpawn.Count == 0) BasisRuntimeSpawnRegistry.OnRegistryChanged += SaveToDiskOnRegistryChanged;
+        _saveToDiskOnSpawn[LoadedNetID] = Mode;
+    }
+
+    private static void SaveToDiskOnRegistryChanged(BasisRuntimeSpawnRegistry.RegistryChangeType changeType, BasisRuntimeSpawnRegistry.SpawnInstance instance)
+    {
+        if (changeType == BasisRuntimeSpawnRegistry.RegistryChangeType.ClearedAll) _saveToDiskOnSpawn.Clear();
+        else if (changeType == BasisRuntimeSpawnRegistry.RegistryChangeType.Added && instance != null && instance.LoadedNetID != null && _saveToDiskOnSpawn.Remove(instance.LoadedNetID, out byte mode))
+            RequestSaveToDisk(instance.LoadedNetID, mode, true);
+        if (_saveToDiskOnSpawn.Count == 0) BasisRuntimeSpawnRegistry.OnRegistryChanged -= SaveToDiskOnRegistryChanged;
+    }
+
     public static async Task Reset()
     {
+        _saveToDiskOnSpawn.Clear();
+        BasisRuntimeSpawnRegistry.OnRegistryChanged -= SaveToDiskOnRegistryChanged;
         _loadCts.Cancel();
         _loadCts.Dispose();
         _loadCts = new CancellationTokenSource();

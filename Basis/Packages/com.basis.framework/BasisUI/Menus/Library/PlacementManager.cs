@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Threading.Tasks;
 using Basis.Scripts.BasisSdk.Players;
@@ -11,7 +12,8 @@ namespace Basis.BasisUI
     /// <summary>
     /// Used by the LibraryProvider.cs when a item is desired to spawn with a raycast placement
     /// </summary>
-    public static class PlacementManager
+    [AutoStaticsCleanup]
+    public static partial class PlacementManager
     {
 
         #region CalculateLocalRenderBounds, TransformBoundsAABB
@@ -23,7 +25,8 @@ namespace Basis.BasisUI
         public static Bounds CalculateLocalRenderBounds(GameObject parent)
         {
             var renderers = parent.GetComponentsInChildren<Renderer>(true);
-            if (renderers == null || renderers.Length == 0)
+            var rects = parent.GetComponentsInChildren<RectTransform>(true);
+            if ((renderers == null || renderers.Length == 0) && (rects == null || rects.Length == 0))
                 return new Bounds(Vector3.zero, Vector3.zero);
 
             Matrix4x4 parentWorldToLocal = parent.transform.worldToLocalMatrix;
@@ -70,6 +73,26 @@ namespace Basis.BasisUI
                 {
                     accum.Encapsulate(transformed.min);
                     accum.Encapsulate(transformed.max);
+                }
+            }
+
+            Vector3[] corners = new Vector3[4];
+            foreach (var rect in rects)
+            {
+                if (rect == null) continue;
+                rect.GetWorldCorners(corners);
+                for (int i = 0; i < 4; i++)
+                {
+                    Vector3 corner = parentWorldToLocal.MultiplyPoint3x4(corners[i]);
+                    if (!hasAny)
+                    {
+                        accum = new Bounds(corner, Vector3.zero);
+                        hasAny = true;
+                    }
+                    else
+                    {
+                        accum.Encapsulate(corner);
+                    }
                 }
             }
 
@@ -160,8 +183,6 @@ namespace Basis.BasisUI
         }
 
         #region PLACEMENT
-        private const float triggerDownThreshold = 0.75f;
-        private const float triggerUpThreshold = 0.20f;
 
         public static BasisInput PlacementInput;
         private static GameObject PlacementCube;
@@ -277,9 +298,9 @@ namespace Basis.BasisUI
             {
                 if (PlacementInput?.CurrentInputState == null || _tcs == null) return;
 
-                float t = PlacementInput.CurrentInputState.Trigger;
+                float TriggerValue = PlacementInput.CurrentInputState.Trigger;
 
-                if (!_wasDown && t >= triggerDownThreshold)
+                if (!_wasDown && TriggerValue >= BasisTriggerPressure.TriggerDownThreshold)
                 {
                     _wasDown = true;
 
@@ -315,7 +336,7 @@ namespace Basis.BasisUI
                     return;
                 }
 
-                if (_wasDown && t <= triggerUpThreshold)
+                if (_wasDown && TriggerValue <= BasisTriggerPressure.TriggerUpThreshold)
                     _wasDown = false;
             }
             catch (Exception ex)

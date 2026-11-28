@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
 using Basis.Scripts.BasisSdk;
@@ -30,7 +31,8 @@ namespace Basis.Scripts.Avatar
     ///     user-placed jiggle colliders. Destroys excess instances so the avatar
     ///     still renders instead of being fully blocked.
     /// </summary>
-    public static class BasisAvatarPerformanceLimits
+    [AutoStaticsCleanup]
+    public static partial class BasisAvatarPerformanceLimits
     {
         /// <summary>
         /// What the reconcile pass should do with a single remote player after a
@@ -54,6 +56,7 @@ namespace Basis.Scripts.Avatar
         /// avatar tripped at least one enabled limit; <see cref="Reason"/> is a
         /// human-readable summary of the first trip (for nameplate / log display).
         /// </summary>
+        [NoAutoStaticsCleanup]
         public readonly struct Result
         {
             public readonly bool Blocked;
@@ -333,6 +336,11 @@ namespace Basis.Scripts.Avatar
             return Result.Pass;
         }
 
+        public static Result EvaluateForPlayer(BasisBundleConnector connector, bool avatarAlwaysLoaded)
+        {
+            return avatarAlwaysLoaded ? Result.Pass : Evaluate(connector);
+        }
+
         private static int GetComponentCount(BasisBundleConnector.BasisComponentName[] names, string typeName)
         {
             if (names == null) return 0;
@@ -351,7 +359,7 @@ namespace Basis.Scripts.Avatar
         // GetComponentsInChildren<Collider>() which sums all subtypes, so we sum the
         // same set here when predicting whether a limit change would flip anything.
         // JiggleColliderExample is intentionally excluded — it has its own limit.
-        private static readonly string[] UnityColliderMetadataNames =
+        [NoAutoStaticsCleanup] private static readonly string[] UnityColliderMetadataNames =
         {
             "MeshCollider",
             "BoxCollider",
@@ -390,7 +398,9 @@ namespace Basis.Scripts.Avatar
         /// <param name="connector">The bundle metadata for the loaded avatar.</param>
         /// <param name="lastInfo">The player's cached <see cref="PerformanceInfo"/>
         /// from the last load — what was actually trimmed on disk.</param>
-        public static ReconcileAction DetermineAction(BasisBundleConnector connector, in PerformanceInfo lastInfo)
+        /// <param name="avatarAlwaysLoaded">When set, nothing <see cref="Evaluate"/> checks can
+        /// block this player; trim categories are still reconciled.</param>
+        public static ReconcileAction DetermineAction(BasisBundleConnector connector, in PerformanceInfo lastInfo, bool avatarAlwaysLoaded = false)
         {
             if (connector == null)
             {
@@ -411,7 +421,7 @@ namespace Basis.Scripts.Avatar
             // fallback and real. If it stays blocked, trim comparisons are moot — the
             // avatar is on the fallback mesh either way.
             bool wasBlocked = lastInfo.Blocked;
-            bool wouldBeBlocked = Evaluate(connector).Blocked;
+            bool wouldBeBlocked = EvaluateForPlayer(connector, avatarAlwaysLoaded).Blocked;
             if (wasBlocked != wouldBeBlocked)
             {
                 return ReconcileAction.Reload;
@@ -543,102 +553,63 @@ namespace Basis.Scripts.Avatar
                 info.AnimatorsTrimmed = TrimAnimators(components, LimitAnimators, protectedAnimator);
             }
 
-            if (UseLimitLights)
-            {
-                info.LightsTrimmed = TrimComponents<Light>(components, LimitLights);
-            }
-
-            if (UseLimitParticleSystems)
-            {
-                info.ParticleSystemsTrimmed = TrimComponents<ParticleSystem>(components, LimitParticleSystems);
-            }
-
-            if (UseLimitTrailRenderers)
-            {
-                info.TrailRenderersTrimmed = TrimComponents<TrailRenderer>(components, LimitTrailRenderers);
-            }
-
-            if (UseLimitLineRenderers)
-            {
-                info.LineRenderersTrimmed = TrimComponents<LineRenderer>(components, LimitLineRenderers);
-            }
-
-            if (UseLimitCloth)
-            {
-                info.ClothTrimmed = TrimComponents<Cloth>(components, LimitCloth);
-            }
-
+            // One pass over the component list with a type dispatch per element,
+            // instead of one full `is T` scan per enabled category. Categories are
+            // disjoint types, and per-category keep order matches the old
+            // sequential scans because list order is preserved.
             // Unity physics colliders only — JiggleColliderExample is a plain
             // MonoBehaviour and is not a Collider subclass, so it's not picked up here.
-            if (UseLimitColliders)
-            {
-                info.CollidersTrimmed = TrimComponents<Collider>(components, LimitColliders);
-            }
-
-            // Jiggle rigs. Previously enforced at driver ingestion time, but moved
+            // Jiggle rigs were previously enforced at driver ingestion time, but moved
             // here so a single code path covers both initial load (called from
             // BasisAvatarFactory.InitializePlayerAvatar) and in-place reconcile
             // (called from SMModuleAvatarPerformanceLimits after a limit tightened).
             // DestroyImmediate on a live rig triggers JiggleRig.OnDisable → OnRemove
             // which cleanly un-registers the segment from the JigglePhysics tree.
-            if (UseLimitJiggleBones)
-            {
-                info.JiggleRigsTrimmed = TrimComponents<JiggleRig>(components, LimitJiggleBones);
-            }
-
             // CilboxProxy is in the com.cnlohr.cilbox package which this assembly does
-            // not reference, so trim by short type name instead of generic component type.
-            if (UseLimitCilboxBehaviours)
+            // not reference, so it is trimmed by short type name instead.
+            int lightsKept = 0, particlesKept = 0, trailsKept = 0, linesKept = 0, clothKept = 0, collidersKept = 0, jiggleKept = 0, cilboxKept = 0;
+            for (int i = 0; i < components.Count; i++)
             {
-                info.CilboxBehavioursTrimmed = TrimComponentsByName(components, CompCilboxProxy, LimitCilboxBehaviours);
+                Component component = components[i];
+                if (component == null) continue;
+                switch (component)
+                {
+                    case Light light when UseLimitLights:
+                        if (lightsKept < LimitLights) { lightsKept++; }
+                        else { UnityEngine.Object.DestroyImmediate(light); info.LightsTrimmed++; }
+                        break;
+                    case ParticleSystem particles when UseLimitParticleSystems:
+                        if (particlesKept < LimitParticleSystems) { particlesKept++; }
+                        else { UnityEngine.Object.DestroyImmediate(particles); info.ParticleSystemsTrimmed++; }
+                        break;
+                    case TrailRenderer trail when UseLimitTrailRenderers:
+                        if (trailsKept < LimitTrailRenderers) { trailsKept++; }
+                        else { UnityEngine.Object.DestroyImmediate(trail); info.TrailRenderersTrimmed++; }
+                        break;
+                    case LineRenderer line when UseLimitLineRenderers:
+                        if (linesKept < LimitLineRenderers) { linesKept++; }
+                        else { UnityEngine.Object.DestroyImmediate(line); info.LineRenderersTrimmed++; }
+                        break;
+                    case Cloth cloth when UseLimitCloth:
+                        if (clothKept < LimitCloth) { clothKept++; }
+                        else { UnityEngine.Object.DestroyImmediate(cloth); info.ClothTrimmed++; }
+                        break;
+                    case Collider collider when UseLimitColliders:
+                        if (collidersKept < LimitColliders) { collidersKept++; }
+                        else { UnityEngine.Object.DestroyImmediate(collider); info.CollidersTrimmed++; }
+                        break;
+                    case JiggleRig jiggleRig when UseLimitJiggleBones:
+                        if (jiggleKept < LimitJiggleBones) { jiggleKept++; }
+                        else { UnityEngine.Object.DestroyImmediate(jiggleRig); info.JiggleRigsTrimmed++; }
+                        break;
+                    case MonoBehaviour mb when UseLimitCilboxBehaviours && mb.GetType().Name == CompCilboxProxy:
+                        if (cilboxKept < LimitCilboxBehaviours) { cilboxKept++; }
+                        else { UnityEngine.Object.DestroyImmediate(mb); info.CilboxBehavioursTrimmed++; }
+                        break;
+                }
             }
 
             return info;
-        }
-
-        /// <summary>
-        /// Walk every MonoBehaviour on the avatar tree and destroy instances whose
-        /// <see cref="Type.Name"/> matches <paramref name="typeName"/> beyond the
-        /// keep limit. Used for components living in packages this assembly cannot
-        /// reference at compile time (e.g. <c>CilboxProxy</c>).
-        /// </summary>
-        private static int TrimComponentsByName(IReadOnlyList<Component> components, string typeName, int limit)
-        {
-            int kept = 0;
-            int destroyed = 0;
-            for (int i = 0; i < components.Count; i++)
-            {
-                if (!(components[i] is MonoBehaviour mb)) continue;
-                if (mb == null) continue;
-                if (mb.GetType().Name != typeName) continue;
-                if (kept < limit)
-                {
-                    kept++;
-                    continue;
-                }
-                UnityEngine.Object.DestroyImmediate(mb);
-                destroyed++;
-            }
-            return destroyed;
-        }
-
-        private static int TrimComponents<T>(IReadOnlyList<Component> components, int limit) where T : Component
-        {
-            int kept = 0;
-            int destroyed = 0;
-            for (int i = 0; i < components.Count; i++)
-            {
-                if (!(components[i] is T typed)) continue;
-                if (typed == null) continue;
-                if (kept < limit)
-                {
-                    kept++;
-                    continue;
-                }
-                UnityEngine.Object.DestroyImmediate(typed);
-                destroyed++;
-            }
-            return destroyed;
         }
 
         /// <summary>
@@ -750,5 +721,41 @@ namespace Basis.Scripts.Avatar
             if (v >= 1_000) return (v / 1_000d).ToString("0.##") + "k";
             return v.ToString("0.##");
         }
+
+        /// <summary>
+        /// Relative cost of an avatar as it is actually running, for ranking players against each
+        /// other. Each term is a count from the bundle metadata, less whatever the trim pass removed,
+        /// divided by the amount that makes that category a heavy load on its own, so one avatar with
+        /// a dozen lights and another with half a million triangles both land near the top. Covers the
+        /// same work the performance breakdown splits out: draws and skinning (render), jiggle, animators
+        /// and scripts. 0 when the connector is missing.
+        /// </summary>
+        public static float EstimateCost(BasisBundleConnector connector, in PerformanceInfo trimmed)
+        {
+            if (connector == null) return 0f;
+            BasisBundleConnector.BasisMetaData meta = connector.MetaData;
+            BasisBundleConnector.BasisComponentName[] names = meta.ComponentNames;
+
+            float cost = meta.TrianglesCount / 70000f
+                + meta.MaterialCount / 32f
+                + meta.BonesCount / 400f
+                + meta.TextureMemoryBytes / (256f * 1024f * 1024f)
+                + GetComponentCount(names, CompSkinnedMeshRenderer) / 16f
+                + GetComponentCount(names, CompMeshFilter) / 24f
+                + Kept(names, "Light", trimmed.LightsTrimmed) / 1f
+                + Kept(names, "ParticleSystem", trimmed.ParticleSystemsTrimmed) / 16f
+                + Kept(names, "TrailRenderer", trimmed.TrailRenderersTrimmed) / 8f
+                + Kept(names, "LineRenderer", trimmed.LineRenderersTrimmed) / 8f
+                + Kept(names, "Cloth", trimmed.ClothTrimmed) / 1f
+                + Mathf.Max(0, GetUnityColliderCount(names) - trimmed.CollidersTrimmed) / 32f
+                + Kept(names, "JiggleRig", trimmed.JiggleRigsTrimmed) / 16f
+                + Kept(names, CompJiggleColliderExample, trimmed.JiggleCollidersTrimmed) / 32f
+                + Mathf.Max(0, Kept(names, "Animator", trimmed.AnimatorsTrimmed) - 1) / 16f
+                + Kept(names, CompCilboxProxy, trimmed.CilboxBehavioursTrimmed) / 8f;
+            return cost;
+        }
+
+        private static int Kept(BasisBundleConnector.BasisComponentName[] names, string typeName, int trimmedCount) =>
+            Mathf.Max(0, GetComponentCount(names, typeName) - trimmedCount);
     }
 }

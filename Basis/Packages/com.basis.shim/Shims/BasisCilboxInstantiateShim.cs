@@ -21,6 +21,9 @@ namespace Basis.Shims
 	// then reparents/activates — matching the non-cilbox bundle-load path.
 	public static class BasisCilboxInstantiateShim
 	{
+		internal static readonly string SpawnPropsItem = CilboxBasisCommon.MethodItem(typeof(UnityEngine.Object), "Instantiate");
+		internal static BundledContentHolder.Selector SelectorFor(CilboxBasisCommon box) => box is CilboxSceneBasis ? BundledContentHolder.Selector.World : box is CilboxPropBasis ? BundledContentHolder.Selector.Prop : box is CilboxAvatarBasis && CilboxBasisConsent.Permits(box, SpawnPropsItem) ? BundledContentHolder.Selector.Prop : BundledContentHolder.Selector.Avatar;
+		internal static BundledContentHolder.Selector RunningSelector() => SelectorFor(CilboxBasisConsent.TryRunning(out CilboxBasisCommon box) ? box : null);
 		// Called from CilboxPropBasis.CheckMethodAllowed / CilboxSceneBasis.CheckMethodAllowed
 		// to resolve the shim overload that matches the original
 		// UnityEngine.Object.Instantiate call site. Reuses the cilbox usage
@@ -29,15 +32,15 @@ namespace Basis.Shims
 		public static MethodInfo ResolveShim(
 			CilboxUsage usage,
 			String name,
-			Serializee[] parametersIn,
-			Serializee[] genericArgumentsIn,
+			SerializedTypeDescriptor[] parametersIn,
+			SerializedTypeDescriptor[] genericArgumentsIn,
 			String fullSignature )
 		{
 			if( usage == null ) return null;
 			if( name != "Instantiate" && name != "InstantiateAsync" ) return null;
 
-			Type[] parameters = usage.TypeNamesToArrayOfNativeTypes( parametersIn );
-			Type[] genericArguments = usage.TypeNamesToArrayOfNativeTypes( genericArgumentsIn );
+			Type[] parameters = usage.DescriptorsToArrayOfNativeTypes( parametersIn );
+			Type[] genericArguments = usage.DescriptorsToArrayOfNativeTypes( genericArgumentsIn );
 			if( parameters == null ) return null;
 			for( int i = 0; i < parameters.Length; i++ )
 				if( parameters[i] == null ) return null;
@@ -109,8 +112,8 @@ namespace Basis.Shims
 		}
 
 		// ------------------------------------------------------------------
-		// Core pipeline: delegate to ContentPoliceControl with the prop
-		// selector and the UnityEvent scrub opt-in, using the canonical
+		// Core pipeline: delegate to ContentPoliceControl with the calling
+		// box's selector and the UnityEvent scrub opt-in, using the canonical
 		// disabled host wired on BasisFramework.prefab.
 		// ------------------------------------------------------------------
 
@@ -159,6 +162,11 @@ namespace Basis.Shims
 				ChangeCollidersToCorrectLayer = false,
 			};
 
+			BundledContentHolder.Selector selector = SelectorFor( CilboxBasisConsent.TryRunning( out CilboxBasisCommon box ) ? box : null );
+			int rendererLayer = -1;
+			if( box is CilboxAvatarBasis && selector == BundledContentHolder.Selector.Avatar )
+				rendererLayer = CilboxBasisConsent.ForLocalPlayer( box, box.gameObject ) ? BasisLayerMapper.LocalAvatarLayer : BasisLayerMapper.RemoteAvatarLayer;
+
 			GameObject sanitizedClone = ContentPoliceControl.ContentControl(
 				mgmt.CreationGameobject,
 				rootPrefab,
@@ -167,8 +175,9 @@ namespace Basis.Shims
 				spawnRot,
 				false,
 				Vector3.zero,
-				BundledContentHolder.Selector.Prop,
-				parent );
+				selector,
+				parent,
+				rendererLayer: rendererLayer );
 
 			if( sanitizedClone == null ) return null;
 

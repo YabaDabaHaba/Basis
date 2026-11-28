@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Network.Core.Compression;
 using Basis.Scripts.Networking;
 using System;
@@ -12,87 +13,138 @@ using Unity.Mathematics;
 /// Remote network driver that:
 /// 1) Interpolates prev->target pose (pos/scale/rot) per remote player
 /// 2) 1€-filters pose position + rotation per player
-/// 3) Interpolates bone rotation deltas (nlerp) and 1€-filters them per bone
+/// 3) Interpolates bone rotation deltas (Catmull-Rom) with an adaptive low-pass per bone
 /// 4) Computes scaled body position for the avatar root
 ///
 /// Replaces muscle-based interpolation with per-bone quaternion delta interpolation.
 /// </summary>
-public static class BasisRemoteNetworkDriver
+[AutoStaticsCleanup]
+public static partial class BasisRemoteNetworkDriver
 {
+    /// <summary>
+    /// Hard ceiling on a slot index, not an allocation size. Slots are keyed by playerId, which the
+    /// server picks and which is a ushort, so this is the widest key that can ever arrive.
+    /// </summary>
     public const int FixedCapacity = ushort.MaxValue;
+    /// <summary>
+    /// Slots allocated up front. The arrays used to be built at FixedCapacity on every client at
+    /// boot: 65535 * BoneCount quaternions is 51 MiB per bone array, five of those plus the
+    /// per-player and effector arrays is roughly 300 MB of Allocator.Persistent reserved before a
+    /// single remote joined, on desktop and Android alike. Worse, the region is keyed by a
+    /// SERVER-CHOSEN id, so a server handing out a high playerId walked EnsureInitialized across
+    /// millions of slots on one frame and committed all of it. Capacity now tracks the ids actually
+    /// in the room and doubles from here.
+    /// </summary>
+    public const int InitialCapacity = 256;
+    /// <summary>
+    /// Slots kept live past the observed high-water. BeginWrite is the only place that may
+    /// reallocate (the parallel receiver pass writes through pointers cached by
+    /// PublishWritePointers, so moving the arrays anywhere else is a use-after-free), and the
+    /// calibration seed paths run between frames. The headroom means a joining id lands in already
+    /// allocated space instead of needing a grow those paths are not allowed to perform.
+    /// </summary>
+    public const int CapacityHeadroom = 64;
+    /// <summary>
+    /// Ceiling on how far growth will follow a playerId, taken from the cap the server itself
+    /// advertises (Configuration.PeerLimit, pushed on connect and on every admin change).
+    /// <para>Capacity is proportional to the largest id handed out, and nothing stops a server from
+    /// giving its first joiner 65534 purely to make the client allocate: that is the same 300 MB by
+    /// another route. A fixed ceiling cannot separate that from a real 65535-cap room, and PeerLimit
+    /// defaults to ushort.MaxValue, so any number small enough to be a defence silently costs a
+    /// legitimately large server every player above it. Bounding by the server's own declared limit
+    /// keeps honest rooms exact at any size and still refuses ids a server has said cannot exist.
+    /// The default is permissive, which is the right way to fail: a room only pays for ids that
+    /// actually arrive.</para>
+    /// </summary>
+    static int CapacityCeiling()
+    {
+        int declared = BasisNetworkModeration.ServerPeerLimit;
+        if (declared <= 0) return FixedCapacity;
+        return math.clamp(declared, InitialCapacity, FixedCapacity);
+    }
     public const int BoneCount = BasisBoneRotationCompression.SyncBoneCount; // 54
+    /// <summary>Currently allocated slot count. Every index guard in this file bounds against this,
+    /// not FixedCapacity. Only BeginWrite may change it.</summary>
+    static int _capacity;
+    public static int Capacity => _capacity;
 
     // ─── INPUTS (4 control points p0..p3 for Catmull-Rom; p1=prev=Current, p2=target=Next) ───
-    static NativeArray<float3> _p0Positions;
-    static NativeArray<float3> _prevPositions;
-    static NativeArray<float3> _targetPositions;
-    static NativeArray<float3> _p3Positions;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _p0Positions;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _prevPositions;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _targetPositions;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _p3Positions;
 
-    static NativeArray<float3> _prevScales;
-    static NativeArray<float3> _targetScales;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _prevScales;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _targetScales;
 
-    static NativeArray<quaternion> _p0Rotations;
-    static NativeArray<quaternion> _prevRotations;
-    static NativeArray<quaternion> _targetRotations;
-    static NativeArray<quaternion> _p3Rotations;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _p0Rotations;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _prevRotations;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _targetRotations;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _p3Rotations;
 
     // Hips local-position delta (vs TPose) — interpolated alongside the root
     // pose so seated/IK overrides on the local rig reach remotes smoothly.
-    static NativeArray<float3> _prevHipsDelta;
-    static NativeArray<float3> _targetHipsDelta;
-    static NativeArray<float3> _outHipsDelta;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _prevHipsDelta;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _targetHipsDelta;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _outHipsDelta;
 
     // Hips local-rotation delta (vs TPose). Carries hips orientation — hips is
     // excluded from the bone packet's BONE_WRITE_ORDER so this is the only
     // channel that reproduces twist/lean of the hips bone independent of root.
-    static NativeArray<quaternion> _prevHipsRotDelta;
-    static NativeArray<quaternion> _targetHipsRotDelta;
-    static NativeArray<quaternion> _outHipsRotDelta;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _prevHipsRotDelta;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _targetHipsRotDelta;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _outHipsRotDelta;
 
-    static NativeArray<double> _interpolationTimes;
-    static NativeArray<double> _deltaTimes;
+    [NoAutoStaticsCleanup] static NativeArray<double> _interpolationTimes;
+    [NoAutoStaticsCleanup] static NativeArray<double> _deltaTimes;
 
     // ─── RAW INTERPOLATED OUTPUTS ───
-    static NativeArray<float3> _outPositions;
-    static NativeArray<float3> _outScales;
-    static NativeArray<quaternion> _outRotations;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _outPositions;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _outScales;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _outRotations;
 
     // ─── FILTERED POSE OUTPUTS ───
-    static NativeArray<float3> _filteredPositions;
-    static NativeArray<quaternion> _filteredRotations;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _filteredPositions;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _filteredRotations;
 
-    static NativeArray<byte> _poseFilterSeeded;
-    static NativeArray<float3> _posPrevRaw;
-    static NativeArray<float3> _posPrevFiltered;
-    static NativeArray<float3> _posPrevDerivFiltered;
-    static NativeArray<quaternion> _rotPrevRaw;
-    static NativeArray<quaternion> _rotPrevFiltered;
-    static NativeArray<float2> _rotDerivFilter;
+    [NoAutoStaticsCleanup] static NativeArray<byte> _poseFilterSeeded;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _posPrevRaw;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _posPrevFiltered;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _posPrevDerivFiltered;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _rotPrevRaw;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _rotPrevFiltered;
+    [NoAutoStaticsCleanup] static NativeArray<float2> _rotDerivFilter;
 
     // ─── SCALED BODY ───
-    static NativeArray<float> _humanScales;
-    static NativeArray<float3> _scaledBodyPositions;
+    [NoAutoStaticsCleanup] static NativeArray<float> _humanScales;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _scaledBodyPositions;
 
     // ─── SCALE CHANGE ───
-    static NativeArray<bool> _HasScaleChange;
-    static NativeArray<float3> _lastAppliedScales;
+    [NoAutoStaticsCleanup] static NativeArray<bool> _HasScaleChange;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _lastAppliedScales;
 
     // ─── BONE ROTATIONS (Catmull-Rom over 4 control points; heavy 1€ filter removed) ───
     // Flat arrays: [player0_bone0, ..., player0_bone(N-1), player1_bone0, ...]
-    static NativeArray<quaternion> _p0BoneRotations;      // neighbour before the window (start tangent)
-    static NativeArray<quaternion> _prevBoneRotations;    // p1 = window start (Current)
-    static NativeArray<quaternion> _targetBoneRotations;  // p2 = window end   (Next)
-    static NativeArray<quaternion> _p3BoneRotations;      // neighbour after the window (end tangent)
-    static NativeArray<quaternion> _outBoneRotations;     // final interpolated bone deltas (read by compose)
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _p0BoneRotations;      // neighbour before the window (start tangent)
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _prevBoneRotations;    // p1 = window start (Current)
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _targetBoneRotations;  // p2 = window end   (Next)
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _p3BoneRotations;      // neighbour after the window (end tangent)
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _outBoneRotations;     // final interpolated bone deltas (read by compose)
 
     // LOD skip flag per player
-    static NativeArray<byte> _skipBones;
+    [NoAutoStaticsCleanup] static NativeArray<byte> _skipBones;
 
     // End-effector IK inputs, playerId-keyed (mask [playerId]; offset/tipRot [playerId*4 + effector]).
-    static NativeArray<byte> _effMask;
-    static NativeArray<float3> _effOffset;
-    static NativeArray<quaternion> _effTipRot;
-    static IntPtr _ptrEffMask, _ptrEffOffset, _ptrEffTipRot;
+    [NoAutoStaticsCleanup] static NativeArray<byte> _effMask;
+    [NoAutoStaticsCleanup] static NativeArray<float3> _effOffset;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _effTipRot;
+    [NoAutoStaticsCleanup] static IntPtr _ptrEffMask, _ptrEffOffset, _ptrEffTipRot;
+    // The window's two bracketing effector frames, same layout as _effOffset/_effTipRot. Written by
+    // the receiver whenever its window slides; InterpolateEffectorInputsJob blends them into the IK
+    // inputs on a worker, so the per-frame interpolation no longer runs per player on the main thread.
+    [NoAutoStaticsCleanup] static NativeArray<float3> _effCurOffset, _effNxtOffset;
+    [NoAutoStaticsCleanup] static NativeArray<quaternion> _effCurTipRot, _effNxtTipRot;
+    [NoAutoStaticsCleanup] static IntPtr _ptrEffCurOffset, _ptrEffNxtOffset, _ptrEffCurTipRot, _ptrEffNxtTipRot;
 
     // State
     static bool _initialized;
@@ -101,36 +153,36 @@ public static class BasisRemoteNetworkDriver
     public static JobHandle oneEuroJob;
 
     // ─── CACHED READ POINTERS ───
-    static IntPtr _ptrScaleChange;
-    static IntPtr _ptrFilteredRotations;
-    static IntPtr _ptrScaledBodyPositions;
-    static IntPtr _ptrFilteredBoneRotations;
-    static IntPtr _ptrOutScales;
+    [NoAutoStaticsCleanup] static IntPtr _ptrScaleChange;
+    [NoAutoStaticsCleanup] static IntPtr _ptrFilteredRotations;
+    [NoAutoStaticsCleanup] static IntPtr _ptrScaledBodyPositions;
+    [NoAutoStaticsCleanup] static IntPtr _ptrFilteredBoneRotations;
+    [NoAutoStaticsCleanup] static IntPtr _ptrOutScales;
 
     // ─── CACHED WRITE POINTERS ───
-    static IntPtr _ptrInterpolationTimes;
-    static IntPtr _ptrDeltaTimes;
-    static IntPtr _ptrHumanScales;
-    static IntPtr _ptrP0Positions;
-    static IntPtr _ptrPrevPositions;
-    static IntPtr _ptrTargetPositions;
-    static IntPtr _ptrP3Positions;
-    static IntPtr _ptrPrevScales;
-    static IntPtr _ptrTargetScales;
-    static IntPtr _ptrP0Rotations;
-    static IntPtr _ptrPrevRotations;
-    static IntPtr _ptrTargetRotations;
-    static IntPtr _ptrP3Rotations;
-    static IntPtr _ptrP0BoneRotations;
-    static IntPtr _ptrPrevBoneRotations;
-    static IntPtr _ptrTargetBoneRotations;
-    static IntPtr _ptrP3BoneRotations;
-    static IntPtr _ptrPrevHipsDelta;
-    static IntPtr _ptrTargetHipsDelta;
-    static IntPtr _ptrPrevHipsRotDelta;
-    static IntPtr _ptrTargetHipsRotDelta;
-    static IntPtr _ptrPoseFilterSeeded;
-    static IntPtr _ptrSkipBones;
+    [NoAutoStaticsCleanup] static IntPtr _ptrInterpolationTimes;
+    [NoAutoStaticsCleanup] static IntPtr _ptrDeltaTimes;
+    [NoAutoStaticsCleanup] static IntPtr _ptrHumanScales;
+    [NoAutoStaticsCleanup] static IntPtr _ptrP0Positions;
+    [NoAutoStaticsCleanup] static IntPtr _ptrPrevPositions;
+    [NoAutoStaticsCleanup] static IntPtr _ptrTargetPositions;
+    [NoAutoStaticsCleanup] static IntPtr _ptrP3Positions;
+    [NoAutoStaticsCleanup] static IntPtr _ptrPrevScales;
+    [NoAutoStaticsCleanup] static IntPtr _ptrTargetScales;
+    [NoAutoStaticsCleanup] static IntPtr _ptrP0Rotations;
+    [NoAutoStaticsCleanup] static IntPtr _ptrPrevRotations;
+    [NoAutoStaticsCleanup] static IntPtr _ptrTargetRotations;
+    [NoAutoStaticsCleanup] static IntPtr _ptrP3Rotations;
+    [NoAutoStaticsCleanup] static IntPtr _ptrP0BoneRotations;
+    [NoAutoStaticsCleanup] static IntPtr _ptrPrevBoneRotations;
+    [NoAutoStaticsCleanup] static IntPtr _ptrTargetBoneRotations;
+    [NoAutoStaticsCleanup] static IntPtr _ptrP3BoneRotations;
+    [NoAutoStaticsCleanup] static IntPtr _ptrPrevHipsDelta;
+    [NoAutoStaticsCleanup] static IntPtr _ptrTargetHipsDelta;
+    [NoAutoStaticsCleanup] static IntPtr _ptrPrevHipsRotDelta;
+    [NoAutoStaticsCleanup] static IntPtr _ptrTargetHipsRotDelta;
+    [NoAutoStaticsCleanup] static IntPtr _ptrPoseFilterSeeded;
+    [NoAutoStaticsCleanup] static IntPtr _ptrSkipBones;
 
     /// <summary>
     /// Mark a player index to skip bone interpolation on the next Compute().
@@ -139,7 +191,7 @@ public static class BasisRemoteNetworkDriver
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe void SetSkipMuscles(int index, bool skip)
     {
-        if (_initialized && (uint)index < FixedCapacity)
+        if (_initialized && (uint)index < _capacity)
             ((byte*)(void*)_ptrSkipBones)[index] = skip ? (byte)1 : (byte)0;
     }
 
@@ -178,6 +230,9 @@ public static class BasisRemoteNetworkDriver
 
     static void EnsureInitialized(int count)
     {
+        // Never seed past what is allocated: EnsureSlotInitialized is handed a raw playerId and
+        // only BeginWrite is allowed to widen the arrays.
+        count = math.min(count, _capacity);
         if (count <= _initializedCount) return;
         for (int i = _initializedCount; i < count; i++)
         {
@@ -237,7 +292,7 @@ public static class BasisRemoteNetworkDriver
     {
         if (_initialized) return;
         _allocator = allocator;
-        AllocateAll(FixedCapacity);
+        AllocateAll(InitialCapacity);
         _initializedCount = 0;
         _initialized = true;
     }
@@ -250,10 +305,43 @@ public static class BasisRemoteNetworkDriver
         _initialized = false;
     }
 
-    public static unsafe void BeginWrite()
+    public static void BeginWrite()
     {
         if (!_initialized) return;
-        EnsureInitialized(math.clamp(BasisNetworkPlayers.LargestNetworkReceiverID + 1, 0, FixedCapacity));
+        int required = math.clamp(BasisNetworkPlayers.LargestNetworkReceiverID + 1, 0, FixedCapacity);
+        // The only growth point the parallel receiver pass depends on. LargestNetworkReceiverID is
+        // computed in phase 1 over the same snapshot phase 2 iterates, so covering it here is what
+        // lets every hot-path setter bounds-check against _capacity and drop rather than grow.
+        EnsureCapacity(required);
+        EnsureInitialized(required);
+        PublishWritePointers();
+    }
+
+    /// <summary>
+    /// Caches a raw pointer to each input buffer.
+    ///
+    /// Also called from AllocateAll — before Initialize() flips _initialized — and paired with
+    /// ClearPointers() in DisposeAll, so the invariant every pointer accessor below relies on
+    /// holds: <c>_initialized</c> implies the pointers are live. These used to be published only
+    /// here, on a per-frame call. Anything that reached SetFrameInputs / SetFrameTiming /
+    /// SetSkipMuscles / ResetPoseFilter / WriteEffectorInputs / ClearEffectorMask or an output
+    /// getter between Initialize() and that frame's BeginWrite — a calibration callback landing on
+    /// a join frame, or any frame where BeginNetworkCompute returned early while
+    /// SimulateNetworkApply still ran — dereferenced IntPtr.Zero. All of those guard on
+    /// _initialized and the index only, so nothing caught it: the store is a raw pointer write the
+    /// job safety system never sees.
+    ///
+    /// Published at every allocation, which is the first one plus each BeginWrite growth. Those are
+    /// the only points the arrays move: BeginWrite runs after the parallel receiver pass has been
+    /// joined, so no worker is mid-write through the previous set. Shutdown() frees them and clears
+    /// these.
+    ///
+    /// Split from <see cref="PublishReadPointers"/> deliberately: the output buffers are written by
+    /// oneEuroJob, so taking a read handle on them here — before Apply() fences it — is what the
+    /// safety system exists to reject.
+    /// </summary>
+    static unsafe void PublishWritePointers()
+    {
         _ptrInterpolationTimes = (IntPtr)_interpolationTimes.GetUnsafePtr();
         _ptrDeltaTimes = (IntPtr)_deltaTimes.GetUnsafePtr();
         _ptrHumanScales = (IntPtr)_humanScales.GetUnsafePtr();
@@ -279,6 +367,47 @@ public static class BasisRemoteNetworkDriver
         _ptrEffMask = (IntPtr)_effMask.GetUnsafePtr();
         _ptrEffOffset = (IntPtr)_effOffset.GetUnsafePtr();
         _ptrEffTipRot = (IntPtr)_effTipRot.GetUnsafePtr();
+        _ptrEffCurOffset = (IntPtr)_effCurOffset.GetUnsafePtr();
+        _ptrEffNxtOffset = (IntPtr)_effNxtOffset.GetUnsafePtr();
+        _ptrEffCurTipRot = (IntPtr)_effCurTipRot.GetUnsafePtr();
+        _ptrEffNxtTipRot = (IntPtr)_effNxtTipRot.GetUnsafePtr();
+    }
+
+    /// <summary>
+    /// Caches a raw pointer to each interpolation output. Callers must have fenced oneEuroJob
+    /// first (BeginRead does, via Apply); see <see cref="PublishWritePointers"/> for why the two
+    /// sets are separate and for the lifetime invariant they share.
+    /// </summary>
+    static unsafe void PublishReadPointers()
+    {
+        _ptrScaleChange = (IntPtr)_HasScaleChange.GetUnsafeReadOnlyPtr();
+        _ptrFilteredRotations = (IntPtr)_filteredRotations.GetUnsafeReadOnlyPtr();
+        _ptrFilteredPositions = (IntPtr)_filteredPositions.GetUnsafeReadOnlyPtr();
+        _ptrScaledBodyPositions = (IntPtr)_scaledBodyPositions.GetUnsafeReadOnlyPtr();
+        _ptrFilteredBoneRotations = (IntPtr)_outBoneRotations.GetUnsafeReadOnlyPtr();
+        _ptrOutScales = (IntPtr)_outScales.GetUnsafeReadOnlyPtr();
+        _ptrSkipBones = (IntPtr)_skipBones.GetUnsafePtr();
+    }
+
+    /// <summary>
+    /// Drops every cached pointer so a post-Shutdown call can't reach freed memory. Pairs with
+    /// the publish pair; the accessors still gate on _initialized, this is the second belt.
+    /// </summary>
+    static void ClearPointers()
+    {
+        _ptrInterpolationTimes = _ptrDeltaTimes = _ptrHumanScales = IntPtr.Zero;
+        _ptrP0Positions = _ptrPrevPositions = _ptrTargetPositions = _ptrP3Positions = IntPtr.Zero;
+        _ptrPrevScales = _ptrTargetScales = IntPtr.Zero;
+        _ptrP0Rotations = _ptrPrevRotations = _ptrTargetRotations = _ptrP3Rotations = IntPtr.Zero;
+        _ptrP0BoneRotations = _ptrPrevBoneRotations = IntPtr.Zero;
+        _ptrTargetBoneRotations = _ptrP3BoneRotations = IntPtr.Zero;
+        _ptrPrevHipsDelta = _ptrTargetHipsDelta = IntPtr.Zero;
+        _ptrPrevHipsRotDelta = _ptrTargetHipsRotDelta = IntPtr.Zero;
+        _ptrPoseFilterSeeded = _ptrSkipBones = IntPtr.Zero;
+        _ptrEffMask = _ptrEffOffset = _ptrEffTipRot = IntPtr.Zero;
+        _ptrEffCurOffset = _ptrEffNxtOffset = _ptrEffCurTipRot = _ptrEffNxtTipRot = IntPtr.Zero;
+        _ptrScaleChange = _ptrFilteredRotations = _ptrFilteredPositions = IntPtr.Zero;
+        _ptrScaledBodyPositions = _ptrFilteredBoneRotations = _ptrOutScales = IntPtr.Zero;
     }
 
     /// <summary>
@@ -291,11 +420,14 @@ public static class BasisRemoteNetworkDriver
     /// Call this at calibration, before the player is registered with RemoteBoneJobSystem.
     /// Completes any in-flight oneEuroJob first (same reason as SeedScaleState): EnsureInitialized
     /// writes arrays the job touches.
+    /// <para>Bounded by the allocated capacity, not FixedCapacity: only BeginWrite may widen the
+    /// arrays, and it leaves CapacityHeadroom slots past the high-water so a joining id is already
+    /// covered. An id past that is dropped here and picked up by the next BeginWrite instead.</para>
     /// </summary>
     public static void EnsureSlotInitialized(int playerId)
     {
         if (!_initialized) return;
-        if ((uint)playerId >= FixedCapacity) return;
+        if ((uint)playerId >= _capacity) return;
         oneEuroJob.Complete();
         EnsureInitialized(playerId + 1);
         ResetBoneShimmerFilter(playerId);
@@ -309,7 +441,7 @@ public static class BasisRemoteNetworkDriver
     /// </summary>
     public static unsafe void ResetBoneShimmerFilter(int index)
     {
-        if (!_initialized || (uint)index >= FixedCapacity) return;
+        if (!_initialized || (uint)index >= _capacity) return;
         int baseOffset = index * BoneCount;
         quaternion* p = (quaternion*)_outBoneRotations.GetUnsafePtr() + baseOffset;
         for (int b = 0; b < BoneCount; b++) p[b] = new quaternion(0f, 0f, 0f, 0f);
@@ -319,7 +451,7 @@ public static class BasisRemoteNetworkDriver
     public static unsafe void ResetPoseFilter(int index)
     {
         if (!_initialized) return;
-        if ((uint)index >= FixedCapacity) return;
+        if ((uint)index >= _capacity) return;
         ((byte*)(void*)_ptrPoseFilterSeeded)[index] = 0;
     }
 
@@ -345,13 +477,53 @@ public static class BasisRemoteNetworkDriver
     public static unsafe void SeedScaleState(int index, float3 seed)
     {
         if (!_initialized) return;
-        if ((uint)index >= FixedCapacity) return;
+        if ((uint)index >= _capacity) return;
         oneEuroJob.Complete();
         ((float3*)_prevScales.GetUnsafePtr())[index] = seed;
         ((float3*)_targetScales.GetUnsafePtr())[index] = seed;
         ((float3*)_outScales.GetUnsafePtr())[index] = seed;
         ((float3*)_lastAppliedScales.GetUnsafePtr())[index] = seed;
         ((byte*)_HasScaleChange.GetUnsafePtr())[index] = 0;
+    }
+
+    /// <summary>
+    /// Seeds all hips-world pose state for a player slot to a known-good pose.
+    /// Call at calibration time with the latest stashed network pose, immediately after
+    /// snapping the avatar's hips onto it, so the first UpdateAllAvatarsJob tick (before
+    /// SetFrameInputs has seeded the real interp window) outputs that same pose instead of
+    /// the slot's zero init.
+    ///
+    /// Without this seed: prev/target positions hold float3.zero on a fresh slot, so the very
+    /// next LateUpdate's bone jobs write the avatar that was just installed to the world
+    /// origin. The receiver needs BOTH a Current and a Next buffer before ComputeData will
+    /// touch the interp window, so a joining player's fallback avatar stands at (0,0,0) until
+    /// its second pose packet lands, then pops into place. The scale channel had the same
+    /// failure mode; see <see cref="SeedScaleState"/>.
+    ///
+    /// Clears the 1€ seeded flag so the pose filter restarts from this pose rather than
+    /// easing over from the previous occupant's filtered state.
+    ///
+    /// Completes any in-flight oneEuroJob first for the same reason as
+    /// <see cref="SeedScaleState"/>: these arrays are read and written by jobs it covers.
+    /// </summary>
+    public static unsafe void SeedPoseState(int index, float3 hipsWorldPosition, quaternion hipsWorldRotation)
+    {
+        if (!_initialized) return;
+        if ((uint)index >= _capacity) return;
+        oneEuroJob.Complete();
+        ((float3*)_p0Positions.GetUnsafePtr())[index] = hipsWorldPosition;
+        ((float3*)_prevPositions.GetUnsafePtr())[index] = hipsWorldPosition;
+        ((float3*)_targetPositions.GetUnsafePtr())[index] = hipsWorldPosition;
+        ((float3*)_p3Positions.GetUnsafePtr())[index] = hipsWorldPosition;
+        ((float3*)_outPositions.GetUnsafePtr())[index] = hipsWorldPosition;
+        ((float3*)_filteredPositions.GetUnsafePtr())[index] = hipsWorldPosition;
+        ((quaternion*)_p0Rotations.GetUnsafePtr())[index] = hipsWorldRotation;
+        ((quaternion*)_prevRotations.GetUnsafePtr())[index] = hipsWorldRotation;
+        ((quaternion*)_targetRotations.GetUnsafePtr())[index] = hipsWorldRotation;
+        ((quaternion*)_p3Rotations.GetUnsafePtr())[index] = hipsWorldRotation;
+        ((quaternion*)_outRotations.GetUnsafePtr())[index] = hipsWorldRotation;
+        ((quaternion*)_filteredRotations.GetUnsafePtr())[index] = hipsWorldRotation;
+        ((byte*)_poseFilterSeeded.GetUnsafePtr())[index] = 0;
     }
 
     /// <summary>
@@ -366,7 +538,7 @@ public static class BasisRemoteNetworkDriver
     public static unsafe void ResetScaleTracking(int index)
     {
         if (!_initialized) return;
-        if ((uint)index >= FixedCapacity) return;
+        if ((uint)index >= _capacity) return;
         oneEuroJob.Complete();
         ((float3*)_lastAppliedScales.GetUnsafePtr())[index] = new float3(float.NegativeInfinity);
         ((byte*)_HasScaleChange.GetUnsafePtr())[index] = 0;
@@ -376,7 +548,7 @@ public static class BasisRemoteNetworkDriver
     public static unsafe void SetFrameTiming(int index, double interpolationTime, double deltaTimeSeconds)
     {
         if (!_initialized) return;
-        if ((uint)index >= FixedCapacity) return;
+        if ((uint)index >= _capacity) return;
         ((double*)(void*)_ptrInterpolationTimes)[index] = interpolationTime;
         ((double*)(void*)_ptrDeltaTimes)[index] = deltaTimeSeconds;
     }
@@ -398,7 +570,7 @@ public static class BasisRemoteNetworkDriver
         NativeArray<quaternion> targetBoneRots, NativeArray<quaternion> p3BoneRots)
     {
         if (!_initialized) return;
-        if ((uint)index >= FixedCapacity) return;
+        if ((uint)index >= _capacity) return;
         ((float*)(void*)_ptrHumanScales)[index] = humanScale;
         ((float3*)(void*)_ptrP0Positions)[index] = p0Pos;
         ((float3*)(void*)_ptrPrevPositions)[index] = prevPos;
@@ -414,6 +586,12 @@ public static class BasisRemoteNetworkDriver
         ((float3*)(void*)_ptrTargetHipsDelta)[index] = targetHipsDelta;
         ((quaternion*)(void*)_ptrPrevHipsRotDelta)[index] = prevHipsRotDelta;
         ((quaternion*)(void*)_ptrTargetHipsRotDelta)[index] = targetHipsRotDelta;
+
+        // The four copies below read BoneCount quaternions straight off each source's buffer
+        // pointer, so a caller handing over a default (uncreated) or short array would memcpy from
+        // null / past the end. Length is 0 on an uncreated NativeArray, so this covers both.
+        if (p0BoneRots.Length < BoneCount || prevBoneRots.Length < BoneCount
+            || targetBoneRots.Length < BoneCount || p3BoneRots.Length < BoneCount) return;
 
         int bytes = BoneCount * UnsafeUtility.SizeOf<quaternion>();
         int baseOffset = index * BoneCount;
@@ -439,7 +617,7 @@ public static class BasisRemoteNetworkDriver
         oneEuroJob.Complete();
 
         int num = BasisNetworkPlayers.LargestNetworkReceiverID + 1;
-        num = math.clamp(num, 0, FixedCapacity);
+        num = math.clamp(num, 0, _capacity);
 
         // Same adaptive batch as BasisRemoteBoneDriver: a fixed 128 packs any lobby under
         // 128 players into a single chunk, so one worker ran the lot.
@@ -517,8 +695,7 @@ public static class BasisRemoteNetworkDriver
             OutputBones = _outBoneRotations,
             FilterMinCutoffHz = BoneFilterMinCutoffHz,
             HeadFilterMinCutoffHz = HeadBoneFilterMinCutoffHz,
-            FilterBeta = BoneFilterBeta,
-            BoneCountPerAvatar = BoneCount
+            FilterBeta = BoneFilterBeta
         }.Schedule(num * BoneCount, 128);
 
         oneEuroJob = JobHandle.CombineDependencies(boneInterpJob, scaledBodyJob);
@@ -532,16 +709,16 @@ public static class BasisRemoteNetworkDriver
         oneEuroJob.Complete();
     }
 
-    public static unsafe void BeginRead()
+    /// <summary>
+    /// Refreshes the output pointers for the frame's read phase. <see cref="PublishReadPointers"/>
+    /// also runs at every allocation, so a getter reached before this is still pointed at live
+    /// memory; this is the read-phase marker and the republish after a BeginWrite growth.
+    /// Callers fence oneEuroJob first (Apply).
+    /// </summary>
+    public static void BeginRead()
     {
         if (!_initialized) return;
-        _ptrScaleChange = (IntPtr)_HasScaleChange.GetUnsafeReadOnlyPtr();
-        _ptrFilteredRotations = (IntPtr)_filteredRotations.GetUnsafeReadOnlyPtr();
-        _ptrFilteredPositions = (IntPtr)_filteredPositions.GetUnsafeReadOnlyPtr();
-        _ptrScaledBodyPositions = (IntPtr)_scaledBodyPositions.GetUnsafeReadOnlyPtr();
-        _ptrFilteredBoneRotations = (IntPtr)_outBoneRotations.GetUnsafeReadOnlyPtr();
-        _ptrOutScales = (IntPtr)_outScales.GetUnsafeReadOnlyPtr();
-        _ptrSkipBones = (IntPtr)_skipBones.GetUnsafePtr();
+        PublishReadPointers();
     }
 
     /// <summary>Base pointer to the per-player skip flags (valid after BeginRead); null if uninitialized.</summary>
@@ -565,7 +742,7 @@ public static class BasisRemoteNetworkDriver
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void SetFilteredHipsOverride(int index, float3 position, quaternion rotation)
     {
-        if (!_initialized || (uint)index >= FixedCapacity) return;
+        if (!_initialized || (uint)index >= _capacity) return;
         _filteredPositions[index] = position;
         _filteredRotations[index] = rotation;
     }
@@ -578,10 +755,17 @@ public static class BasisRemoteNetworkDriver
     ///   3. Reads filtered hips local deltas (no separate temp buffer)
     ///   4. Reads per-player TPose hips local pos/rot from caller-supplied arrays
     ///   5. Derives the root world pose via inverse math (conjugate, not inverse)
+    ///   6. Walks the baked hips→head chain for the head's WORLD pose
     /// Replaces what used to be three separate dispatches (BulkCopyHipsAndScale,
     /// BulkCopyHipsLocalDeltas, ComputeRootFromHipsJob). Saves dispatch
     /// overhead at thousand-player scale and removes a round-trip through two
     /// persistent temp buffers, keeping each player's work in cache.
+    ///
+    /// Step 6 is what let GatherHeadJob go. Everything the head pose depends on is already loaded
+    /// here — the hips world pose in step 1, the avatar scale in step 2, and the same rig-neutral
+    /// bone rotations plus decode operators the skeleton pass consumes — so composing it costs a
+    /// handful of quaternion multiplies per player instead of an IJobParallelForTransform that
+    /// could only ever read the PREVIOUS frame's apply.
     /// </summary>
     [BurstCompile]
     struct BulkCopyHipsAndDeriveJob : IJobParallelFor
@@ -597,6 +781,18 @@ public static class BasisRemoteNetworkDriver
         [ReadOnly] public NativeArray<quaternion> HipsDecodePre;
         [ReadOnly] public NativeArray<quaternion> HipsDecodePost;
 
+        // ─── Head-chain FK ───
+        [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<quaternion> SrcBoneRotations;
+        [ReadOnly] public NativeArray<HeadChainLink> HeadChain;
+        [ReadOnly] public NativeArray<HeadChainHeader> HeadChainHeaders;
+        [ReadOnly] public NativeArray<quaternion> BoneDecodePre;
+        [ReadOnly] public NativeArray<quaternion> BoneDecodePost;
+        [WriteOnly] public NativeArray<float3> DstHeadWorldPos;
+        [WriteOnly] public NativeArray<quaternion> DstHeadWorldRot;
+        public int HeadChainStride;
+        public int BoneCount;
+        public int CapacityFixed;
+
         [WriteOnly] public NativeArray<float3> DstHipsWorldPos;
         [WriteOnly] public NativeArray<quaternion> DstHipsWorldRot;
         [WriteOnly] public NativeArray<float3> DstScaleOut;
@@ -608,26 +804,89 @@ public static class BasisRemoteNetworkDriver
         {
             int key = PlayerKeys[i];
 
-            // 1+2: hips world + scale fan-out
-            float3 hipsWorldPos = SrcHipsWorldPos[key];
-            quaternion hipsWorldRot = SrcHipsWorldRot[key];
-            float3 scale = SrcScale[key];
+            // A live key can sit past the allocated slots two ways: the key array gains a row the
+            // moment a player registers while capacity only ever widens in BeginWrite, and the
+            // ceiling follows a peer limit the server may lower below ids that are already
+            // connected. Every setter on this class drops such a key rather than growing, and the
+            // sibling jobs guard the same way — reading it unguarded aborts the process, because a
+            // Burst job cannot throw.
+            bool keyValid = (uint)key < (uint)CapacityFixed;
+
+            // Neutral values are the ones EnsureInitialized stamps on a slot, so a key with no
+            // storage behaves exactly like a player whose first pose has not landed yet.
+            float3 hipsWorldPos = float3.zero;
+            quaternion hipsWorldRot = quaternion.identity;
+            float3 scale = new float3(1f, 1f, 1f);
+            float3 hipsLocalPosDelta = float3.zero;
+            quaternion hipsLocalRotDelta = quaternion.identity;
+            byte scaleChanged = 0;
+            if (keyValid)
+            {
+                // 1+2: hips world + scale fan-out
+                hipsWorldPos = SrcHipsWorldPos[key];
+                hipsWorldRot = SrcHipsWorldRot[key];
+                scale = SrcScale[key];
+                hipsLocalPosDelta = SrcHipsLocalPosDelta[key];
+                hipsLocalRotDelta = SrcHipsLocalRotDelta[key];
+                scaleChanged = SrcChange[key] ? (byte)1 : (byte)0;
+            }
             DstHipsWorldPos[i] = hipsWorldPos;
             DstHipsWorldRot[i] = hipsWorldRot;
             DstScaleOut[i] = scale;
-            DstScaleChanged[i] = SrcChange[key] ? (byte)1 : (byte)0;
+            DstScaleChanged[i] = scaleChanged;
 
             // 3+4+5: derive root from hips world + local deltas + TPose
-            float3 hipsLocalPos = TposeHipsLocalPos[i] + SrcHipsLocalPosDelta[key];
+            float3 hipsLocalPos = TposeHipsLocalPos[i] + hipsLocalPosDelta;
             // The hips rotation arrives rig-neutral like the bone block; map it onto this
             // avatar's rig before using it to back out the root.
-            quaternion hipsLocalRot = math.mul(math.mul(HipsDecodePre[i], SrcHipsLocalRotDelta[key]), HipsDecodePost[i]);
+            quaternion hipsLocalRot = math.mul(math.mul(HipsDecodePre[i], hipsLocalRotDelta), HipsDecodePost[i]);
 
             // conjugate, not inverse — every quaternion here is unit-length
             quaternion rootRot = math.mul(hipsWorldRot, math.conjugate(hipsLocalRot));
             float3 scaledLocal = scale * hipsLocalPos;
             DstRootPos[i] = hipsWorldPos - math.mul(rootRot, scaledLocal);
             DstRootRot[i] = rootRot;
+
+            // 6: forward-kinematic the head off the hips pose just fanned out. Only bones the bake
+            // found in the real hierarchy are links, so a rig's twist/Armature nodes are already
+            // folded in and a missing UpperChest simply isn't there.
+            HeadChainHeader header = HeadChainHeaders[i];
+            float3 headPos = hipsWorldPos;
+            quaternion headRot = hipsWorldRot;
+            float3 chainScale = scale * header.HipsScalePerRootLocal;
+
+            int linkBase = i * HeadChainStride;
+            int boneBase = i * BoneCount;
+            int deltaBase = key * BoneCount;
+            for (int l = 0; l < header.Length; l++)
+            {
+                HeadChainLink link = HeadChain[linkBase + l];
+                headPos += math.mul(headRot, chainScale * link.Offset);
+
+                quaternion driven = quaternion.identity;
+                if (link.Slot >= 0)
+                {
+                    quaternion generic = keyValid ? SrcBoneRotations[deltaBase + link.Slot] : quaternion.identity;
+                    // (0,0,0,0) is the shimmer filter's unseeded sentinel — see EnsureInitialized and
+                    // ResetBoneShimmerFilter, which stamp it on registration, recalibration and every
+                    // reused slot — and it survives until that player's first decoded pose lands.
+                    // Composing it collapses the whole chain to a zero quaternion, which normalize
+                    // below turns into NaN. Identity is what the rig is actually showing anyway: the
+                    // skeleton apply never writes the sentinel out, because LastWritten is seeded to
+                    // the same zero and its bit-exact compare suppresses the write, so the bone is
+                    // still sitting at its bind rotation.
+                    if (math.lengthsq(generic.value) < 0.5f) generic = quaternion.identity;
+                    driven = math.mul(math.mul(BoneDecodePre[boneBase + link.Slot], generic),
+                                      BoneDecodePost[boneBase + link.Slot]);
+                }
+
+                headRot = math.mul(headRot, math.mul(link.PreRot, driven));
+                chainScale *= link.ScaleMul;
+            }
+
+            DstHeadWorldPos[i] = headPos;
+            // Renormalized so the chain of multiplies matches what Transform.rotation would return.
+            DstHeadWorldRot[i] = math.normalize(headRot);
         }
     }
 
@@ -669,6 +928,12 @@ public static class BasisRemoteNetworkDriver
         [WriteOnly] public NativeArray<byte> WriteMask;
         public int BoneCount;
         public int CapacityFixed;
+        [ReadOnly] public NativeArray<ulong> ScriptMask;
+        [ReadOnly] public NativeArray<int> ScriptBlock;
+        [ReadOnly] public NativeArray<quaternion> ScriptRotations;
+        [WriteOnly, NativeDisableContainerSafetyRestriction] public NativeArray<quaternion> NetworkRotations;
+        public int ScriptStride;
+        public bool ScriptActive;
 
         public void Execute(int index)
         {
@@ -681,6 +946,11 @@ public static class BasisRemoteNetworkDriver
                 : quaternion.identity;
 
             quaternion q = math.mul(math.mul(DecodePre[index], generic), DecodePost[index]);
+            if (ScriptActive && (uint)playerKey < (uint)ScriptMask.Length && ((ScriptMask[playerKey] >> boneIdx) & 1ul) != 0)
+            {
+                NetworkRotations[index] = q;
+                q = ScriptRotations[ScriptBlock[playerKey] * ScriptStride + boneIdx];
+            }
             Rotations[index] = q;
 
             // Bit-exact on purpose, so the skip is provably behaviour-identical rather than a
@@ -704,8 +974,8 @@ public static class BasisRemoteNetworkDriver
     /// ComputeRootFromHipsJob trio — one dispatch instead of three, and no
     /// round-trip through hips-delta temp buffers.
     /// playerKeys[i] → internal SoA index; data is written to dst arrays at index i.
-    /// TPose hips local pos/rot are passed in by the caller (per-player cache
-    /// owned by RemoteBoneJobSystem).
+    /// TPose hips local pos/rot, the decode operator tables and the baked head chain are all passed
+    /// in by the caller (per-player caches owned by RemoteBoneJobSystem).
     /// </summary>
     public static JobHandle ScheduleBulkCopyHipsAndDerive(
         NativeArray<int> playerKeys, int count,
@@ -714,6 +984,10 @@ public static class BasisRemoteNetworkDriver
         NativeArray<float3> dstHipsWorldPos, NativeArray<quaternion> dstHipsWorldRot,
         NativeArray<float3> dstScale, NativeArray<byte> dstScaleChanged,
         NativeArray<float3> dstRootPos, NativeArray<quaternion> dstRootRot,
+        NativeArray<HeadChainLink> headChain, NativeArray<HeadChainHeader> headChainHeaders,
+        int headChainStride,
+        NativeArray<quaternion> boneDecodePre, NativeArray<quaternion> boneDecodePost, int boneCount,
+        NativeArray<float3> dstHeadWorldPos, NativeArray<quaternion> dstHeadWorldRot,
         JobHandle deps = default)
     {
         if (!_initialized || count == 0) return deps;
@@ -733,6 +1007,16 @@ public static class BasisRemoteNetworkDriver
             TposeHipsLocalPos = tposeHipsLocalPos,
             HipsDecodePre = hipsDecodePre,
             HipsDecodePost = hipsDecodePost,
+            SrcBoneRotations = _outBoneRotations,
+            HeadChain = headChain,
+            HeadChainHeaders = headChainHeaders,
+            BoneDecodePre = boneDecodePre,
+            BoneDecodePost = boneDecodePost,
+            DstHeadWorldPos = dstHeadWorldPos,
+            DstHeadWorldRot = dstHeadWorldRot,
+            HeadChainStride = headChainStride,
+            BoneCount = boneCount,
+            CapacityFixed = _capacity,
             DstHipsWorldPos = dstHipsWorldPos,
             DstHipsWorldRot = dstHipsWorldRot,
             DstScaleOut = dstScale,
@@ -748,11 +1032,20 @@ public static class BasisRemoteNetworkDriver
     /// generic→rig decode that replaces the old ScheduleBulkCopySkeletonDeltas plus separate
     /// compute job, removing one dispatch and the intermediate packed buffer.
     /// </summary>
+    public struct ScriptPoseInputs
+    {
+        public bool Active;
+        public NativeArray<ulong> Mask;
+        public NativeArray<int> Block;
+        public NativeArray<quaternion> Rotations, NetworkRotations;
+        public NativeArray<float3> HipsPositions;
+        public int Stride;
+    }
     public static JobHandle ScheduleComputeSkeletonRotations(
         NativeArray<int> playerKeys, int totalBones, int boneCount,
         NativeArray<quaternion> decodePre, NativeArray<quaternion> decodePost, NativeArray<byte> validMask,
         NativeArray<quaternion> rotations, NativeArray<quaternion> lastWritten, NativeArray<byte> writeMask,
-        int batch, JobHandle deps = default)
+        int batch, ScriptPoseInputs script, JobHandle deps = default)
     {
         if (!_initialized || totalBones == 0) return deps;
 
@@ -767,7 +1060,13 @@ public static class BasisRemoteNetworkDriver
             LastWritten = lastWritten,
             WriteMask = writeMask,
             BoneCount = boneCount,
-            CapacityFixed = FixedCapacity,
+            CapacityFixed = _capacity,
+            ScriptMask = script.Mask,
+            ScriptBlock = script.Block,
+            ScriptRotations = script.Rotations,
+            NetworkRotations = script.NetworkRotations,
+            ScriptStride = script.Stride,
+            ScriptActive = script.Active,
         }.Schedule(totalBones, batch, deps);
     }
 
@@ -787,7 +1086,7 @@ public static class BasisRemoteNetworkDriver
     /// </summary>
     public static unsafe void WriteEffectorInputs(int playerId, byte mask, float3* offsets, quaternion* tipRots)
     {
-        if (!_initialized || (uint)playerId >= FixedCapacity) return;
+        if (!_initialized || (uint)playerId >= _capacity) return;
         if (mask != 0) AnyEffectorAnchored = true;
         ((byte*)(void*)_ptrEffMask)[playerId] = mask;
         int b = playerId * 4;
@@ -798,19 +1097,106 @@ public static class BasisRemoteNetworkDriver
         }
     }
 
+    /// <summary>
+    /// Stores the two effector frames bracketing a player's interpolation window. Called by the
+    /// receiver each time its window slides (packet rate, on the network compute worker), so the
+    /// per-frame blend can run in <see cref="InterpolateEffectorInputsJob"/>.
+    /// </summary>
+    public static unsafe void SetEffectorWindow(int playerId, float3[] curOffset, quaternion[] curTipRot, float3[] nxtOffset, quaternion[] nxtTipRot)
+    {
+        if (!_initialized || (uint)playerId >= _capacity) return;
+        int b = playerId * 4;
+        float3* co = (float3*)(void*)_ptrEffCurOffset + b;
+        float3* no = (float3*)(void*)_ptrEffNxtOffset + b;
+        quaternion* cr = (quaternion*)(void*)_ptrEffCurTipRot + b;
+        quaternion* nr = (quaternion*)(void*)_ptrEffNxtTipRot + b;
+        for (int e = 0; e < 4; e++)
+        {
+            co[e] = curOffset[e];
+            no[e] = nxtOffset[e];
+            cr[e] = curTipRot[e];
+            nr[e] = nxtTipRot[e];
+        }
+    }
+
+    /// <summary>
+    /// Sets the anchored mask for this frame; the offsets and tip rotations come from the window
+    /// stored by <see cref="SetEffectorWindow"/>, blended in <see cref="ScheduleInterpolateEffectorInputs"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static unsafe void SetEffectorMask(int playerId, byte mask)
+    {
+        if (!_initialized || (uint)playerId >= _capacity) return;
+        if (mask != 0) AnyEffectorAnchored = true;
+        ((byte*)(void*)_ptrEffMask)[playerId] = mask;
+    }
+
+    /// <summary>
+    /// Per dense player: blends the stored effector window at the player's interpolation time into
+    /// the IK inputs (<c>_effOffset</c>/<c>_effTipRot</c>). Same math the receiver loop used to do
+    /// on the main thread (lerp offsets, shortest nlerp tip rotations at saturate(t)).
+    /// </summary>
+    [BurstCompile]
+    struct InterpolateEffectorInputsJob : IJobParallelFor
+    {
+        [ReadOnly] public NativeArray<int> PlayerKeys;
+        [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<byte> EffMask;
+        [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<double> InterpolationTimes;
+        [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<float3> CurOffset;
+        [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<float3> NxtOffset;
+        [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<quaternion> CurTipRot;
+        [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<quaternion> NxtTipRot;
+        [WriteOnly, NativeDisableParallelForRestriction, NativeDisableContainerSafetyRestriction] public NativeArray<float3> OutOffset;
+        [WriteOnly, NativeDisableParallelForRestriction, NativeDisableContainerSafetyRestriction] public NativeArray<quaternion> OutTipRot;
+        public int CapacityFixed;
+
+        public void Execute(int dense)
+        {
+            int key = PlayerKeys[dense];
+            if ((uint)key >= (uint)CapacityFixed || EffMask[key] == 0) return;
+            float t = math.saturate((float)InterpolationTimes[key]);
+            int b = key * 4;
+            for (int e = 0; e < 4; e++)
+            {
+                OutOffset[b + e] = math.lerp(CurOffset[b + e], NxtOffset[b + e], t);
+                OutTipRot[b + e] = BasisRemoteInterpolationCore.NlerpShortest(CurTipRot[b + e], NxtTipRot[b + e], t);
+            }
+        }
+    }
+
+    /// <summary>Schedules <see cref="InterpolateEffectorInputsJob"/> over the dense player set.</summary>
+    public static JobHandle ScheduleInterpolateEffectorInputs(NativeArray<int> playerKeys, int count, int batch, JobHandle deps = default)
+    {
+        if (!_initialized || count == 0) return deps;
+        return new InterpolateEffectorInputsJob
+        {
+            PlayerKeys = playerKeys,
+            EffMask = _effMask,
+            InterpolationTimes = _interpolationTimes,
+            CurOffset = _effCurOffset,
+            NxtOffset = _effNxtOffset,
+            CurTipRot = _effCurTipRot,
+            NxtTipRot = _effNxtTipRot,
+            OutOffset = _effOffset,
+            OutTipRot = _effTipRot,
+            CapacityFixed = _capacity,
+        }.Schedule(count, batch, deps);
+    }
+
     /// <summary>Clears a player's end-effector IK mask so no limb anchors this frame.</summary>
     public static unsafe void ClearEffectorMask(int playerId)
     {
-        if (!_initialized || (uint)playerId >= FixedCapacity) return;
+        if (!_initialized || (uint)playerId >= _capacity) return;
         ((byte*)(void*)_ptrEffMask)[playerId] = 0;
     }
 
     /// <summary>
-    /// Burst two-bone IK for anchored remote limbs. One work item per dense player; per anchored effector
-    /// it reads the FK-posed shoulder/elbow/wrist world (from the read-pose pass), reconstructs the sent
-    /// world target from the applied hips + hips-local offset, solves, and writes the resulting LOCAL
-    /// rotations for upper/lower/tip into the override buffer. The upper's parent world is derived from
-    /// its own read world × inverse(local), so no rig-specific parent bone lookup is needed.
+    /// Burst IK for anchored remote limbs, using the same arm and leg solvers as the local player
+    /// (<see cref="Basis.IK.BasisArmSolveCore"/> / <see cref="Basis.IK.BasisLegSolveCore"/>). One work item
+    /// per dense player; per anchored effector it reads the FK-posed limb (from the read-pose pass),
+    /// reconstructs the sent world target from the applied hips + hips-local offset, solves from the
+    /// limb's rest pose with the synced elbow/knee as the swivel, and writes the resulting LOCAL
+    /// rotations for upper/lower/tip into the override buffer.
     /// </summary>
     [BurstCompile]
     struct EffectorIKComputeJob : IJobParallelFor
@@ -824,6 +1210,8 @@ public static class BasisRemoteNetworkDriver
         [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<float3> ReadPos;
         [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<quaternion> ReadWorldRot;
         [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<quaternion> ReadLocalRot;
+        [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<quaternion> DecodePre;
+        [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<quaternion> DecodePost;
         [ReadOnly, NativeDisableContainerSafetyRestriction] public NativeArray<byte> ValidMask;
         [WriteOnly, NativeDisableContainerSafetyRestriction] public NativeArray<quaternion> OverrideRot;
         [WriteOnly, NativeDisableContainerSafetyRestriction] public NativeArray<byte> OverrideMask;
@@ -843,6 +1231,8 @@ public static class BasisRemoteNetworkDriver
             quaternion hipsRot = HipsWorldRot[dense];
             int baseB = dense * BoneCount;
             int baseK = key * 4;
+            Basis.IK.BasisSwivelFrame armFrame = (mask & 3) != 0 ? ArmFrame(baseB, hipsPos) : default;
+            float3 legRight = (mask & 12) != 0 ? LegRight(baseB) : float3.zero;
 
             for (int e = 0; e < 4; e++)
             {
@@ -859,75 +1249,77 @@ public static class BasisRemoteNetworkDriver
                 int fRoot = baseB + rootSlot, fJoint = baseB + jointSlot, fTip = baseB + tipSlot;
                 if (ValidMask[fRoot] == 0 || ValidMask[fJoint] == 0 || ValidMask[fTip] == 0) continue;
 
-                float3 offset = EffOffset[baseK + e];
+                BasisRemoteLimbPose limb = new BasisRemoteLimbPose
+                {
+                    Root = ReadPos[fRoot],
+                    Joint = ReadPos[fJoint],
+                    Tip = ReadPos[fTip],
+                    RootWorld = ReadWorldRot[fRoot],
+                    JointWorld = ReadWorldRot[fJoint],
+                    TipWorld = ReadWorldRot[fTip],
+                    RootLocal = ReadLocalRot[fRoot],
+                    JointLocal = ReadLocalRot[fJoint],
+                    TipLocal = ReadLocalRot[fTip],
+                    RootRest = math.mul(DecodePre[fRoot], DecodePost[fRoot]),
+                    JointRest = math.mul(DecodePre[fJoint], DecodePost[fJoint]),
+                    TipRest = math.mul(DecodePre[fTip], DecodePost[fTip]),
+                };
+                float3 target = hipsPos + math.mul(hipsRot, EffOffset[baseK + e]);
                 quaternion tipRot = EffTipRot[baseK + e];
 
-                float3 target = hipsPos + math.mul(hipsRot, offset);
-                float3 rootPos = ReadPos[fRoot];
-                float3 jointPos = ReadPos[fJoint];
-                float3 tipPos = ReadPos[fTip];
-                quaternion upperRot = ReadWorldRot[fRoot];
-                quaternion lowerRot = ReadWorldRot[fJoint];
-                quaternion tipWorldRot = ReadWorldRot[fTip];
-                quaternion rootLocal = ReadLocalRot[fRoot];
-                quaternion jointLocal = ReadLocalRot[fJoint];
-                quaternion tipLocal = ReadLocalRot[fTip];
-
-                // Pole = the FK joint (elbow/knee) world position. The FK joint comes from the well-synced
-                // bone rotations (stable, preserves articulation) and has no reference-axis degeneracy —
-                // the swivel angle this replaced referenced hips-up, which is ~parallel to a standing leg
-                // and made the knee jitter. That swivel was dropped from the wire entirely.
-                float3 pole = jointPos;
-                BasisRemoteLimbIK.Solve(rootPos, jointPos, tipPos, upperRot, lowerRot, target, pole,
-                    out quaternion newUpper, out quaternion newLower, out _);
-
-                // Each bone's LOCAL rotation is set from its ACTUAL parent's NEW world. The parent may be a
-                // twist/roll bone (unsynced → rigidly attached to the bone above), so it moves with that bone:
-                // parentRel = inverse(aboveWorldOld)·parentWorldOld is fixed, parentWorldNew = aboveWorldNew·parentRel.
-                // Reduces to inverse(newUpper)·newLower when parent == the bone above (no intermediate). Writing
-                // LOCAL (not world) rotations makes the single write pass order-independent.
-                quaternion rootParentWorld = math.mul(upperRot, math.inverse(rootLocal));
-                quaternion oRoot = math.mul(math.inverse(rootParentWorld), newUpper);
-
-                quaternion jointParentOld = math.mul(lowerRot, math.inverse(jointLocal));
-                quaternion jointParentNew = math.mul(newUpper, math.mul(math.inverse(upperRot), jointParentOld));
-                quaternion oJoint = math.mul(math.inverse(jointParentNew), newLower);
-
-                quaternion tipParentOld = math.mul(tipWorldRot, math.inverse(tipLocal));
-                quaternion tipParentNew = math.mul(newLower, math.mul(math.inverse(lowerRot), tipParentOld));
-                quaternion oTip = math.mul(math.inverse(tipParentNew), tipRot);
-
-                // Legs (e≥2) fade to FK near full extension — the 2-bone knee is at its singularity there
-                // (tiny target noise → back-and-forth knee swing), and a near-straight leg is the planted
-                // stance that barely needs the anchor. Arms (e<2) stay full IK.
                 float ikW = 1f;
                 if (e >= 2)
                 {
-                    float reach = math.distance(rootPos, target);
-                    float maxReach = math.distance(rootPos, jointPos) + math.distance(jointPos, tipPos);
-                    float ratio = reach / math.max(maxReach, 1e-4f);
-                    ikW = 1f - math.smoothstep(FadeBentReach, FadeStraightReach, ratio);
+                    ikW = 1f - math.smoothstep(FadeBentReach, FadeStraightReach, BasisRemoteLimbIK.LegReachRatio(limb, target));
+                    if (ikW <= 0f) continue;
                 }
 
-                OverrideRot[fRoot] = math.slerp(rootLocal, oRoot, ikW);
-                OverrideRot[fJoint] = math.slerp(jointLocal, oJoint, ikW);
-                OverrideRot[fTip] = math.slerp(tipLocal, oTip, ikW);
+                bool solved;
+                UnityEngine.Quaternion oRoot, oJoint, oTip;
+                if (e < 2)
+                {
+                    solved = BasisRemoteLimbIK.SolveArm(limb, e == 0, target, tipRot, armFrame, out oRoot, out oJoint, out oTip);
+                }
+                else
+                {
+                    solved = BasisRemoteLimbIK.SolveLeg(limb, target, tipRot, legRight, out oRoot, out oJoint, out oTip);
+                }
+                if (!solved) continue;
+
+                OverrideRot[fRoot] = math.slerp(limb.RootLocal, oRoot, ikW);
+                OverrideRot[fJoint] = math.slerp(limb.JointLocal, oJoint, ikW);
+                OverrideRot[fTip] = math.slerp(limb.TipLocal, oTip, ikW);
                 OverrideMask[fRoot] = 1;
                 OverrideMask[fJoint] = 1;
                 OverrideMask[fTip] = 1;
             }
         }
+
+        Basis.IK.BasisSwivelFrame ArmFrame(int baseB, float3 hipsPos)
+        {
+            int to = ValidMask[baseB + 3] != 0 ? 3 : 4;
+            if (ValidMask[baseB + 5] == 0 || ValidMask[baseB + 6] == 0 || ValidMask[baseB + to] == 0) return default;
+            return Basis.IK.BasisSwivelHintCore.BuildFrame(ReadPos[baseB + 5], ReadPos[baseB + 6], hipsPos, ReadPos[baseB + to]);
+        }
+
+        float3 LegRight(int baseB)
+        {
+            if (ValidMask[baseB + 7] == 0 || ValidMask[baseB + 8] == 0) return float3.zero;
+            return math.normalizesafe(ReadPos[baseB + 8] - ReadPos[baseB + 7]);
+        }
     }
 
     /// <summary>
     /// Schedules <see cref="EffectorIKComputeJob"/> over the dense player set, reading the driver's
-    /// playerId-keyed effector inputs. Caller supplies the read-pose buffers, applied hips pose, valid
-    /// mask, and override output (owned by RemoteBoneJobSystem, flat-parallel to its skeleton TAA).
+    /// playerId-keyed effector inputs. Caller supplies the read-pose buffers, applied hips pose, the
+    /// skeleton decode pair (rest pose), valid mask, and override output (owned by RemoteBoneJobSystem,
+    /// flat-parallel to its skeleton TAA).
     /// </summary>
     public static JobHandle ScheduleComputeEffectorIK(
         NativeArray<int> playerKeys, int count, int boneCount,
         NativeArray<float3> hipsWorldPos, NativeArray<quaternion> hipsWorldRot,
         NativeArray<float3> readPos, NativeArray<quaternion> readWorldRot, NativeArray<quaternion> readLocalRot,
+        NativeArray<quaternion> decodePre, NativeArray<quaternion> decodePost,
         NativeArray<byte> validMask, NativeArray<quaternion> overrideRot, NativeArray<byte> overrideMask,
         int batch, JobHandle deps = default)
     {
@@ -944,17 +1336,19 @@ public static class BasisRemoteNetworkDriver
             ReadPos = readPos,
             ReadWorldRot = readWorldRot,
             ReadLocalRot = readLocalRot,
+            DecodePre = decodePre,
+            DecodePost = decodePost,
             ValidMask = validMask,
             OverrideRot = overrideRot,
             OverrideMask = overrideMask,
             BoneCount = boneCount,
-            CapacityFixed = FixedCapacity,
+            CapacityFixed = _capacity,
             FadeBentReach = LegAnchorFadeBentReach,
             FadeStraightReach = LegAnchorFadeStraightReach,
         }.Schedule(count, batch, deps);
     }
 
-    static IntPtr _ptrFilteredPositions;
+    [NoAutoStaticsCleanup] static IntPtr _ptrFilteredPositions;
 
     /// <summary>
     /// Returns a raw pointer to the filtered bone rotation deltas for a player.
@@ -964,7 +1358,7 @@ public static class BasisRemoteNetworkDriver
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe quaternion* GetFilteredBoneRotationsPtr(int index)
     {
-        if (!_initialized || (uint)index >= FixedCapacity)
+        if (!_initialized || (uint)index >= _capacity)
             return null;
         return (quaternion*)(void*)_ptrFilteredBoneRotations + index * BoneCount;
     }
@@ -972,7 +1366,7 @@ public static class BasisRemoteNetworkDriver
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe void GetScaleOutput(int index, out float3 outScale)
     {
-        if (!_initialized || (uint)index >= FixedCapacity) { outScale = new float3(1, 1, 1); return; }
+        if (!_initialized || (uint)index >= _capacity) { outScale = new float3(1, 1, 1); return; }
         outScale = ((float3*)(void*)_ptrOutScales)[index];
     }
 
@@ -988,7 +1382,7 @@ public static class BasisRemoteNetworkDriver
         out quaternion outBodyRot,
         out float3 bodyPosition)
     {
-        if (!_initialized || (uint)index >= FixedCapacity)
+        if (!_initialized || (uint)index >= _capacity)
         {
             outScale = false;
             outBodyRot = quaternion.identity;
@@ -1003,54 +1397,106 @@ public static class BasisRemoteNetworkDriver
 
     // ─── MEMORY ───
 
+    /// <summary>
+    /// Grows one slot array to <paramref name="length"/>, carrying the existing contents over. Used
+    /// for both the first allocation (nothing to copy) and every later growth, so there is exactly
+    /// one list of arrays to keep in sync.
+    /// </summary>
+    static void Resize<T>(ref NativeArray<T> array, int length, NativeArrayOptions options) where T : struct
+    {
+        NativeArray<T> grown = new NativeArray<T>(length, _allocator, options);
+        if (array.IsCreated)
+        {
+            NativeArray<T>.Copy(array, grown, math.min(array.Length, length));
+            array.Dispose();
+        }
+        array = grown;
+    }
+
+    /// <summary>
+    /// Widens the slot arrays to cover <paramref name="required"/> keys plus headroom, doubling so
+    /// a room that fills gradually reallocates a handful of times rather than per join.
+    /// <para>Call ONLY from BeginWrite. Every other writer reaches these arrays through the raw
+    /// pointers PublishWritePointers caches, and the parallel receiver pass is reading them on a
+    /// worker thread for most of the frame; reallocating anywhere else frees memory that pass is
+    /// mid-write into. BeginWrite runs after JoinComputeWorker, which is the one point per frame
+    /// where no such pass is in flight.</para>
+    /// </summary>
+    static void EnsureCapacity(int required)
+    {
+        if (required <= _capacity) return;
+
+        // An id that has actually arrived gets a slot even when it sits above the declared cap.
+        // Lowering PeerLimit below the live population is supported server-side and disconnects
+        // nobody, so an honest room legitimately carries ids past its own limit; clamping to the
+        // cap left those players with no storage, which the hips/skeleton jobs then indexed. The
+        // cap still bounds the speculative headroom, which is what the allocation guard is for.
+        int ceiling = math.max(CapacityCeiling(), required);
+        int target = math.min(required + CapacityHeadroom, ceiling);
+        int newCapacity = math.min(math.max(InitialCapacity, math.ceilpow2(target)), ceiling);
+        if (newCapacity <= _capacity) return;
+
+        oneEuroJob.Complete();
+        AllocateAll(newCapacity);
+    }
+
     static void AllocateAll(int capacity)
     {
-        _p0Positions = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _prevPositions = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _targetPositions = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _p3Positions = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _prevScales = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _targetScales = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _p0Rotations = new NativeArray<quaternion>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _prevRotations = new NativeArray<quaternion>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _targetRotations = new NativeArray<quaternion>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _p3Rotations = new NativeArray<quaternion>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _prevHipsDelta = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _targetHipsDelta = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _outHipsDelta = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _prevHipsRotDelta = new NativeArray<quaternion>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _targetHipsRotDelta = new NativeArray<quaternion>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _outHipsRotDelta = new NativeArray<quaternion>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _interpolationTimes = new NativeArray<double>(capacity, _allocator, NativeArrayOptions.ClearMemory);
-        _deltaTimes = new NativeArray<double>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _outPositions = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _outScales = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _outRotations = new NativeArray<quaternion>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _filteredPositions = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _filteredRotations = new NativeArray<quaternion>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _poseFilterSeeded = new NativeArray<byte>(capacity, _allocator, NativeArrayOptions.ClearMemory);
-        _posPrevRaw = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _posPrevFiltered = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _posPrevDerivFiltered = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _rotPrevRaw = new NativeArray<quaternion>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _rotPrevFiltered = new NativeArray<quaternion>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _rotDerivFilter = new NativeArray<float2>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _humanScales = new NativeArray<float>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _scaledBodyPositions = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _HasScaleChange = new NativeArray<bool>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _lastAppliedScales = new NativeArray<float3>(capacity, _allocator, NativeArrayOptions.UninitializedMemory);
-        _skipBones = new NativeArray<byte>(capacity, _allocator, NativeArrayOptions.ClearMemory);
+        _capacity = capacity;
+        Resize(ref _p0Positions, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _prevPositions, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _targetPositions, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _p3Positions, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _prevScales, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _targetScales, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _p0Rotations, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _prevRotations, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _targetRotations, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _p3Rotations, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _prevHipsDelta, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _targetHipsDelta, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _outHipsDelta, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _prevHipsRotDelta, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _targetHipsRotDelta, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _outHipsRotDelta, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _interpolationTimes, capacity, NativeArrayOptions.ClearMemory);
+        Resize(ref _deltaTimes, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _outPositions, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _outScales, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _outRotations, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _filteredPositions, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _filteredRotations, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _poseFilterSeeded, capacity, NativeArrayOptions.ClearMemory);
+        Resize(ref _posPrevRaw, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _posPrevFiltered, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _posPrevDerivFiltered, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _rotPrevRaw, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _rotPrevFiltered, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _rotDerivFilter, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _humanScales, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _scaledBodyPositions, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _HasScaleChange, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _lastAppliedScales, capacity, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _skipBones, capacity, NativeArrayOptions.ClearMemory);
 
         int flat = capacity * BoneCount;
-        _p0BoneRotations = new NativeArray<quaternion>(flat, _allocator, NativeArrayOptions.UninitializedMemory);
-        _prevBoneRotations = new NativeArray<quaternion>(flat, _allocator, NativeArrayOptions.UninitializedMemory);
-        _targetBoneRotations = new NativeArray<quaternion>(flat, _allocator, NativeArrayOptions.UninitializedMemory);
-        _p3BoneRotations = new NativeArray<quaternion>(flat, _allocator, NativeArrayOptions.UninitializedMemory);
-        _outBoneRotations = new NativeArray<quaternion>(flat, _allocator, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _p0BoneRotations, flat, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _prevBoneRotations, flat, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _targetBoneRotations, flat, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _p3BoneRotations, flat, NativeArrayOptions.UninitializedMemory);
+        Resize(ref _outBoneRotations, flat, NativeArrayOptions.UninitializedMemory);
 
-        _effMask = new NativeArray<byte>(capacity, _allocator, NativeArrayOptions.ClearMemory);
-        _effOffset = new NativeArray<float3>(capacity * 4, _allocator, NativeArrayOptions.ClearMemory);
-        _effTipRot = new NativeArray<quaternion>(capacity * 4, _allocator, NativeArrayOptions.ClearMemory);
+        Resize(ref _effMask, capacity, NativeArrayOptions.ClearMemory);
+        Resize(ref _effOffset, capacity * 4, NativeArrayOptions.ClearMemory);
+        Resize(ref _effTipRot, capacity * 4, NativeArrayOptions.ClearMemory);
+        Resize(ref _effCurOffset, capacity * 4, NativeArrayOptions.ClearMemory);
+        Resize(ref _effNxtOffset, capacity * 4, NativeArrayOptions.ClearMemory);
+        Resize(ref _effCurTipRot, capacity * 4, NativeArrayOptions.ClearMemory);
+        Resize(ref _effNxtTipRot, capacity * 4, NativeArrayOptions.ClearMemory);
+
+        // Nothing is scheduled yet at allocation, so both sets are legal to take here.
+        PublishWritePointers();
+        PublishReadPointers();
     }
 
     static void DisposeAll()
@@ -1072,6 +1518,11 @@ public static class BasisRemoteNetworkDriver
         D(ref _p0BoneRotations); D(ref _prevBoneRotations);
         D(ref _targetBoneRotations); D(ref _p3BoneRotations); D(ref _outBoneRotations);
         D(ref _effMask); D(ref _effOffset); D(ref _effTipRot);
+        D(ref _effCurOffset); D(ref _effNxtOffset); D(ref _effCurTipRot); D(ref _effNxtTipRot);
+
+        _capacity = 0;
+        _initializedCount = 0;
+        ClearPointers();
     }
 
     // ─── JOBS ───
@@ -1124,7 +1575,7 @@ public static class BasisRemoteNetworkDriver
             quaternion targetHipsRot = TargetHipsRotDelta[index];
             if (math.dot(prevHipsRot.value, targetHipsRot.value) < 0f)
                 targetHipsRot.value = -targetHipsRot.value;
-            OutputHipsRotDelta[index] = math.normalize(math.nlerp(prevHipsRot, targetHipsRot, t));
+            OutputHipsRotDelta[index] = math.normalize(new quaternion(math.lerp(prevHipsRot.value, targetHipsRot.value, t)));
 
             const float scaleEpsSq = 1e-10f;
             bool changed = math.lengthsq(outScale - LastAppliedScales[index]) > scaleEpsSq;
@@ -1137,8 +1588,11 @@ public static class BasisRemoteNetworkDriver
     }
 
     /// <summary>
-    /// Per-bone quaternion interpolation via nlerp. Replaces the old muscle lerp job.
+    /// Per-bone Catmull-Rom interpolation + motion-adaptive low-pass.
     /// Handles all players×bones in a single flat array for maximum parallelism.
+    /// A bone whose four control points are bit-identical (untracked fingers, held
+    /// joints) collapses to a point spline; once the filter state has settled onto
+    /// that point the whole item is a few compares and a return.
     /// </summary>
     [BurstCompile]
     public struct InterpolateBoneRotationsJob : IJobParallelFor
@@ -1156,15 +1610,13 @@ public static class BasisRemoteNetworkDriver
         public float FilterMinCutoffHz;
         public float HeadFilterMinCutoffHz;
         public float FilterBeta;
-        public int BoneCountPerAvatar;
 
         // BONE_WRITE_ORDER slot 4 = Head — gets the heavier still-cutoff (end-of-chain shimmer, no anchor).
         const int HeadSlot = 4;
 
         public void Execute(int index)
         {
-            int playerIndex = index / BoneCountPerAvatar;
-            int boneSlot = index - playerIndex * BoneCountPerAvatar;
+            int playerIndex = index / BoneCount;
             quaternion prevFilt = OutputBones[index];
             bool unseeded = math.lengthsq(prevFilt.value) < 0.5f;   // zero sentinel = first tick
 
@@ -1174,15 +1626,29 @@ public static class BasisRemoteNetworkDriver
                 return;                                                    // else hold last filtered value
             }
 
-            float t = math.clamp((float)InterpolationTimes[playerIndex], 0f, 1f);
-            quaternion raw = BasisRemoteInterpolationCore.Rotation(
-                P0Bones[index], PreviousBones[index], TargetBones[index], P3Bones[index], t);
+            quaternion p1 = PreviousBones[index], p2 = TargetBones[index];
+            bool4 eq = (p1.value == p2.value) & (P0Bones[index].value == p1.value) & (P3Bones[index].value == p2.value);
+            bool still = math.all(eq);
+            // Settled still bone (untracked fingers most frames): output already holds this exact value.
+            if (still & math.all(prevFilt.value == p1.value)) return;
+
+            quaternion raw;
+            if (still)
+            {
+                raw = p1;   // all four control points identical — the spline is that point for every t
+            }
+            else
+            {
+                float t = math.clamp((float)InterpolationTimes[playerIndex], 0f, 1f);
+                raw = BasisRemoteInterpolationCore.Rotation(P0Bones[index], p1, p2, P3Bones[index], t);
+            }
 
             // Motion-adaptive one-pole toward the cubic output — heavy when the joint is still
             // (hides quant shimmer), opens on real motion (no lag). Seeds on the first tick.
+            int boneSlot = index - playerIndex * BoneCount;
             float minCutoff = (boneSlot == HeadSlot) ? HeadFilterMinCutoffHz : FilterMinCutoffHz;
             if (unseeded || minCutoff <= 0f) { OutputBones[index] = raw; return; }
-            float cutoff = BasisRemoteInterpolationCore.AdaptiveCutoff(PreviousBones[index], TargetBones[index], minCutoff, FilterBeta);
+            float cutoff = BasisRemoteInterpolationCore.AdaptiveCutoff(p1, p2, minCutoff, FilterBeta);
             float alpha = BasisRemoteInterpolationCore.OnePoleAlpha(cutoff, (float)math.max(DeltaTimeSeconds[playerIndex], 1e-4));
             OutputBones[index] = BasisRemoteInterpolationCore.LowPassStep(prevFilt, raw, alpha);
         }

@@ -1,4 +1,5 @@
-﻿using Basis.BasisUI.Styling;
+﻿using Unity.Scripting.LifecycleManagement;
+using Basis.BasisUI.Styling;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Networking;
 using Basis.Scripts.Networking.NetworkedAvatar;
@@ -8,6 +9,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using TMPro;
@@ -21,17 +24,21 @@ using static SerializableBasis;
 
 namespace Basis.BasisUI
 {
-    public partial class LibraryProvider : BasisMenuActionProvider<BasisMainMenu>
+    [AutoStaticsCleanup]
+    public partial class LibraryProvider : BasisMenuActionProvider<BasisMainMenu>, IBasisMenuSharePlace
     {
         #region Provider Setup
         [RuntimeInitializeOnLoadMethod]
         public static async void AddToMenu()
         {
             BasisMenuBase<BasisMainMenu>.AddProvider(new LibraryProvider());
+            await Basis.Scripts.Platform.BasisWebAddressables.WhenReady();
 
             // begin meta data caching here
             // load all the keys
             await BasisDataStoreItemKeys.LoadKeys();
+            await BasisDataStoreItemFolders.EnsureLoaded();
+            await WhenDevicesInitialized();
 
             // cache all items into the meta data
             // build data to be used
@@ -41,7 +48,7 @@ namespace Basis.BasisUI
             // Preload metadata for all items
             try
             {
-                await CachedMetaData.PreloadMetaForItems(data);
+                await CachedMetaData.PreloadMetaForItems(data, background: true);
             }
             catch (Exception ex)
             {
@@ -55,6 +62,20 @@ namespace Basis.BasisUI
             // changes (push on connect, clear on disconnect).
             BasisServerProvidedItems.OnChanged -= OnServerLibraryChanged;
             BasisServerProvidedItems.OnChanged += OnServerLibraryChanged;
+        }
+
+        private static Task WhenDevicesInitialized()
+        {
+            if (Basis.Scripts.Device_Management.BasisDeviceManagement.OnInitializationComplete) return Task.CompletedTask;
+            TaskCompletionSource<bool> ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Done()
+            {
+                Basis.Scripts.Device_Management.BasisDeviceManagement.OnInitializationCompleted -= Done;
+                ready.TrySetResult(true);
+            }
+            Basis.Scripts.Device_Management.BasisDeviceManagement.OnInitializationCompleted += Done;
+            if (Basis.Scripts.Device_Management.BasisDeviceManagement.OnInitializationComplete) Done();
+            return ready.Task;
         }
 
         private static async void OnServerLibraryChanged()
@@ -80,6 +101,7 @@ namespace Basis.BasisUI
             BasisRuntimeSpawnRegistry.OnPendingLoadsChanged -= OnPendingLoadsChanged;
             BasisRuntimeSpawnRegistry.OnPendingLoadProgress -= OnPendingLoadProgress;
             BasisRuntimeSpawnRegistry.OnFailedLoadsChanged -= OnFailedLoadsChanged;
+            BasisShareableRegistry.OnChanged -= OnShareablesRegistryChanged;
             BasisNetworkManagement.OnlocalPermissionsChanged -= ProtectionValidation;
         }
 
@@ -120,7 +142,8 @@ namespace Basis.BasisUI
             Prop = 0,
             World = 1,
             Avatar = 2,
-            Instantiated = 3
+            Folders = 3,
+            Instantiated = 4
         }
         private static Page _currentPage = Page.Avatar;
         private static Dictionary<Page, PanelTabPage> tabMap;
@@ -162,7 +185,7 @@ namespace Basis.BasisUI
             var propsTab = PropsTab(tabGroup);
             var worldsTab = WorldsTab(tabGroup);
             var avatarsTab = AvatarsTab(tabGroup);
-            var instantiatedTab = InstantiatedTab(tabGroup);
+            var foldersTab = FoldersTab(tabGroup);
 
             // map of the pages to enums
             tabMap = new Dictionary<Page, PanelTabPage>
@@ -170,14 +193,15 @@ namespace Basis.BasisUI
                 [Page.Avatar] = avatarsTab,
                 [Page.World] = worldsTab,
                 [Page.Prop] = propsTab,
-                [Page.Instantiated] = instantiatedTab
+                [Page.Folders] = foldersTab
             };
 
             // Attach per-tab refresh callbacks that only fetch and rebuild the associated tab when selected
             tabGroup.AddTab(BasisLocalization.Get("library.tab.props"), AddressableAssets.Sprites.Items, async () => await RefreshTabAsync(Page.Prop, true), propsTab);
             tabGroup.AddTab(BasisLocalization.Get("library.tab.worlds"), AddressableAssets.Sprites.World, async () => await RefreshTabAsync(Page.World, true), worldsTab);
             tabGroup.AddTab(BasisLocalization.Get("library.tab.avatars"), AddressableAssets.Sprites.Avatars, async () => await RefreshTabAsync(Page.Avatar, true), avatarsTab);
-            tabGroup.AddTab(BasisLocalization.Get("library.tab.instantiated"), AddressableAssets.Sprites.List, async () => await RefreshTabAsync(Page.Instantiated, true), instantiatedTab);
+            tabGroup.AddTab(BasisLocalization.Get("library.tab.folders"), AddressableAssets.Sprites.FileTray, async () => await RefreshTabAsync(Page.Folders, true), foldersTab);
+            tabGroup.AddTab(BasisLocalization.Get("library.tab.instantiated"), AddressableAssets.Sprites.List, async () => await RefreshTabAsync(Page.Instantiated, true), null);
 
             // create a search text field in the tab group extras area
             searchField = PanelTextField.CreateNew(TextFieldStyles.EntryWithNoTitle, tabGroup.ExtrasContainer);
@@ -193,10 +217,11 @@ namespace Basis.BasisUI
 
             // create a sorting dropdown in the tab group extras area
             dateSorting = PanelDropdown.CreateNew(PanelDropdown.DropdownStyles.EntryNoLabel, tabGroup.ExtrasContainer);
+            dateSorting.ShareTitleKey = "library.sortMode";
             string[] dateSortNames = Enum.GetNames(typeof(LibraryDateSortMode));
 
             dateSorting.Descriptor.SetSize(new Vector2(60, 80));
-            dateSorting.AssignEntries(dateSortNames.ToList());
+            dateSorting.AssignLocalizedEntries(dateSortNames.ToList(), EnumOptionKeys(dateSortNames, "library.sort."));
             dateSorting.SetValueWithoutNotify(_currentSort.ToString());
 
             // when sorting changes, update and refresh
@@ -213,10 +238,11 @@ namespace Basis.BasisUI
 
             // create a sorting dropdown in the tab group extras area
             itemTypeSorting = PanelDropdown.CreateNew(PanelDropdown.DropdownStyles.EntryNoLabel, tabGroup.ExtrasContainer);
+            itemTypeSorting.ShareTitleKey = "library.filterMode";
             string[] itemTypeNames = Enum.GetNames(typeof(LibraryItemTypeFilter));
 
             itemTypeSorting.Descriptor.SetSize(new Vector2(60, 80));
-            itemTypeSorting.AssignEntries(itemTypeNames.ToList());
+            itemTypeSorting.AssignLocalizedEntries(itemTypeNames.ToList(), EnumOptionKeys(itemTypeNames, "library.filter."));
             itemTypeSorting.SetValueWithoutNotify(_currentItemTypeFilter.ToString());
 
             // when sorting changes, update and refresh
@@ -253,6 +279,10 @@ namespace Basis.BasisUI
 
             // add our extra menu button items, this is the buttons below the panel content
             addNewContentButton = tabGroup.AddExtraAction(BasisLocalization.Get("library.addNewContent"), async () => await LibraryProviderDialogAdd.PromptUserForNewContent(panel), new Vector2(70, 80));
+            newFolderButton = tabGroup.AddExtraAction(BasisLocalization.Get("library.folder.new"), async () => await PromptCreateFolder(), new Vector2(70, 80));
+            if (Basis.Scripts.Platform.BasisDesktopFileDrop.CanPickFiles) tabGroup.AddExtraAction(BasisLocalization.Get("library.openFile"), Basis.Scripts.Platform.BasisDesktopFileDrop.PickFiles, new Vector2(70, 80));
+
+            if (!SyncFoldersTab() && _currentPage == Page.Folders) _currentPage = Page.Avatar;
 
             // set the current tab to the current page
             tabGroup.SetValue((int)_currentPage); // this will trigger the tab selection and associated content loading
@@ -264,6 +294,28 @@ namespace Basis.BasisUI
             if (panel == null || panel.IsReleased) return;
 
             panel.Descriptor.ForceRebuild();
+        }
+
+        /// <summary>
+        /// Hover text for the sort and filter dropdowns, whose options are raw enum names. The key
+        /// is the prefix plus the camelCased member, so LibraryItemTypeFilter.PlacedByMe reads from
+        /// "library.filter.placedByMe.tooltip".
+        /// </summary>
+        /// <summary>
+        /// Derives each enum member's display-label localization key (e.g. "GameObject" under
+        /// prefix "library.filter." becomes "library.filter.gameObject"). Passed straight to
+        /// <see cref="PanelDropdown.AssignLocalizedEntries(List{string}, List{string})"/>, which
+        /// resolves the label via this key and its tooltip via the same key + ".tooltip".
+        /// </summary>
+        private static List<string> EnumOptionKeys(string[] memberNames, string keyPrefix)
+        {
+            List<string> keys = new List<string>(memberNames.Length);
+            foreach (string member in memberNames)
+            {
+                string camel = char.ToLowerInvariant(member[0]) + member.Substring(1);
+                keys.Add(keyPrefix + camel);
+            }
+            return keys;
         }
 
         #endregion
@@ -333,7 +385,7 @@ namespace Basis.BasisUI
                 return wrapper;
             }
 
-            // If the metadata is missing on disk, remove the key and DO NOT attempt to create a bundle from it.
+            // If the metadata is missing on disk, DO NOT attempt to create a bundle from it.
             var (onDisc, info) = await BasisLoadHandler.IsMetaDataOnDiscAsync(item.Url);
             if (onDisc)
             {
@@ -355,22 +407,22 @@ namespace Basis.BasisUI
             }
             else
             {
-                BasisDebug.LogError($"Attempted to BuildWrapper({item.Url}) but IsMetaDataOnDisc returned false, removing item {item.Url}");
-                await BasisDataStoreItemKeys.RemoveKey(item);
+                BasisDebug.LogError($"Attempted to BuildWrapper({item.Url}) but IsMetaDataOnDisc returned false");
                 return null;
             }
         }
 
         /// <summary>
-        /// Resolve the bundle's content type by fetching its meta-only payload and
-        /// inspecting <c>ComponentNames</c>. Returns <see cref="BundledContentHolder.Mode.Legacy"/>
-        /// when the URL is unreachable, the meta load fails, or the bundle predates
-        /// component-name metadata. Used by the in-game add dialog and the admin
-        /// "default library" add UI so they share one detection path.
+        /// Resolve the bundle's content type by fetching its meta-only payload and handing the
+        /// connector to <see cref="ResolveModeFromConnector"/>. Returns
+        /// <see cref="BundledContentHolder.Mode.Legacy"/> when the URL is unreachable, the meta
+        /// load fails, or the bundle declares nothing the connector can be read for. Used by the
+        /// in-game add dialog, the BEE drop and the admin "default library" add UI so they share
+        /// one detection path.
         /// </summary>
-        public static async Task<BundledContentHolder.Mode> TryDetectModeFromUrl(string url, string password)
+        public static async Task<(BundledContentHolder.Mode Mode, BasisMetaLoadResult Meta)> TryDetectModeFromUrl(string url, string password)
         {
-            if (string.IsNullOrWhiteSpace(url)) return BundledContentHolder.Mode.Legacy;
+            if (string.IsNullOrWhiteSpace(url)) return (BundledContentHolder.Mode.Legacy, default(BasisMetaLoadResult));
 
             BasisDataStoreItemKeys.ItemKey tempItem = new BasisDataStoreItemKeys.ItemKey
             {
@@ -383,41 +435,73 @@ namespace Basis.BasisUI
             BasisProgressReport report = new BasisProgressReport();
             using CancellationTokenSource cts = new CancellationTokenSource();
 
-            bool isValid;
+            BasisMetaLoadResult meta;
             try
             {
-                isValid = await BasisBeeManagement.HandleMetaOnlyLoad(tempWrapper.basisTrackedBundleWrapper, report, cts.Token);
+                meta = await BasisBeeManagement.HandleMetaOnlyLoad(tempWrapper.basisTrackedBundleWrapper, report, cts.Token);
             }
             catch (Exception e)
             {
                 BasisDebug.LogWarning($"TryDetectModeFromUrl: meta-only load threw for {url}: {e.Message}");
-                return BundledContentHolder.Mode.Legacy;
+                return (BundledContentHolder.Mode.Legacy, default(BasisMetaLoadResult));
             }
 
-            if (!isValid) return BundledContentHolder.Mode.Legacy;
+            if (!meta.Loaded) return (BundledContentHolder.Mode.Legacy, meta);
 
             BasisLoadableBundleWrapper loaded = await LoadWrapperFromDisc(tempItem, tempWrapper);
-            BundledContentHolder.Mode itemType = BundledContentHolder.Mode.Legacy;
-            // MetaData is a struct (value type) so it can't appear in a ?. chain — gate
-            // up to BasisBundleConnector with ?., then read MetaData.ComponentNames directly.
-            var connector = loaded?.BasisLoadableBundle?.BasisBundleConnector;
-            if (connector != null)
+            return (ResolveModeFromConnector(loaded?.BasisLoadableBundle?.BasisBundleConnector), meta);
+        }
+
+        /// <summary>
+        /// Content type of a bundle read off its connector alone.
+        ///
+        /// The build-time ContentKind stamp is asked first and settles everything it answers: the
+        /// SDK writes it from the BasisAvatar/BasisProp/BasisScene the build was started from, so
+        /// it says what the bundle <i>is</i> rather than what ended up inside it. Build hooks mutate
+        /// the clone the census is walked off — NDMF's, running over a prop, added a BasisAvatar to
+        /// its root — and nothing downstream of the census could tell that apart from an avatar.
+        ///
+        /// The sections are asked next, and they settle worlds outright: a scene AssetMode is
+        /// written by the one build path a world can come from, and by every version of it, so it
+        /// also names worlds too old to carry a stamp or a component census.
+        ///
+        /// The census is the last fallback, for bundles built before the stamp existed, and it can
+        /// only ever say what a bundle <i>contains</i>. A world's census is summed over every root
+        /// in the scene, so a world holding one prop counts a BasisProp next to its BasisScene —
+        /// which is why the names are ranked most-specific-first here instead of scanned
+        /// last-one-wins, where a world was handed back as a Prop purely because its prop happened
+        /// to be walked after its BasisScene.
+        /// </summary>
+        public static BundledContentHolder.Mode ResolveModeFromConnector(BasisBundleConnector connector)
+        {
+            if (connector == null) return BundledContentHolder.Mode.Legacy;
+
+            if (BasisBundleConnector.IsContentKind(connector, BasisBundleConnector.SceneContentKind)) return BundledContentHolder.Mode.World;
+            if (BasisBundleConnector.IsContentKind(connector, BasisBundleConnector.AvatarContentKind)) return BundledContentHolder.Mode.Avatar;
+            if (BasisBundleConnector.IsContentKind(connector, BasisBundleConnector.PropContentKind)) return BundledContentHolder.Mode.Prop;
+
+            if (BasisBundleConnector.IsSceneBundle(connector)) return BundledContentHolder.Mode.World;
+
+            // MetaData is a struct (value type) so it can't appear in a ?. chain — the null gate
+            // above covers the connector, then MetaData.ComponentNames is read directly.
+            BasisBundleConnector.BasisComponentName[] components = connector.MetaData.ComponentNames;
+            if (components == null) return BundledContentHolder.Mode.Legacy;
+
+            bool hasScene = false, hasAvatar = false, hasProp = false;
+            for (int Index = 0; Index < components.Length; Index++)
             {
-                var components = connector.MetaData.ComponentNames;
-                if (components != null)
+                switch (components[Index].Name?.ToLowerInvariant())
                 {
-                    foreach (BasisBundleConnector.BasisComponentName comp in components)
-                    {
-                        switch (comp.Name?.ToLower())
-                        {
-                            case "basisprop": itemType = BundledContentHolder.Mode.Prop; break;
-                            case "basisavatar": itemType = BundledContentHolder.Mode.Avatar; break;
-                            case "basisscene": itemType = BundledContentHolder.Mode.World; break;
-                        }
-                    }
+                    case "basisscene": hasScene = true; break;
+                    case "basisavatar": hasAvatar = true; break;
+                    case "basisprop": hasProp = true; break;
                 }
             }
-            return itemType;
+
+            if (hasScene) return BundledContentHolder.Mode.World;
+            if (hasAvatar) return BundledContentHolder.Mode.Avatar;
+            if (hasProp) return BundledContentHolder.Mode.Prop;
+            return BundledContentHolder.Mode.Legacy;
         }
 
         #endregion
@@ -460,6 +544,17 @@ namespace Basis.BasisUI
             var d = tab.Descriptor;
             d.SetTitle(BasisLocalization.Get("library.tab.instantiated"));
             d.ForceRebuild();
+            return tab;
+        }
+
+        private static PanelTabPage EnsureInstantiatedTab()
+        {
+            PanelTabPage tab = GetTabFromPage(Page.Instantiated);
+            if (tab != null || !PanelAlive) return tab;
+            tab = InstantiatedTab(tabGroup);
+            tabMap[Page.Instantiated] = tab;
+            tabGroup.Pages[(int)Page.Instantiated] = tab;
+            tab.ShowPage(tabGroup.Value == (int)Page.Instantiated);
             return tab;
         }
 
@@ -578,9 +673,31 @@ namespace Basis.BasisUI
             return DateTime.MinValue;
         }
 
-        private static void ClearTabContent(RectTransform container)
+        private static PanelTextField _loadingCard;
+
+        private static void ShowLoadingCard(PanelTabPage tab)
+        {
+            RectTransform container = tab.Descriptor.ContentParent;
+            if (_loadingCard != null && _loadingCard.transform.parent == container) return;
+            HideLoadingCard();
+            if (container.childCount > 0) return;
+            _loadingCard = PanelTextField.CreateNew(TextFieldStyles.Entry, container);
+            _loadingCard._inputField.gameObject.SetActive(false);
+            _loadingCard.Descriptor.SetTitle(BasisLocalization.Get("library.loading"));
+            _loadingCard.Descriptor.ForceRebuild();
+            tab.Descriptor.ForceRebuild();
+        }
+
+        private static void HideLoadingCard()
+        {
+            if (_loadingCard != null) UnityEngine.Object.Destroy(_loadingCard.gameObject);
+            _loadingCard = null;
+        }
+
+        internal static void ClearTabContent(RectTransform container)
         {
             if (container == null) return;
+            if (_loadingCard != null && _loadingCard.transform.parent == container) _loadingCard = null;
             // Destroy all child gameobjects under the content parent
             for (int i = container.childCount - 1; i >= 0; i--)
             {
@@ -612,13 +729,26 @@ namespace Basis.BasisUI
 
         public static async Task RefreshTabAsync(Page page, bool clearSearch = false)
         {
-            PanelTabPage tab = GetTabFromPage(page);
+            PanelTabPage tab = page == Page.Instantiated ? EnsureInstantiatedTab() : GetTabFromPage(page);
             //BasisDebug.Log($"RefreshTabAsync() was invoked -> for page = {page}, tab = {tab} _currentTab = {_currentTab}, ");
             if (tab == null) return;
+            if (page != Page.Instantiated) ShowLoadingCard(tab);
 
             // Ensure keys are loaded
             await BasisDataStoreItemKeys.LoadKeys();
             if (!PanelAlive) return;
+
+            await BasisDataStoreItemFolders.EnsureLoaded();
+            if (!PanelAlive) return;
+            if (!SyncFoldersTab() && page == Page.Folders)
+            {
+                HideLoadingCard();
+                page = Page.Avatar;
+                tab = GetTabFromPage(page);
+                if (tab == null) return;
+                tabGroup.SetValue((int)page);
+                ShowLoadingCard(tab);
+            }
 
             if(clearSearch)
             {
@@ -646,6 +776,7 @@ namespace Basis.BasisUI
                     BasisRuntimeSpawnRegistry.OnPendingLoadsChanged -= OnPendingLoadsChanged;
                     BasisRuntimeSpawnRegistry.OnPendingLoadProgress -= OnPendingLoadProgress;
                     BasisRuntimeSpawnRegistry.OnFailedLoadsChanged -= OnFailedLoadsChanged;
+                    BasisShareableRegistry.OnChanged -= OnShareablesRegistryChanged;
                 }
             }
 
@@ -653,9 +784,16 @@ namespace Basis.BasisUI
             _currentPage = page;
             _currentTab = tab;
 
-            addNewContentButton.Descriptor.SetActive(_currentPage != Page.Instantiated); // if we are on the Instantiated hide the add new content button
+            addNewContentButton.Descriptor.SetActive(_currentPage != Page.Instantiated && _currentPage != Page.Folders); // if we are on the Instantiated hide the add new content button
+            newFolderButton.Descriptor.SetActive(_currentPage == Page.Folders);
             //networkSorting.Descriptor.SetActive(_currentPage == Page.Instantiated); // show network sorting on the Instantiated page.
             itemTypeSorting.Descriptor.SetActive(_currentPage == Page.Instantiated); // show item type sorting for the Instantiated page.
+
+            if (page == Page.Folders)
+            {
+                await RefreshFoldersTab(tab);
+                return;
+            }
 
             // try convert the mode and page we are on to match
             if (TryConvert(page, out BundledContentHolder.Mode mode))
@@ -696,7 +834,7 @@ namespace Basis.BasisUI
                             var url = k.Url ?? string.Empty;
                             if (k.EmbeddedSettings.IsEmbedded && k.EmbeddedSettings.SourceType == BasisDataStoreItemKeys.EmbeddedSource.Addressable)
                             {
-                                if (!string.IsNullOrEmpty(url) && url.IndexOf(_currentSearchQuery, StringComparison.InvariantCultureIgnoreCase) >= 0)
+                                if (!string.IsNullOrEmpty(url) && (url.IndexOf(_currentSearchQuery, StringComparison.InvariantCultureIgnoreCase) >= 0 || EmbeddedItems.GetDisplayNameForEmbeddedItem(k).IndexOf(_currentSearchQuery, StringComparison.InvariantCultureIgnoreCase) >= 0))
                                 {
                                     return true;
                                 }
@@ -764,6 +902,7 @@ namespace Basis.BasisUI
                 }
                 catch (Exception e)
                 {
+                    HideLoadingCard();
                     BasisDebug.LogError(e);
                 }
             }
@@ -854,7 +993,7 @@ namespace Basis.BasisUI
         /// The item card displayed all around the library menu. A stack with more than one entry
         /// renders as a single card (newest upload in front) that opens a version picker on click.
         /// </summary>
-        private static void CreateItemCard(List<BasisDataStoreItemKeys.ItemKey> stack, RectTransform container)
+        private static PanelButton CreateItemCard(List<BasisDataStoreItemKeys.ItemKey> stack, RectTransform container, Action onOverlayClosed = null)
         {
             BasisDataStoreItemKeys.ItemKey item = stack[0];
             PanelButton buttonPanel = PanelButton.CreateNew(ButtonStyles.Prop, container);
@@ -932,7 +1071,7 @@ namespace Basis.BasisUI
             if (item.EmbeddedSettings.IsEmbedded && item.EmbeddedSettings.SourceType == BasisDataStoreItemKeys.EmbeddedSource.Addressable)
             {
 
-                desc.SetTitle(urlKey);
+                desc.SetTitle(EmbeddedItems.GetDisplayNameForEmbeddedItem(item));
                 desc.SetDescription(urlKey);
                 desc.ForceRebuild();
 
@@ -958,6 +1097,12 @@ namespace Basis.BasisUI
                         desc.ForceRebuild();
                     }
                 }
+                else if (CachedMetaData.IsNotWorking(urlKey))
+                {
+                    desc.SetTitle(BasisLocalization.Get("library.notWorking"));
+                    desc.SetDescription(urlKey);
+                    desc.ForceRebuild();
+                }
                 else
                 {
                     desc.SetTitle(BasisLocalization.Get("library.loading"));
@@ -979,14 +1124,15 @@ namespace Basis.BasisUI
 
                 try
                 {
-                    ShowItemOverlay(chosen);
+                    ShowItemOverlay(chosen, onOverlayClosed);
                 }
                 catch (Exception ex)
                 {
-                    BasisDebug.LogError($"Item '{chosen?.Url}' failed to open and will be removed: {ex.Message}");
+                    BasisDebug.LogError($"Item '{chosen?.Url}' failed to open: {ex.Message}");
                     _ = HandleBadItem(chosen);
                 }
             };
+            return buttonPanel;
         }
 
         /// <summary>
@@ -1091,6 +1237,44 @@ namespace Basis.BasisUI
         }
 
         private static BasisDataStoreItemKeys.ItemKey _activeItem;
+        private static PanelElementDescriptor _itemOverlay;
+        private static string _itemOverlayPlace;
+        private static string _itemOverlayLabel;
+
+        public string DescribeSharePlace(PanelComponent control, out string label)
+        {
+            label = null;
+            if (_itemOverlay == null || control == null || !control.transform.IsChildOf(_itemOverlay.transform)) return null;
+            label = _itemOverlayLabel;
+            return _itemOverlayPlace;
+        }
+
+        public bool OpenSharePlace(string place)
+        {
+            List<BasisDataStoreItemKeys.ItemKey> items = LibraryItemsForFolders();
+            for (int Index = 0; Index < items.Count; Index++)
+            {
+                if (items[Index] == null || SharePlaceOf(items[Index]) != place) continue;
+                BasisMainMenu.OpenWithProvider(this);
+                if (!PanelAlive) return false;
+                ShowItemOverlay(items[Index]);
+                return true;
+            }
+            return false;
+        }
+
+        public RectTransform SharePlaceRoot(string place) => _itemOverlay != null && _itemOverlayPlace == place ? _itemOverlay.ContentParent : null;
+
+        private static string SharePlaceOf(BasisDataStoreItemKeys.ItemKey item)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(item.Url ?? string.Empty));
+                StringBuilder text = new StringBuilder(32);
+                for (int Index = 0; Index < 16; Index++) text.Append(hash[Index].ToString("x2", CultureInfo.InvariantCulture));
+                return text.ToString();
+            }
+        }
 
         private static string ConvertItemKeyToAddressableSprite(BasisDataStoreItemKeys.ItemKey item)
         {
@@ -1113,14 +1297,39 @@ namespace Basis.BasisUI
             return item.PinnedSettings.IsPinned ? BasisLocalization.Get("library.pinned") : BasisLocalization.Get("library.pin");
         }
 
+        private static async Task RetryOrPromptNotWorking(BasisDataStoreItemKeys.ItemKey item)
+        {
+            if (!CachedMetaData.IsNotWorking(item.Url))
+            {
+                await CachedMetaData.PreloadMetaDataForItem(item);
+                if (CachedMetaData.TryGetMeta(item.Url, out CachedMetaData.CachedContent meta) && meta?.BasisBundleConnector?.BasisBundleDescription != null)
+                {
+                    if (PanelAlive)
+                    {
+                        ShowItemOverlay(item);
+                    }
+                    return;
+                }
+            }
+            await HandleBadItem(item);
+        }
+
         private static async Task HandleBadItem(BasisDataStoreItemKeys.ItemKey item)
         {
+            if (!PanelAlive || item.EmbeddedSettings.IsEmbedded || BasisServerProvidedItems.IsServerProvided(item))
+            {
+                return;
+            }
+            if (!await LibraryProviderDialogRemove.PromptUserForNotWorking(panel, item, CachedMetaData.DisplayNameFor(item)))
+            {
+                return;
+            }
             BasisStorageManagement.DeleteStoredFile(item.Url);
             await BasisDataStoreItemKeys.RemoveKey(item);
             await RefreshCurrentTab();
         }
 
-        public static void ShowItemOverlay(BasisDataStoreItemKeys.ItemKey item)
+        public static void ShowItemOverlay(BasisDataStoreItemKeys.ItemKey item, Action onClosed = null)
         {
             #region ITEM OVERLAY SETUP
 
@@ -1153,7 +1362,7 @@ namespace Basis.BasisUI
             {
                 description = new BasisBundleDescription()
                 {
-                    AssetBundleName = item.Url,
+                    AssetBundleName = EmbeddedItems.GetDisplayNameForEmbeddedItem(item),
                     AssetBundleDescription = embedItem,
                 };
 
@@ -1162,9 +1371,9 @@ namespace Basis.BasisUI
             }
             else if (!hasMeta || metadata?.BasisBundleConnector == null || metadata.BasisBundleConnector.BasisBundleDescription == null)
             {
-                // Bad or missing file - show error, remove from disk, and refresh
-                BasisDebug.LogError($"Item '{item.Url}' has invalid or missing metadata. Removing from library.");
-                _ = HandleBadItem(item);
+                // Bad or missing file - retry the load, then ask the user whether to remove it
+                BasisDebug.LogWarning($"Item '{item.Url}' has invalid or missing metadata.");
+                _ = RetryOrPromptNotWorking(item);
                 return;
             }
             else
@@ -1180,9 +1389,13 @@ namespace Basis.BasisUI
 
             // Build overlay using DialogBox helper
             DialogBox<BasisDataStoreItemKeys.ItemKey> existingItemDialog = DialogBox<BasisDataStoreItemKeys.ItemKey>.Create(panel, overlaySize,
-                $"{LibraryProviderStrUtil.TitleToCase(description.AssetBundleName)}{(spawnItemCount > 0 ? $" {BasisLocalization.Get("library.spawnedCount", spawnItemCount)}" : "" )}",
+                $"{description.AssetBundleName}{(spawnItemCount > 0 ? $" {BasisLocalization.Get("library.spawnedCount", spawnItemCount)}" : "" )}",
                 $"{(description.AssetBundleDescription.Length > 0 ? description.AssetBundleDescription : BasisLocalization.Get("library.noDescription"))}",
                 ConvertItemKeyToAddressableSprite(item));
+            if (onClosed != null) NotifyWhenClosed(existingItemDialog, onClosed);
+            _itemOverlay = existingItemDialog.Descriptor;
+            _itemOverlayPlace = SharePlaceOf(item);
+            _itemOverlayLabel = description.AssetBundleName;
 
             // only items can be pinned as props
             // this has to be here to ensure correct placement
@@ -1356,7 +1569,7 @@ namespace Basis.BasisUI
             PanelButton detailsPanelButton = PanelButton.CreateNew(ButtonStyles.StandardButton, scrollablePage.Descriptor.ContentParent);
             detailsPanelButton.Descriptor.SetTitle(string.Format(BasisLocalization.Get("library.details"), item.Mode));
             detailsPanelButton.Descriptor.SetTooltip(BasisLocalization.Get("library.details.tooltip"));
-            detailsPanelButton.Descriptor.SetHeight(130);
+            detailsPanelButton.Descriptor.SetHeight(60);
             detailsPanelButton.Descriptor.SetWidth(400);
             detailsPanelButton.OnClicked += async () =>
             {
@@ -1482,13 +1695,14 @@ namespace Basis.BasisUI
             // declared here so the dropdown callback can reference them
             PanelButton loadPanelButton = null;
             bool replaceLoad = false;
+            bool saveToServer = false;
+            PanelToggle saveToServerToggle = null;
 
             // only do this menu for props & worlds
             if (item.Mode == BundledContentHolder.Mode.Prop || item.Mode == BundledContentHolder.Mode.World)
             {
                 // Advanced Settings
                 PanelTabGroup advancedActionsPanel = PanelTabGroup.CreateNew(PanelTabGroup.TabGroupStyles.VerticalStackedNoBackground, existingItemDialog.Descriptor.ContentParent);
-                advancedActionsPanel.Descriptor.SetHeight(160);
 
                 // content sync mode dropdown determines whether the new item is flagged as networked or local, which affects filtering and how the item is loaded later
                 PanelDropdown contentSyncModeDropDown = PanelDropdown.CreateNew(PanelDropdown.DropdownStyles.Entry, advancedActionsPanel.TabButtonParent);
@@ -1518,6 +1732,7 @@ namespace Basis.BasisUI
                     {
                         desiredNetworkType = selectedNetType;
                         contentSyncModeDropDown.Descriptor.SetDescription(GetNetworkTypeDescription(selectedNetType));
+                        saveToServerToggle?.SetInteractable(selectedNetType == BundledContentHolder.NetworkType.Networked, BasisLocalization.Get("library.saveToServer.networkedOnly"));
 
                         // update the load button to reflect the selected mode
                         if (!replaceLoad)
@@ -1565,17 +1780,27 @@ namespace Basis.BasisUI
                     !item.EmbeddedSettings.IsEmbedded,
                     item.EmbeddedSettings.IsEmbedded ? BasisLocalization.Get("library.disabled.embedded") : null);
 
+                if (netConnectedForTypes && !isLocalItem && BasisNetworkModeration.LocalPlayerHasNode(BasisPermissions.PermNodes.ResourceSaveToDisk))
+                {
+                    saveToServerToggle = PanelToggle.CreateNew(advancedActionsPanel.TabButtonParent, PanelToggle.Styles.Entry);
+                    saveToServerToggle.SetValueWithoutNotify(false);
+                    saveToServerToggle.Descriptor.SetTitle(BasisLocalization.Get("library.saveToServer"));
+                    saveToServerToggle.Descriptor.SetIcon(AddressableAssets.Sprites.Pin);
+                    saveToServerToggle.Descriptor.SetDescription(BasisLocalization.Get("library.saveToServer.description"));
+                    saveToServerToggle.Descriptor.SetSize(new Vector2(700, 80));
+                    saveToServerToggle.SetInteractable(desiredNetworkType == BundledContentHolder.NetworkType.Networked, BasisLocalization.Get("library.saveToServer.networkedOnly"));
+                    saveToServerToggle.OnValueChanged = (val) => saveToServer = val;
+                }
+
                 // where a prop lands when spawned. Automatic defers to whatever the prop itself asks
                 // for, so this only needs touching to override the creator's choice.
                 if (item.Mode == BundledContentHolder.Mode.Prop)
                 {
-                    advancedActionsPanel.Descriptor.SetHeight(240);
-
                     PanelDropdown placementDropDown = PanelDropdown.CreateNew(PanelDropdown.DropdownStyles.Entry, advancedActionsPanel.TabButtonParent);
                     placementDropDown.Descriptor.SetTitle(BasisLocalization.Get("library.placement"));
                     placementDropDown.Descriptor.SetDescription(GetPlacementDescription(item.PlacementOverride));
                     placementDropDown.Descriptor.SetIcon(AddressableAssets.Sprites.TeleportTo);
-                    placementDropDown.AssignEntries(PlacementDisplayNames.Values.ToList());
+                    placementDropDown.AssignEntries(PlacementChoices(item));
                     placementDropDown.Descriptor.SetSize(new Vector2(700, 80));
                     placementDropDown.SetValueWithoutNotify(GetPlacementDisplayName(item.PlacementOverride));
                     placementDropDown.OnValueChanged = async (val) =>
@@ -1591,6 +1816,10 @@ namespace Basis.BasisUI
                         await BasisDataStoreItemKeys.UpdatePlacementOverride(item, selectedPlacement);
                     };
                 }
+
+                int advancedRows = advancedActionsPanel.TabButtonParent.childCount;
+                float advancedSpacing = advancedActionsPanel.TabButtonParent.TryGetComponent(out VerticalLayoutGroup advancedLayout) ? advancedLayout.spacing : 16f;
+                advancedActionsPanel.Descriptor.SetHeight(advancedRows * 80 + Mathf.Max(0, advancedRows - 1) * advancedSpacing);
             }
 
             #endregion
@@ -1600,10 +1829,11 @@ namespace Basis.BasisUI
 
             actionsPanel.Descriptor.SetHeight(60);
             //actionsPanel.Descriptor.SetWidth(900);
+            if (actionsPanel.TabButtonParent.TryGetComponent(out HorizontalLayoutGroup actionsLayout)) actionsLayout.spacing = 30;
 
             PanelButton deletePanelButton = PanelButton.CreateNew(ButtonStyles.CancelButton, actionsPanel.TabButtonParent); //ButtonStyles.Cancel
             deletePanelButton.Descriptor.SetTitle(BasisLocalization.Get("library.delete"));
-            deletePanelButton.Descriptor.SetWidth(200);
+            deletePanelButton.Descriptor.SetWidth(170);
             deletePanelButton.Descriptor.SetHeight(60);
 
             // Embedded items can never be deleted. Server-provided items CAN — the
@@ -1696,6 +1926,28 @@ namespace Basis.BasisUI
                 }
             };
 
+            PanelButton folderPanelButton = PanelButton.CreateNew(ButtonStyles.StandardButton, actionsPanel.TabButtonParent);
+            ApplyFolderMembership(folderPanelButton, item);
+            folderPanelButton.Descriptor.SetWidth(200);
+            folderPanelButton.Descriptor.SetHeight(60);
+            folderPanelButton.OnClicked += async () =>
+            {
+                if (existingItemDialog.IsBusy) return;
+                existingItemDialog.IsBusy = true;
+                try
+                {
+                    if (await LibraryProviderDialogItemFolders.PromptUserToFileItem(panel, item))
+                    {
+                        ApplyFolderMembership(folderPanelButton, item);
+                        await RefreshCurrentTab();
+                    }
+                }
+                finally
+                {
+                    existingItemDialog.IsBusy = false;
+                }
+            };
+
             // Share button - only enabled when connected to a server
             PanelButton sharePanelButton = PanelButton.CreateNew(ButtonStyles.StandardButton, actionsPanel.TabButtonParent);
             sharePanelButton.Descriptor.SetTitle(BasisLocalization.Get("library.share"));
@@ -1764,8 +2016,19 @@ namespace Basis.BasisUI
                     break;
             }
 
-            loadPanelButton.Descriptor.SetWidth(450);
+            loadPanelButton.Descriptor.SetWidth(340);
             loadPanelButton.Descriptor.SetHeight(60);
+            bool predownloadTooltipShown = false;
+            void ShowPredownloadTooltip(BasisNetworkPreloadManager.PredownloadStatus changed)
+            {
+                if (loadPanelButton == null || (changed != null && changed.Url != item.Url)) return;
+                bool known = BasisNetworkPreloadManager.TryGetPredownloadForUrl(item.Url, out BasisNetworkPreloadManager.PredownloadStatus current);
+                if (known || predownloadTooltipShown) loadPanelButton.Descriptor.SetTooltip(known ? BasisNetworkPreloadManager.DescribePredownload(current) : null);
+                predownloadTooltipShown = known;
+            }
+            ShowPredownloadTooltip(null);
+            BasisNetworkPreloadManager.OnPredownloadChanged += ShowPredownloadTooltip;
+            NotifyWhenClosed(existingItemDialog, () => BasisNetworkPreloadManager.OnPredownloadChanged -= ShowPredownloadTooltip);
             // on load of a item we do these actions
             loadPanelButton.OnClicked += async () =>
             {
@@ -1774,7 +2037,12 @@ namespace Basis.BasisUI
 
                 try
                 {
-                    if (item.Mode == BundledContentHolder.Mode.World && BasisRuntimeSpawnRegistry.CountWorldsAndProps() > 0)
+                    if (item.Mode == BundledContentHolder.Mode.World && desiredNetworkType == BundledContentHolder.NetworkType.Synchronized)
+                    {
+                        bool clearAtSwap = BasisRuntimeSpawnRegistry.CountWorldsAndProps() > 0 && await LibraryProviderDialogUnloadContent.PromptUserToUnloadExistingContent(panel);
+                        BasisNetworkPreloadManager.NextSynchronizedStrategy = clearAtSwap ? BasisPredownloadProtocol.StrategySynchronizedClearAll : BasisPredownloadProtocol.StrategySynchronizedKeepAll;
+                    }
+                    else if (item.Mode == BundledContentHolder.Mode.World && desiredNetworkType != BundledContentHolder.NetworkType.Predownload && BasisRuntimeSpawnRegistry.CountWorldsAndProps() > 0)
                     {
                         bool unloadExisting = await LibraryProviderDialogUnloadContent.PromptUserToUnloadExistingContent(panel);
                         if (unloadExisting)
@@ -1783,7 +2051,7 @@ namespace Basis.BasisUI
                         }
                     }
 
-                    bool success = await LibraryProviderDialogLoading.PromptUserLoadingInProgress(panel, item, desiredNetworkType, !ephemeral);
+                    bool success = await LibraryProviderDialogLoading.PromptUserLoadingInProgress(panel, item, desiredNetworkType, !ephemeral, saveToServer: saveToServer && desiredNetworkType == BundledContentHolder.NetworkType.Networked);
                 }
                 catch (Exception ex)
                 {
@@ -1806,16 +2074,18 @@ namespace Basis.BasisUI
             };
         }
 
-        private static void ApplyMetaDataToButton(PanelButton buttonPanel, CachedMetaData.CachedContent cachedMeta, string urlKey)
+        private static async void ApplyMetaDataToButton(PanelButton buttonPanel, CachedMetaData.CachedContent cachedMeta, string urlKey)
         {
-            Sprite iconSprite = CachedMetaData.CreateSpriteFromMetaData(cachedMeta);
-
-            buttonPanel.SetIcon(iconSprite, false);
-
             var desc = buttonPanel.Descriptor;
-            desc.SetTitle(LibraryProviderStrUtil.TitleToCase(!string.IsNullOrEmpty(cachedMeta.Name) ? cachedMeta.Name : urlKey));
+            desc.SetTitle(!string.IsNullOrEmpty(cachedMeta.Name) ? cachedMeta.Name : urlKey);
             desc.SetDescription(urlKey);
             desc.ForceRebuild();
+
+            Sprite iconSprite = cachedMeta.CachedSprite != null
+                ? cachedMeta.CachedSprite
+                : await CachedMetaData.CreateSpriteFromMetaDataAsync(cachedMeta, urlKey);
+            if (buttonPanel == null) return;
+            SetCardFace(buttonPanel, iconSprite);
         }
 
         #endregion
@@ -1828,8 +2098,7 @@ namespace Basis.BasisUI
             [BundledContentHolder.NetworkType.Networked] = BasisLocalization.Get("library.networkType.networked"),
             [BundledContentHolder.NetworkType.Predownload] = BasisLocalization.Get("library.networkType.predownload"),
             [BundledContentHolder.NetworkType.LoadOnBoot] = BasisLocalization.Get("library.networkType.loadOnBoot"),
-            // TODO: Re-enable once synchronized loading is fully working (late joiner + prop unload bugs)
-            // [BundledContentHolder.NetworkType.Synchronized] = "Everyone (Wait & Spawn Together)",
+            [BundledContentHolder.NetworkType.Synchronized] = BasisLocalization.Get("library.networkType.synchronized"),
         };
 
         /// <summary>
@@ -1845,7 +2114,23 @@ namespace Basis.BasisUI
             [BasisPropSpawnPlacement.OnGround] = BasisLocalization.Get("library.placement.onGround"),
             [BasisPropSpawnPlacement.InFrontOfPlayer] = BasisLocalization.Get("library.placement.inFront"),
             [BasisPropSpawnPlacement.AtPlayerOrigin] = BasisLocalization.Get("library.placement.playerOrigin"),
+            [BasisPropSpawnPlacement.AtAnchor] = BasisLocalization.Get("library.placement.atAnchor"),
         };
+
+        private static List<string> PlacementChoices(BasisDataStoreItemKeys.ItemKey item)
+        {
+            bool anchorPresent = BasisSpawnAnchors.Count > 0 || item.PlacementOverride == BasisPropSpawnPlacement.AtAnchor;
+            List<string> choices = new List<string>();
+            foreach (KeyValuePair<BasisPropSpawnPlacement, string> kvp in PlacementDisplayNames)
+            {
+                if (kvp.Key == BasisPropSpawnPlacement.AtAnchor && !anchorPresent)
+                {
+                    continue;
+                }
+                choices.Add(kvp.Value);
+            }
+            return choices;
+        }
 
         private static string GetPlacementDisplayName(BasisPropSpawnPlacement placement)
         {
@@ -1882,6 +2167,8 @@ namespace Basis.BasisUI
                     BasisLocalization.Get("library.placement.inFront.description"),
                 BasisPropSpawnPlacement.AtPlayerOrigin =>
                     BasisLocalization.Get("library.placement.playerOrigin.description"),
+                BasisPropSpawnPlacement.AtAnchor =>
+                    BasisLocalization.Get("library.placement.atAnchor.description"),
                 _ =>
                     BasisLocalization.Get("library.placement.automatic.description"),
             };
@@ -1902,6 +2189,7 @@ namespace Basis.BasisUI
             {
                 types.Add(BundledContentHolder.NetworkType.Networked);
                 types.Add(BundledContentHolder.NetworkType.Predownload);
+                types.Add(BundledContentHolder.NetworkType.Synchronized);
             }
             types.Add(BundledContentHolder.NetworkType.LoadOnBoot);
             return types;
@@ -1965,7 +2253,7 @@ namespace Basis.BasisUI
         /// <param name="item">The ItemKey desired to be loaded</param>
         /// <param name="networkType">default local unless specified</param>
         /// <returns></returns>
-        public static async Task LoadSelectedItem(BasisDataStoreItemKeys.ItemKey item, BundledContentHolder.NetworkType networkType = BundledContentHolder.NetworkType.Local, bool persistence = false, bool modifyScale = false)
+        public static async Task LoadSelectedItem(BasisDataStoreItemKeys.ItemKey item, BundledContentHolder.NetworkType networkType = BundledContentHolder.NetworkType.Local, bool persistence = false, bool modifyScale = false, bool saveToServer = false)
         {
             await PersistServerProvidedItemOnLoad(item);
 
@@ -1975,6 +2263,12 @@ namespace Basis.BasisUI
                 && BasisIOManagement.IsLocalBeeUrl(item.Url))
             {
                 BasisDebug.LogWarning($"Local content {item.Url} cannot be networked; loading it locally instead.");
+                networkType = BundledContentHolder.NetworkType.Local;
+            }
+
+            if (networkType != BundledContentHolder.NetworkType.Local && networkType != BundledContentHolder.NetworkType.LoadOnBoot && IsEmbeddedAddressable(item))
+            {
+                BasisDebug.LogWarning($"Built-in item {item.Url} is not a downloadable bundle and cannot be networked; loading it locally instead.");
                 networkType = BundledContentHolder.NetworkType.Local;
             }
 
@@ -1999,7 +2293,7 @@ namespace Basis.BasisUI
                         await ContentLoader.LoadAvatar(item);
                         break;
                     case BundledContentHolder.Mode.Prop:
-                        await ContentLoader.LoadProp(item, networkType, persistence, IsProtected, modifyScale);
+                        await ContentLoader.LoadProp(item, networkType, persistence, IsProtected, modifyScale, saveToServer);
                         if (persistBoot)
                         {
                             await PersistPropBootEntry(item);
@@ -2017,12 +2311,16 @@ namespace Basis.BasisUI
                                 PlacementOverride = item.PlacementOverride,
                             });
                         }
-                        await ContentLoader.LoadWorld(item, networkType, persistence, IsProtected);
+                        await ContentLoader.LoadWorld(item, networkType, persistence, IsProtected, saveToServer);
                         break;
                     default:
                         BasisDebug.LogError($"LoadSelectedItem was given an item with an unknown mode of {item.Mode}, cannot determine how to load!");
                         break;
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                BasisDebug.Log($"Load of {item.Url} was cancelled.");
             }
             catch (Exception ex)
             {
@@ -2110,7 +2408,9 @@ namespace Basis.BasisUI
         private static string TitleFromSpawnInstanceMetaData(BasisRuntimeSpawnRegistry.SpawnInstance k)
         {
             bool hasMetaData = k.bundleConnector != null;
-            return hasMetaData ? LibraryProviderStrUtil.TitleToCase(k.bundleConnector.BasisBundleDescription.AssetBundleName) : k.Url;
+            return hasMetaData
+                ? k.bundleConnector.BasisBundleDescription.AssetBundleName
+                : EmbeddedItems.GetDisplayNameForUrl(k.Url);
         }
 
         private static void UpdateInstantiatedTab()
@@ -2376,7 +2676,7 @@ namespace Basis.BasisUI
         {
             if (CachedMetaData.TryGetMeta(pending.Url, out var meta) && !string.IsNullOrEmpty(meta.Name))
             {
-                return LibraryProviderStrUtil.TitleToCase(meta.Name);
+                return meta.Name;
             }
             return pending.Url;
         }
@@ -2396,6 +2696,15 @@ namespace Basis.BasisUI
         /// <see cref="BasisRuntimeSpawnRegistry.SpawnInstance"/> behind it — pending and failed
         /// loads. Kept in one place so the two can never drift from each other.
         /// </summary>
+        private static bool CanRemoveSpawn(BasisRuntimeSpawnRegistry.SpawnMethod method, bool isProtected, string creatorUUID)
+        {
+            if (method != BasisRuntimeSpawnRegistry.SpawnMethod.Network || IsProtected) return true;
+            if (isProtected) return false;
+            return !BasisNetworkModeration.GlobalContentRemovalLocked || (BasisLocalPlayer.Instance != null && creatorUUID == BasisLocalPlayer.Instance.UUID);
+        }
+
+        private static string RemoveDisabledReason(bool isProtected) => BasisLocalization.Get(isProtected ? "library.disabled.protected" : "library.disabled.removalLocked");
+
         private static bool RowPassesFilters(BasisRuntimeSpawnRegistry.SpawnMode mode, BasisRuntimeSpawnRegistry.SpawnMethod method, string creatorUUID, bool isProtected, bool persistent, string title)
         {
             if (!string.IsNullOrWhiteSpace(_currentSearchQuery))
@@ -2511,6 +2820,51 @@ namespace Basis.BasisUI
             itemTextInfo.Descriptor.SetWidth(400);
 
             _pendingLoadRowInfo[pending.PendingId] = itemTextInfo.Descriptor;
+
+            // Same rule the spawned/failed rows use: a protected networked item is an admin's to remove.
+            bool canRemove = CanRemoveSpawn(pending.SpawnMethod, pending.isProtected, pending.UUIDOfCreator);
+
+            BuildEntryActionButton(itemListPanel.TabButtonParent, new EntryActionButton
+            {
+                Style = ButtonStyles.CancelButton,
+                Icon = AddressableAssets.Sprites.Trash,
+                Tooltip = BasisLocalization.Get("library.instantiated.pending.cancel.tooltip"),
+                Disabled = !canRemove,
+                DisabledReason = canRemove ? null : RemoveDisabledReason(pending.isProtected),
+                OnClick = async () =>
+                {
+                    BasisDebug.Log($"CreatePendingListEntry() -> requested cancel of pending load = {pending.Url} of PendingId = {pending.PendingId} of SpawnMethod = {pending.SpawnMethod} and SpawnMode = {pending.SpawnMode}");
+
+                    bool result = await LibraryProviderDialogRemove.PromptUserForRemoval(panel, title, pending.SpawnMode.ToString());
+                    if (!result) return;
+
+                    switch (pending.SpawnMethod)
+                    {
+                        case BasisRuntimeSpawnRegistry.SpawnMethod.Network:
+                            // Same as a failed/spawned networked row: ask the server and leave this row
+                            // alone locally — it clears when the unload broadcast echoes back, here and
+                            // on every other client still waiting on the same doomed/in-flight spawn.
+                            switch (pending.SpawnMode)
+                            {
+                                case BasisRuntimeSpawnRegistry.SpawnMode.Scene:
+                                    BasisNetworkSpawnItem.RequestSceneUnLoad(pending.LoadedNetID);
+                                    break;
+                                default:
+                                    BasisNetworkSpawnItem.RequestGameObjectUnLoad(pending.LoadedNetID);
+                                    break;
+                            }
+                            break;
+                        default:
+                            // Actually aborts the in-flight load via the PendingLoad's Cts. Also drops it
+                            // from the preload store so it doesn't come back if it was set to load on boot.
+                            _ = BasisPreloadContentStore.Remove(pending.Url);
+                            BasisRuntimeSpawnRegistry.RequestCancelPendingLoad(pending.PendingId);
+                            break;
+                    }
+
+                    await RefreshCurrentTab();
+                },
+            });
         }
 
         private static void OnFailedLoadsChanged() => UpdateInstantiatedTab();
@@ -2519,7 +2873,7 @@ namespace Basis.BasisUI
         {
             if (CachedMetaData.TryGetMeta(failed.Url, out var meta) && !string.IsNullOrEmpty(meta.Name))
             {
-                return LibraryProviderStrUtil.TitleToCase(meta.Name);
+                return meta.Name;
             }
             return failed.Url;
         }
@@ -2613,7 +2967,7 @@ namespace Basis.BasisUI
             itemTextInfo.Descriptor.SetWidth(400);
 
             // Same rule the spawned rows use: a protected networked item is an admin's to remove.
-            bool canRemove = failed.SpawnMethod != BasisRuntimeSpawnRegistry.SpawnMethod.Network || !failed.isProtected || IsProtected;
+            bool canRemove = CanRemoveSpawn(failed.SpawnMethod, failed.isProtected, failed.UUIDOfCreator);
 
             BuildEntryActionButton(itemListPanel.TabButtonParent, new EntryActionButton
             {
@@ -2621,7 +2975,7 @@ namespace Basis.BasisUI
                 Icon = AddressableAssets.Sprites.Trash,
                 Tooltip = BasisLocalization.Get("library.instantiated.failed.remove.tooltip"),
                 Disabled = !canRemove,
-                DisabledReason = canRemove ? null : BasisLocalization.Get("library.disabled.protected"),
+                DisabledReason = canRemove ? null : RemoveDisabledReason(failed.isProtected),
                 OnClick = async () =>
                 {
                     BasisDebug.Log($"CreateFailedListEntry() -> requested removal of failed item = {failed.Url} of LoadedNetID = {failed.LoadedNetID} of SpawnMethod = {failed.SpawnMethod} and SpawnMode = {failed.SpawnMode}");
@@ -2690,6 +3044,14 @@ namespace Basis.BasisUI
             itemListPanel.Descriptor.SetWidth(1400);
             itemListPanel.Descriptor.SetHeight(95);
 
+            if (entry.Protected)
+            {
+                PanelImage protectedPanelImage = PanelImage.CreateNew(PanelImage.ImageStyles.SimpleSquare, itemListPanel.TabButtonParent);
+                protectedPanelImage.SetSize(new Vector2(80, 80));
+                protectedPanelImage.SetIcon(AddressableAssets.Sprites.Admin);
+                protectedPanelImage.Descriptor.SetTooltip(BasisLocalization.Get("library.instantiated.icon.admin.tooltip"));
+            }
+
             PanelImage typePanelImage = PanelImage.CreateNew(PanelImage.ImageStyles.SimpleSquare, itemListPanel.TabButtonParent);
             typePanelImage.SetSize(new Vector2(80, 80));
             typePanelImage.SetIcon(ShareableIcon(entry.Kind));
@@ -2698,9 +3060,10 @@ namespace Basis.BasisUI
             PanelTextField itemTextInfo = PanelTextField.CreateNew(TextFieldStyles.Entry, itemListPanel.TabButtonParent);
             itemTextInfo._inputField.gameObject.SetActive(false);
             itemTextInfo.Descriptor.SetTitle(ShareableDisplayName(entry));
-            if (!string.IsNullOrEmpty(entry.SharerName))
+            string sharerName = BasisRemotePlayer.BuildSafeDisplayName(entry.SharerName);
+            if (!string.IsNullOrEmpty(sharerName))
             {
-                itemTextInfo.Descriptor.SetDescription(BasisLocalization.Get("library.shareable.sharedBy", LibraryProviderStrUtil.TitleToCase(entry.SharerName)));
+                itemTextInfo.Descriptor.SetDescription(BasisLocalization.Get("library.shareable.sharedBy", sharerName));
             }
             itemTextInfo.Descriptor.SetHeight(50);
             itemTextInfo.Descriptor.SetWidth(400);
@@ -2816,6 +3179,12 @@ namespace Basis.BasisUI
                 case BasisShareableKind.Avatar: return AddressableAssets.Sprites.Avatars;
                 case BasisShareableKind.World: return AddressableAssets.Sprites.World;
                 case BasisShareableKind.Server: return AddressableAssets.Sprites.Network;
+                case BasisShareableKind.DollyTrack: return AddressableAssets.Sprites.Camera;
+                case BasisShareableKind.Link: return AddressableAssets.Sprites.Link;
+                case BasisShareableKind.Text: return AddressableAssets.Sprites.List;
+                case BasisShareableKind.Folder: return AddressableAssets.Sprites.FileTray;
+                case BasisShareableKind.Setting: return AddressableAssets.Sprites.Settings;
+                case BasisShareableKind.Video: return AddressableAssets.Sprites.Camera;
                 default: return AddressableAssets.Sprites.Items;
             }
         }
@@ -2829,6 +3198,12 @@ namespace Basis.BasisUI
                 case BasisShareableKind.World: return BasisLocalization.Get("library.shareable.world");
                 case BasisShareableKind.Server: return BasisLocalization.Get("library.shareable.server");
                 case BasisShareableKind.Image: return BasisLocalization.Get("library.shareable.image");
+                case BasisShareableKind.DollyTrack: return BasisLocalization.Get("library.shareable.dollyTrack");
+                case BasisShareableKind.Link: return BasisLocalization.Get("library.shareable.link");
+                case BasisShareableKind.Text: return BasisLocalization.Get("library.shareable.text");
+                case BasisShareableKind.Folder: return BasisLocalization.Get("library.shareable.folder");
+                case BasisShareableKind.Setting: return BasisLocalization.Get("library.shareable.setting");
+                case BasisShareableKind.Video: return BasisLocalization.Get("library.shareable.video");
                 default: return BasisLocalization.Get("library.shareable.other");
             }
         }
@@ -2844,7 +3219,9 @@ namespace Basis.BasisUI
         private static void CreateListEntry(BasisRuntimeSpawnRegistry.SpawnInstance itemKey, RectTransform parentTabGroup, string instanceID)
         {
             bool hasMetaData = itemKey.bundleConnector != null;
-            string title = hasMetaData ? LibraryProviderStrUtil.TitleToCase(itemKey.bundleConnector.BasisBundleDescription.AssetBundleName) : itemKey.Url;
+            string title = hasMetaData
+                ? itemKey.bundleConnector.BasisBundleDescription.AssetBundleName
+                : EmbeddedItems.GetDisplayNameForUrl(itemKey.Url);
             //string description = hasMetaData ? (itemKey.bundleConnector.BasisBundleDescription.AssetBundleDescription.Length > 0 ? itemKey.bundleConnector.BasisBundleDescription.AssetBundleDescription : "No description was provided.") : (itemKey.SpawnMethod == BasisRuntimeSpawnRegistry.SpawnMethod.Embedded ? "Embedded Item" : "N/A");
 
             bool hasSelected = false; // used for if we have selected this item via the placement manager
@@ -2974,87 +3351,92 @@ namespace Basis.BasisUI
             itemTextInfo.Descriptor.SetHeight(50);
             itemTextInfo.Descriptor.SetWidth(400);
 
-            if (itemKey.SpawnMethod == BasisRuntimeSpawnRegistry.SpawnMethod.Embedded)
-            {
-                return;
-            }
+            // Embedded items are single-instance (LoadProp's embedded branch toggles the same one
+            // instance off on a second press — see "for the moment embedded items are one instance"
+            // there), so Select/Teleport/the external row-hook are skipped for them same as always.
+            // Remove is NOT skipped below: its switch already has a correct Embedded case, keyed by
+            // LoadedNetID, which is safe here only because that single-instance guarantee holds.
+            bool isEmbedded = itemKey.SpawnMethod == BasisRuntimeSpawnRegistry.SpawnMethod.Embedded;
 
-            bool isScene = itemKey.SpawnMode == BasisRuntimeSpawnRegistry.SpawnMode.Scene;
-
-            BuildEntryActionButton(itemListPanel.TabButtonParent, new EntryActionButton
+            if (!isEmbedded)
             {
-                Style = ButtonStyles.AcceptButton,
-                Icon = AddressableAssets.Sprites.Select,
-                Tooltip = BasisLocalization.Get("library.instantiated.select.tooltip"),
-                Hidden = isScene,
-                OnClick = async () =>
+                bool isScene = itemKey.SpawnMode == BasisRuntimeSpawnRegistry.SpawnMode.Scene;
+
+                BuildEntryActionButton(itemListPanel.TabButtonParent, new EntryActionButton
                 {
-                    if (hasSelected)
+                    Style = ButtonStyles.AcceptButton,
+                    Icon = AddressableAssets.Sprites.Select,
+                    Tooltip = BasisLocalization.Get("library.instantiated.select.tooltip"),
+                    Hidden = isScene,
+                    OnClick = async () =>
                     {
-                        PlacementManager.RemoveSelectionSpawnInstanceID(itemKey);
-                        await RefreshCurrentTab();
-                    }
-                    else
-                    {
-                        // send the selection
-                        PlacementManager.SetActiveSelection(itemKey);
-                        // close the menu
-                        BasisMainMenu.Close();
-                    }
-                },
-            });
+                        if (hasSelected)
+                        {
+                            PlacementManager.RemoveSelectionSpawnInstanceID(itemKey);
+                            await RefreshCurrentTab();
+                        }
+                        else
+                        {
+                            // send the selection
+                            PlacementManager.SetActiveSelection(itemKey);
+                            // close the menu
+                            BasisMainMenu.Close();
+                        }
+                    },
+                });
 
-            if (OnInstanceRowCreated != null)
-            {
-                // Subscribers are external integrations; one throwing must not leave the
-                // row half-built or abort the rest of the tab rebuild.
-                foreach (Action<RectTransform, BasisRuntimeSpawnRegistry.SpawnInstance> subscriber in OnInstanceRowCreated.GetInvocationList())
+                if (OnInstanceRowCreated != null)
                 {
-                    try
+                    // Subscribers are external integrations; one throwing must not leave the
+                    // row half-built or abort the rest of the tab rebuild.
+                    foreach (Action<RectTransform, BasisRuntimeSpawnRegistry.SpawnInstance> subscriber in OnInstanceRowCreated.GetInvocationList())
                     {
-                        subscriber(itemListPanel.TabButtonParent, itemKey);
-                    }
-                    catch (Exception e)
-                    {
-                        BasisDebug.LogError($"OnInstanceRowCreated subscriber {subscriber.Method.DeclaringType?.FullName}.{subscriber.Method.Name} threw: {e}");
+                        try
+                        {
+                            subscriber(itemListPanel.TabButtonParent, itemKey);
+                        }
+                        catch (Exception e)
+                        {
+                            BasisDebug.LogError($"OnInstanceRowCreated subscriber {subscriber.Method.DeclaringType?.FullName}.{subscriber.Method.Name} threw: {e}");
+                        }
                     }
                 }
-            }
 
-            BuildEntryActionButton(itemListPanel.TabButtonParent, new EntryActionButton
-            {
-                Style = ButtonStyles.StandardButton,
-                Icon = AddressableAssets.Sprites.TeleportTo,
-                Tooltip = BasisLocalization.Get("library.instantiated.teleport.tooltip"),
-                Hidden = isScene,
-                OnClick = () =>
+                BuildEntryActionButton(itemListPanel.TabButtonParent, new EntryActionButton
                 {
-                    switch (itemKey.SpawnMode)
+                    Style = ButtonStyles.StandardButton,
+                    Icon = AddressableAssets.Sprites.TeleportTo,
+                    Tooltip = BasisLocalization.Get("library.instantiated.teleport.tooltip"),
+                    Hidden = isScene,
+                    OnClick = () =>
                     {
-                        case BasisRuntimeSpawnRegistry.SpawnMode.Avatar:
-                        case BasisRuntimeSpawnRegistry.SpawnMode.GameObject:
+                        switch (itemKey.SpawnMode)
+                        {
+                            case BasisRuntimeSpawnRegistry.SpawnMode.Avatar:
+                            case BasisRuntimeSpawnRegistry.SpawnMode.GameObject:
 
-                            // find the object in the BasisRuntimeSpawnRegistry
-                            if (BasisRuntimeSpawnRegistry.SpawnedGameobjects.TryGetValue(itemKey.LoadedNetID, out GameObject go) && go != null)
-                            {
-                                Vector3 offsetTarget = go.transform.position;
-
-                                if (itemKey.bundleConnector != null)
+                                // find the object in the BasisRuntimeSpawnRegistry
+                                if (BasisRuntimeSpawnRegistry.SpawnedGameobjects.TryGetValue(itemKey.LoadedNetID, out GameObject go) && go != null)
                                 {
-                                    offsetTarget.y = offsetTarget.y + itemKey.bundleConnector.Bounds.max.y;
+                                    Vector3 offsetTarget = go.transform.position;
+
+                                    if (itemKey.bundleConnector != null)
+                                    {
+                                        offsetTarget.y = offsetTarget.y + itemKey.bundleConnector.Bounds.max.y;
+                                    }
+
+                                    BasisLocalPlayer.Instance.Teleport( offsetTarget, Quaternion.identity, mode: BasisTeleportMode.WorldFeet );
                                 }
 
-                                BasisLocalPlayer.Instance.Teleport( offsetTarget, Quaternion.identity, mode: BasisTeleportMode.WorldFeet );
-                            }
-
-                        break;
-                        case BasisRuntimeSpawnRegistry.SpawnMode.Scene:
-                            BasisDebug.LogWarning( "LibraryProvider.cs -> Teleport To Item button for scene is not implemented!" );
-                        break;
-                    }
-                    return Task.CompletedTask;
-                },
-            });
+                            break;
+                            case BasisRuntimeSpawnRegistry.SpawnMode.Scene:
+                                BasisDebug.LogWarning( "LibraryProvider.cs -> Teleport To Item button for scene is not implemented!" );
+                            break;
+                        }
+                        return Task.CompletedTask;
+                    },
+                });
+            }
 
             // Static / lock toggle — networked game objects only; applies for everyone (server-authoritative).
             // Cycles None -> Static (creator or moderator) -> Admin-locked (moderator only) -> None.
@@ -3113,8 +3495,29 @@ namespace Basis.BasisUI
                 });
             }
 
+            // Save to server — admins with basis.resource.savetodisk can make a network prop or world load again after a server restart.
+            if (itemKey.SpawnMethod == BasisRuntimeSpawnRegistry.SpawnMethod.Network
+                && (itemKey.SpawnMode == BasisRuntimeSpawnRegistry.SpawnMode.GameObject || itemKey.SpawnMode == BasisRuntimeSpawnRegistry.SpawnMode.Scene)
+                && BasisNetworkModeration.LocalPlayerHasNode(BasisPermissions.PermNodes.ResourceSaveToDisk))
+            {
+                bool savedToDisk = BasisRuntimeSpawnRegistry.IsSavedToDisk(itemKey.LoadedNetID);
+                byte diskMode = itemKey.SpawnMode == BasisRuntimeSpawnRegistry.SpawnMode.Scene ? (byte)1 : (byte)0;
+                BuildEntryActionButton(itemListPanel.TabButtonParent, new EntryActionButton
+                {
+                    Style = savedToDisk ? ButtonStyles.AcceptButton : ButtonStyles.StandardButton,
+                    Icon = AddressableAssets.Sprites.Pin,
+                    Tooltip = BasisLocalization.Get(savedToDisk ? "library.instantiated.saveToServer.savedTooltip" : "library.instantiated.saveToServer.tooltip"),
+                    OnClick = () =>
+                    {
+                        // The row updates when the server broadcasts the new saved state (RegistryChangeType.Modified).
+                        BasisNetworkSpawnItem.RequestSaveToDisk(itemKey.LoadedNetID, diskMode, !savedToDisk);
+                        return Task.CompletedTask;
+                    },
+                });
+            }
+
             // Network items can be protected; only an admin may remove those. Non-network items always removable.
-            bool canRemove = itemKey.SpawnMethod != BasisRuntimeSpawnRegistry.SpawnMethod.Network || !itemKey.isProtected || IsProtected;
+            bool canRemove = CanRemoveSpawn(itemKey.SpawnMethod, itemKey.isProtected, itemKey.UUIDOfCreator);
 
             BuildEntryActionButton(itemListPanel.TabButtonParent, new EntryActionButton
             {
@@ -3122,7 +3525,7 @@ namespace Basis.BasisUI
                 Icon = AddressableAssets.Sprites.Trash,
                 Tooltip = BasisLocalization.Get("library.instantiated.remove.tooltip"),
                 Disabled = !canRemove,
-                DisabledReason = canRemove ? null : BasisLocalization.Get("library.disabled.protected"),
+                DisabledReason = canRemove ? null : RemoveDisabledReason(itemKey.isProtected),
                 OnClick = async () =>
                 {
                     BasisDebug.Log($"CreateListEntry() -> requested removal of item = {itemKey.Url} of instanceID = {instanceID} of SpawnMethod = {itemKey.SpawnMethod} and SpawnMode = {itemKey.SpawnMode}");

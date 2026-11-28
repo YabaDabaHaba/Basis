@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Concurrent;
 using System.Threading;
@@ -6,7 +7,8 @@ using UnityEngine;
 
 namespace Basis.Scripts.Profiler
 {
-    public static class BasisNetworkProfiler
+    [AutoStaticsCleanup]
+    public static partial class BasisNetworkProfiler
     {
         public static readonly ProfilerCategory Category = ProfilerCategory.Network;
 
@@ -30,7 +32,7 @@ namespace Basis.Scripts.Profiler
         public const string AvatarChangeMessageText = "Avatar Change Message";
         public const string ServerAvatarDataMessageText = "Server Avatar Data Message";
         public const string DisconnectionMessageText = "Disconnection Message";
-        public const string ShoutVoiceMessageText = "Shout Voice Message";
+        public const string AnnounceVoiceMessageText = "Announce Voice Message";
         public const string GetOwnershipMessageText = "Get Ownership Message";
         public const string ChangeOwnershipMessageText = "Change Ownership Message";
         public const string RemoveOwnershipMessageText = "Remove Ownership Message";
@@ -74,7 +76,7 @@ namespace Basis.Scripts.Profiler
         private static readonly ProfilerCounter<long> AvatarChangeMessageCounter = new(Category, AvatarChangeMessageText, ProfilerMarkerDataUnit.Bytes);
         private static readonly ProfilerCounter<long> ServerAvatarDataMessageCounter = new(Category, ServerAvatarDataMessageText, ProfilerMarkerDataUnit.Bytes);
         private static readonly ProfilerCounter<long> DisconnectionMessageCounter = new(Category, DisconnectionMessageText, ProfilerMarkerDataUnit.Bytes);
-        private static readonly ProfilerCounter<long> ShoutVoiceMessageCounter = new(Category, ShoutVoiceMessageText, ProfilerMarkerDataUnit.Bytes);
+        private static readonly ProfilerCounter<long> AnnounceVoiceMessageCounter = new(Category, AnnounceVoiceMessageText, ProfilerMarkerDataUnit.Bytes);
         private static readonly ProfilerCounter<long> GetOwnershipMessageCounter = new(Category, GetOwnershipMessageText, ProfilerMarkerDataUnit.Bytes);
         private static readonly ProfilerCounter<long> ChangeOwnershipMessageCounter = new(Category, ChangeOwnershipMessageText, ProfilerMarkerDataUnit.Bytes);
         private static readonly ProfilerCounter<long> RemoveOwnershipMessageCounter = new(Category, RemoveOwnershipMessageText, ProfilerMarkerDataUnit.Bytes);
@@ -102,7 +104,7 @@ namespace Basis.Scripts.Profiler
         public static System.Func<int> ConnectedSessionsProvider;
 
         private const int CounterCount = 42;
-        private static readonly long[] counters = new long[CounterCount];
+        [NoAutoStaticsCleanup] private static readonly long[] counters = new long[CounterCount];
 
         public static void Update()
         {
@@ -128,7 +130,7 @@ namespace Basis.Scripts.Profiler
             SampleAndReset(AvatarChangeMessageCounter, BasisNetworkProfilerCounter.AvatarChange);
             SampleAndReset(ServerAvatarDataMessageCounter, BasisNetworkProfilerCounter.ServerAvatarData);
             SampleAndReset(DisconnectionMessageCounter, BasisNetworkProfilerCounter.Disconnection);
-            SampleAndReset(ShoutVoiceMessageCounter, BasisNetworkProfilerCounter.ShoutVoice);
+            SampleAndReset(AnnounceVoiceMessageCounter, BasisNetworkProfilerCounter.AnnounceVoice);
             SampleAndReset(GetOwnershipMessageCounter, BasisNetworkProfilerCounter.GetOwnership);
             SampleAndReset(ChangeOwnershipMessageCounter, BasisNetworkProfilerCounter.ChangeOwnership);
             SampleAndReset(RemoveOwnershipMessageCounter, BasisNetworkProfilerCounter.RemoveOwnership);
@@ -179,7 +181,7 @@ namespace Basis.Scripts.Profiler
         private static readonly ConcurrentDictionary<int, CounterPair> OutPerIndex = new();
         // Resolve a friendly name for each index/key.
         // Replace with your own mapping if "index" is not a channelId.
-        public static Func<int, string> ResolveName = (index) => $"Index {index}";
+        [NoAutoStaticsCleanup] public static Func<int, string> ResolveName = (index) => $"Index {index}";
 
         public static CounterPair GetOrCreate(ConcurrentDictionary<int, CounterPair> dict, int index, string direction, string friendlyName)
         {

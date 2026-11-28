@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace Basis.Scripts.BasisSdk
@@ -49,6 +50,15 @@ namespace Basis.Scripts.BasisSdk
         /// </summary>
         public float EyeAttentiveness = 0.5f;
 
+        public const float MinEyeMaxLookAngle = 1f, MaxEyeMaxLookAngle = 45f, DefaultEyeMaxLookAngle = 25f;
+        public bool EyeMaxLookAngleEnabled;
+        public float EyeMaxLookAngle = DefaultEyeMaxLookAngle;
+        public static float ClampEyeMaxLookAngle(float degrees)
+        {
+            if (float.IsNaN(degrees) || float.IsInfinity(degrees) || degrees <= 0f) return DefaultEyeMaxLookAngle;
+            return Mathf.Clamp(degrees, MinEyeMaxLookAngle, MaxEyeMaxLookAngle);
+        }
+
         /// <summary>
         /// Blend shape indices for facial viseme movement; -1 entries indicate unused slots.
         /// </summary>
@@ -92,11 +102,13 @@ namespace Basis.Scripts.BasisSdk
         /// True if this avatar is owned by the local player.
         /// </summary>
         public bool IsOwnedLocally { get; set; }
+        public override bool SpawnedByLocalPlayer => IsOwnedLocally;
 
         /// <summary>
         /// True once avatar setup has completed and readiness callbacks have fired for this instance.
         /// </summary>
         public bool IsReady { get; private set; }
+        public bool FaceExpressionTrackingActive { get; set; }
 
         /// <summary>
         /// Gets or sets the linked player ID. Setting also marks <see cref="HasLinkedPlayer"/> true.
@@ -135,6 +147,85 @@ namespace Basis.Scripts.BasisSdk
         /// </summary>
         [SerializeField]
         public Renderer[] Renders;
+
+        // DX12/Vulkan content loading keeps the GameObject active so Awake/OnEnable and avatar
+        // calibration can run, but suppresses every renderer atomically until the first solved
+        // pose. forceRenderingOff preserves authored Renderer.enabled state and any setup-time
+        // changes to it, avoiding both a visible T-pose and partial clothing reveals.
+        [System.NonSerialized] private Renderer[] loadVisibilityRenderers;
+        [System.NonSerialized] private bool[] loadVisibilityPreviousForceOff;
+        public bool HasLoadVisibilityGate => loadVisibilityRenderers != null;
+
+        public void BeginLoadVisibilityGate(IList<Renderer> renderers)
+        {
+            if (loadVisibilityRenderers != null || renderers == null || renderers.Count == 0)
+            {
+                return;
+            }
+            loadVisibilityRenderers = new Renderer[renderers.Count];
+            loadVisibilityPreviousForceOff = new bool[renderers.Count];
+            for (int i = 0; i < renderers.Count; i++)
+            {
+                Renderer renderer = renderers[i];
+                loadVisibilityRenderers[i] = renderer;
+                if (renderer != null)
+                {
+                    loadVisibilityPreviousForceOff[i] = renderer.forceRenderingOff;
+                    renderer.forceRenderingOff = true;
+                }
+            }
+        }
+
+        public void CompleteLoadVisibilityGate()
+        {
+            if (loadVisibilityRenderers == null)
+            {
+                return;
+            }
+            for (int i = 0; i < loadVisibilityRenderers.Length; i++)
+            {
+                Renderer renderer = loadVisibilityRenderers[i];
+                if (renderer != null)
+                {
+                    renderer.forceRenderingOff = loadVisibilityPreviousForceOff[i];
+                }
+            }
+            loadVisibilityRenderers = null;
+            loadVisibilityPreviousForceOff = null;
+        }
+
+        public bool AuthoredForceRenderingOff(Renderer renderer)
+        {
+            if (loadVisibilityRenderers != null)
+            {
+                for (int i = 0; i < loadVisibilityRenderers.Length; i++)
+                {
+                    if (loadVisibilityRenderers[i] == renderer)
+                    {
+                        return loadVisibilityPreviousForceOff[i];
+                    }
+                }
+            }
+            return renderer.forceRenderingOff;
+        }
+
+        public bool ReplaceLoadVisibilityRenderer(Renderer from, Renderer to)
+        {
+            if (loadVisibilityRenderers == null)
+            {
+                return false;
+            }
+            for (int i = 0; i < loadVisibilityRenderers.Length; i++)
+            {
+                if (loadVisibilityRenderers[i] == from)
+                {
+                    loadVisibilityRenderers[i] = to;
+                    to.forceRenderingOff = true;
+                    return true;
+                }
+            }
+            return false;
+        }
 
         /// <summary>
         /// True when this avatar is a runtime-built far LOD proxy standing in for the real

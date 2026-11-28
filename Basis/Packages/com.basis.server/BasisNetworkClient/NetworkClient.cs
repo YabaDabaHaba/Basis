@@ -8,13 +8,20 @@ public class NetworkClient
     public EventBasedNetListener listener;
     private NetPeer peer;
     private bool IsInUse;
+    // This connection's X25519 key. DID login signs over the public half, and what the client sends
+    // after login is sealed with the key derived from it, so the login cannot be used by a relay.
+    private byte[] ConnectionPrivateKey;
+    public byte[] ConnectionPublicKey;
+    public byte[] ConnectionPayloadHash;
+    public bool LegacyLogin;
+    public ushort ProtocolVersion;
     /// <summary>
     /// initial data is typically the 
     /// </summary> 
     /// <param name="IP"></param>
     /// <param name="port"></param>
     /// <param name="ReadyMessage"></param>
-    public NetPeer StartClient(string IP, int port, ReadyMessage ReadyMessage, byte[] AuthenticationMessage, Configuration Configuration, bool manualMode = false)
+    public NetPeer StartClient(string IP, int port, ReadyMessage ReadyMessage, byte[] AuthenticationMessage, string CompanyName, string ProductName, Configuration Configuration, bool manualMode = false, bool legacyLogin = false, ushort protocolVersion = 0)
     {
         if (IsInUse == false)
         {
@@ -26,11 +33,35 @@ public class NetworkClient
                 client.Start();
             NetDataWriter Writer = new NetDataWriter(true,12);
             //this is the only time we dont put key!
-            Writer.Put(BasisNetworkVersion.ServerVersion);
+            LegacyLogin = legacyLogin;
+            ProtocolVersion = legacyLogin ? BasisNetworkVersion.LegacyLoginVersion : protocolVersion != 0 ? protocolVersion : BasisNetworkVersion.ServerVersion;
+            Writer.Put(ProtocolVersion);
+            BasisNetworkApplication.Write(Writer, CompanyName, ProductName);
             BytesMessage AuthBytes = new BytesMessage();
             AuthBytes.Serialize(Writer, AuthenticationMessage);
+            int PayloadStart = Writer.Length;
+            ConnectionPayloadHash = null;
+            if (legacyLogin)
+            {
+                ConnectionPrivateKey = null;
+                ConnectionPublicKey = null;
+            }
+            else
+            {
+                BasisCryptoHandshake.GenerateKeyPair(out ConnectionPrivateKey, out ConnectionPublicKey);
+                AuthBytes.Serialize(Writer, ConnectionPublicKey);
+            }
             ReadyMessage.Serialize(Writer);
+            Writer.Put(BasisNetworkVersion.ClientCapabilities);
+            if (!legacyLogin)
+            {
+                ConnectionPayloadHash = BasisDidLoginTranscript.HashConnectionPayload(Writer.Data, PayloadStart, Writer.Length - PayloadStart);
+            }
             peer = client.Connect(IP, port, Writer);
+            if (!legacyLogin)
+            {
+                peer?.ExpectSealedOutbound();
+            }
             IsInUse = true;
             return peer;
         }
@@ -39,6 +70,24 @@ public class NetworkClient
             BNL.LogError("Call Shutdown First!");
             return null;
         }
+    }
+    /// <summary>
+    /// Derives the client-to-server key from the server's X25519 key and seals everything sent
+    /// to the server with it from now on. Call once per connection, after signing the login.
+    /// </summary>
+    public bool TrySealToServer(byte[] ServerEphemeralPublic)
+    {
+        byte[] PrivateKey = ConnectionPrivateKey;
+        ConnectionPrivateKey = null;
+        if (peer == null || PrivateKey == null)
+        {
+            return false;
+        }
+        if (!BasisCryptoHandshake.DeriveClientKey(PrivateKey, ConnectionPublicKey, ServerEphemeralPublic, out byte[] Key))
+        {
+            return false;
+        }
+        return peer.SealOutbound(Key);
     }
     public void Poll()
     {
@@ -50,11 +99,29 @@ public class NetworkClient
     }
     public void Disconnect()
     {
-        IsInUse = false;
         BNL.Log("Client Called Disconnect from server");
-        peer?.Disconnect();
-        client?.Stop();
-
+        NotifyServerOfDeparture();
+        Shutdown();
         BNL.Log("Worker thread stopped.");
+    }
+    /// <summary>
+    /// Tells the server this client is leaving, and does nothing else.
+    ///
+    /// <para>Split out from <see cref="Shutdown"/> because the two costs are nothing alike. This
+    /// writes one datagram straight to the socket and returns; shutting the transport down closes
+    /// the socket and joins its logic thread. Anything stopping a whole population has to get
+    /// every one of these out before it starts paying for the teardown, or the last clients are
+    /// still queued behind thread joins when the process is killed and the server is left to time
+    /// them out one by one.</para>
+    /// </summary>
+    public void NotifyServerOfDeparture()
+    {
+        IsInUse = false;
+        peer?.Disconnect();
+    }
+    /// <summary>Closes the socket and joins the transport's threads.</summary>
+    public void Shutdown()
+    {
+        client?.Stop();
     }
 }

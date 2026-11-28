@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
+using Unity.Collections;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 
 namespace Basis.ImagePickup
 {
@@ -41,7 +44,7 @@ namespace Basis.ImagePickup
     /// </summary>
     public static class BasisImageSecurity
     {
-        private enum SourceImageFormat : byte
+        internal enum SourceImageFormat : byte
         {
             Png = 0,
             Jpeg = 1,
@@ -60,7 +63,9 @@ namespace Basis.ImagePickup
             0x0A,
         };
 
-        public static string GenerateSafeFileName() => $"Image_{Guid.NewGuid():N}.png";
+        public static string GenerateSafeFileName() => GenerateSafeFileName(".png");
+
+        internal static string GenerateSafeFileName(string extension) => $"Image_{Guid.NewGuid():N}{extension}";
 
         public static bool HasPngExtension(string path)
         {
@@ -194,6 +199,531 @@ namespace Basis.ImagePickup
             return BuildFromBytes(bytes, SourceImageFormat.Png, true, false);
         }
 
+        /// <summary>
+        /// Validates an image that arrived as data rather than as a file — a clipboard paste — and
+        /// returns a sanitized PNG plus a display texture, under the same caps a dropped file gets.
+        ///
+        /// The format has to be recognized from the bytes themselves: a paste has no name, so the
+        /// extension allowlist that guards <see cref="ValidateFile"/> has nothing to check. Sniffing
+        /// is not a weaker gate here — the extension only ever chose which signature to verify, and
+        /// that verification still runs; what is lost is the ability to reject on the name alone.
+        /// </summary>
+        public static BasisImageValidationResult ValidateSourceBytes(byte[] bytes)
+        {
+            var result = new BasisImageValidationResult();
+
+            if (bytes == null || bytes.Length == 0)
+            {
+                result.Error = "Empty image data";
+                return result;
+            }
+            if (!TryGetSourceFormatFromSignature(bytes, out SourceImageFormat sourceFormat))
+            {
+                result.Error = "Unsupported image data; only PNG, JPEG, and GIF data can be pasted";
+                return result;
+            }
+
+            int sourceByteLimit =
+                sourceFormat == SourceImageFormat.Gif
+                    ? BasisImagePickupSettings.MaxAnimationSourceBytes
+                    : BasisImagePickupSettings.MaxSourceBytes;
+            if (bytes.Length > sourceByteLimit)
+            {
+                result.Error = DescribeByteLimit("Pasted image", bytes.Length, sourceByteLimit);
+                return result;
+            }
+
+            if (!TryReadSourceDimensions(bytes, sourceFormat, out int width, out int height, out string headerError))
+            {
+                result.Error = headerError;
+                return result;
+            }
+
+            if (sourceFormat == SourceImageFormat.Gif)
+            {
+                if (!AnimationDimensionsWithinCaps(width, height, out string gifCapError))
+                {
+                    result.Error = gifCapError;
+                    return result;
+                }
+                return BuildFromGifData(bytes);
+            }
+
+            if (!SourceDimensionsWithinCaps(width, height, out string capError))
+            {
+                result.Error = capError;
+                return result;
+            }
+
+            return BuildFromBytes(bytes, sourceFormat, true, true);
+        }
+
+        /// <summary>
+        /// Validates already-unpacked pixels — what a clipboard bitmap becomes once its header has been
+        /// parsed. There is no encoded source to decode or to check a header against, so this enters
+        /// the shared pipeline one step later than <see cref="ValidateSourceBytes"/>; from the display
+        /// caps onward the two are the same, and both leave with a re-encoded PNG.
+        /// </summary>
+        /// <param name="rgba">Top-down RGBA32, four bytes per pixel — the order images are read in.</param>
+        public static BasisImageValidationResult ValidateRgba32(byte[] rgba, int width, int height)
+        {
+            var result = new BasisImageValidationResult();
+
+            if (rgba == null || rgba.Length == 0)
+            {
+                result.Error = "Empty image data";
+                return result;
+            }
+            if (width <= 0 || height <= 0)
+            {
+                result.Error = "Invalid image dimensions";
+                return result;
+            }
+            if ((long)width * height * 4 != rgba.Length)
+            {
+                result.Error = "Pixel data does not match the reported size";
+                return result;
+            }
+            if (!SourceDimensionsWithinCaps(width, height, out string capError))
+            {
+                result.Error = capError;
+                return result;
+            }
+
+            // A texture's raw data starts at the BOTTOM row, so the rows are reversed on the way in.
+            // Skipping this does not fail anywhere — it silently produces an upside-down image.
+            int stride = width * 4;
+            byte[] bottomUp = new byte[rgba.Length];
+            for (int y = 0; y < height; y++)
+            {
+                Buffer.BlockCopy(rgba, y * stride, bottomUp, (height - 1 - y) * stride, stride);
+            }
+
+            Texture2D decoded = new Texture2D(width, height, TextureFormat.RGBA32, false);
+            try
+            {
+                decoded.LoadRawTextureData(bottomUp);
+                decoded.Apply(false, false);
+            }
+            catch (Exception e)
+            {
+                DestroyDecoded(decoded);
+                result.Error = "Pixel upload failed: " + e.Message;
+                return result;
+            }
+
+            return FinishTexture(decoded, null, true, true);
+        }
+
+        /// <summary>
+        /// As <see cref="ValidateFile"/> with the file read, downscale, alpha scan, and PNG
+        /// re-encode on worker threads. Only the guarded decode and the final texture build touch
+        /// the main thread. GIFs still take their own Burst pipeline.
+        /// </summary>
+        public static async Task<BasisImageValidationResult> ValidateFileAsync(string path)
+        {
+            var result = new BasisImageValidationResult();
+
+            if (!TryGetSourceFormatFromExtension(path, out SourceImageFormat sourceFormat))
+            {
+                result.Error = "Unsupported image type; use .png, .jpg, .jpeg, or .gif";
+                return result;
+            }
+
+            FileInfo info;
+            try
+            {
+                info = new FileInfo(path);
+            }
+            catch (Exception e)
+            {
+                result.Error = "Invalid path: " + e.Message;
+                return result;
+            }
+
+            if (!info.Exists)
+            {
+                result.Error = "File not found";
+                return result;
+            }
+            if (info.Length <= 0)
+            {
+                result.Error = "Empty file";
+                return result;
+            }
+            int sourceByteLimit =
+                sourceFormat == SourceImageFormat.Gif
+                    ? BasisImagePickupSettings.MaxAnimationSourceBytes
+                    : BasisImagePickupSettings.MaxSourceBytes;
+            if (info.Length > sourceByteLimit)
+            {
+                result.Error = DescribeByteLimit("Source file", info.Length, sourceByteLimit);
+                return result;
+            }
+
+            if (sourceFormat == SourceImageFormat.Gif)
+            {
+                if (!TryReadGifFileDimensions(path, out int gifWidth, out int gifHeight, out string gifHeaderError))
+                {
+                    result.Error = gifHeaderError;
+                    return result;
+                }
+                if (!AnimationDimensionsWithinCaps(gifWidth, gifHeight, out string gifCapError))
+                {
+                    result.Error = gifCapError;
+                    return result;
+                }
+                return BuildFromGifFile(path);
+            }
+
+            byte[] bytes;
+            try
+            {
+                bytes = await BasisTasks.Run(() => File.ReadAllBytes(path));
+            }
+            catch (Exception e)
+            {
+                result.Error = "Read failed: " + e.Message;
+                return result;
+            }
+
+            if (bytes.Length > sourceByteLimit)
+            {
+                result.Error = DescribeByteLimit("Source file", bytes.Length, sourceByteLimit);
+                return result;
+            }
+            if (!TryReadSourceDimensions(bytes, sourceFormat, out int width, out int height, out string headerError))
+            {
+                result.Error = headerError;
+                return result;
+            }
+            if (!SourceDimensionsWithinCaps(width, height, out string capError))
+            {
+                result.Error = capError;
+                return result;
+            }
+
+            return await BuildFromBytesAsync(bytes, sourceFormat, true, true);
+        }
+
+        /// <summary>Async twin of <see cref="ValidateBytes"/>; same caps and guarded decode.</summary>
+        public static async Task<BasisImageValidationResult> ValidateBytesAsync(byte[] bytes)
+        {
+            var result = new BasisImageValidationResult();
+            if (bytes == null || bytes.Length == 0)
+            {
+                result.Error = "No data";
+                return result;
+            }
+            if (bytes.Length > BasisImagePickupSettings.MaxImageBytes)
+            {
+                result.Error = DescribeByteLimit("Network image", bytes.Length, BasisImagePickupSettings.MaxImageBytes);
+                return result;
+            }
+            if (!TryReadPngDimensions(bytes, out int w, out int h, out string headerError))
+            {
+                result.Error = headerError;
+                return result;
+            }
+            if (!DimensionsWithinCaps(w, h, out string capError))
+            {
+                result.Error = capError;
+                return result;
+            }
+            return await BuildFromBytesAsync(bytes, SourceImageFormat.Png, true, false);
+        }
+
+        /// <summary>Async twin of <see cref="ValidateSourceBytes"/>; same signature sniff and caps.</summary>
+        public static async Task<BasisImageValidationResult> ValidateSourceBytesAsync(byte[] bytes)
+        {
+            var result = new BasisImageValidationResult();
+
+            if (bytes == null || bytes.Length == 0)
+            {
+                result.Error = "Empty image data";
+                return result;
+            }
+            if (!TryGetSourceFormatFromSignature(bytes, out SourceImageFormat sourceFormat))
+            {
+                result.Error = "Unsupported image data; only PNG, JPEG, and GIF data can be pasted";
+                return result;
+            }
+
+            int sourceByteLimit =
+                sourceFormat == SourceImageFormat.Gif
+                    ? BasisImagePickupSettings.MaxAnimationSourceBytes
+                    : BasisImagePickupSettings.MaxSourceBytes;
+            if (bytes.Length > sourceByteLimit)
+            {
+                result.Error = DescribeByteLimit("Pasted image", bytes.Length, sourceByteLimit);
+                return result;
+            }
+
+            if (!TryReadSourceDimensions(bytes, sourceFormat, out int width, out int height, out string headerError))
+            {
+                result.Error = headerError;
+                return result;
+            }
+
+            if (sourceFormat == SourceImageFormat.Gif)
+            {
+                if (!AnimationDimensionsWithinCaps(width, height, out string gifCapError))
+                {
+                    result.Error = gifCapError;
+                    return result;
+                }
+                return BuildFromGifData(bytes);
+            }
+
+            if (!SourceDimensionsWithinCaps(width, height, out string capError))
+            {
+                result.Error = capError;
+                return result;
+            }
+
+            return await BuildFromBytesAsync(bytes, sourceFormat, true, true);
+        }
+
+        private static void DestroyDecoded(Texture2D texture)
+        {
+            if (texture == null) return;
+            if (Application.isPlaying) UnityEngine.Object.Destroy(texture);
+            else UnityEngine.Object.DestroyImmediate(texture);
+        }
+
+        private static async Task<BasisImageValidationResult> BuildFromBytesAsync(
+            byte[] bytes,
+            SourceImageFormat sourceFormat,
+            bool reencode,
+            bool allowDownscale
+        )
+        {
+            var result = new BasisImageValidationResult();
+
+            if (!TryReadSourceDimensions(bytes, sourceFormat, out int headerW, out int headerH, out string headerError))
+            {
+                result.Error = headerError;
+                return result;
+            }
+
+            string capError;
+            bool headerCapOk = allowDownscale
+                ? SourceDimensionsWithinCaps(headerW, headerH, out capError)
+                : DimensionsWithinCaps(headerW, headerH, out capError);
+            if (!headerCapOk)
+            {
+                result.Error = capError;
+                return result;
+            }
+
+            Texture2D decoded = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            bool loaded;
+            try
+            {
+                loaded = decoded.LoadImage(bytes, false);
+            }
+            catch (Exception e)
+            {
+                DestroyDecoded(decoded);
+                result.Error = "Decode failed: " + e.Message;
+                return result;
+            }
+
+            if (!loaded)
+            {
+                DestroyDecoded(decoded);
+                result.Error = "Decode failed";
+                return result;
+            }
+            if (decoded.width != headerW || decoded.height != headerH)
+            {
+                DestroyDecoded(decoded);
+                result.Error = "Header/pixel size mismatch";
+                return result;
+            }
+
+            return await FinishTextureAsync(decoded, bytes, reencode, allowDownscale);
+        }
+
+        /// <summary>
+        /// Async twin of <see cref="FinishTexture"/>: the fit (copy or area downscale) and alpha scan run
+        /// as one Burst parallel job awaited across frames, the PNG re-encode runs on a worker, and the
+        /// main thread only uploads the final pixels. The decoded texture is freed as soon as the fit lands.
+        /// </summary>
+        private static async Task<BasisImageValidationResult> FinishTextureAsync(
+            Texture2D decoded,
+            byte[] bytes,
+            bool reencode,
+            bool allowDownscale
+        )
+        {
+            var result = new BasisImageValidationResult();
+            if (!TryScheduleFit(decoded, allowDownscale, out BasisImageFit fit, out NativeArray<Color32> ownedSource, out string scheduleError))
+            {
+                DestroyDecoded(decoded);
+                result.Error = scheduleError;
+                return result;
+            }
+
+            try
+            {
+                while (!fit.Handle.IsCompleted)
+                {
+                    await Task.Yield();
+                }
+                fit.Handle.Complete();
+                DestroyDecoded(decoded);
+                decoded = null;
+                if (ownedSource.IsCreated) ownedSource.Dispose();
+
+                if (!DimensionsWithinCaps(fit.Width, fit.Height, out string finalCapError))
+                {
+                    result.Error = finalCapError;
+                    return result;
+                }
+
+                byte[] clean = bytes;
+                if (reencode)
+                {
+                    NativeArray<Color32> pixels = fit.Pixels;
+                    uint width = (uint)fit.Width;
+                    uint height = (uint)fit.Height;
+                    (byte[] png, string encodeError) = await BasisTasks.Run(() => EncodePng(pixels, width, height));
+                    if (!AcceptCleanPng(png, encodeError, out string cleanError))
+                    {
+                        result.Error = cleanError;
+                        return result;
+                    }
+                    clean = png;
+                }
+
+                return CompleteFit(ref fit, clean);
+            }
+            finally
+            {
+                if (decoded != null) DestroyDecoded(decoded);
+                if (ownedSource.IsCreated) ownedSource.Dispose();
+                fit.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Schedules the fit job straight over the decoded texture's own pixel memory when it is RGBA32,
+        /// so nothing is copied out first. Other decode formats (JPEG lands as RGB24) are converted once
+        /// into a buffer the caller owns.
+        /// </summary>
+        private static bool TryScheduleFit(Texture2D decoded, bool allowDownscale, out BasisImageFit fit, out NativeArray<Color32> ownedSource, out string error)
+        {
+            fit = default;
+            ownedSource = default;
+            int fitDimension = allowDownscale ? BasisImagePickupSettings.LocalShareDimension : int.MaxValue;
+            NativeArray<Color32> source;
+            try
+            {
+                if (decoded.format == TextureFormat.RGBA32)
+                {
+                    source = decoded.GetPixelData<Color32>(0);
+                }
+                else
+                {
+                    ownedSource = new NativeArray<Color32>(decoded.GetPixels32(), Allocator.Persistent);
+                    source = ownedSource;
+                }
+            }
+            catch (Exception e)
+            {
+                if (ownedSource.IsCreated) ownedSource.Dispose();
+                ownedSource = default;
+                error = "Pixel read failed: " + e.Message;
+                return false;
+            }
+
+            fit = BasisImageFit.Schedule(source, decoded.width, decoded.height, fitDimension);
+            error = null;
+            return true;
+        }
+
+        private static (byte[] png, string error) EncodePng(NativeArray<Color32> pixels, uint width, uint height)
+        {
+            try
+            {
+                using NativeArray<byte> png = ImageConversion.EncodeNativeArrayToPNG(pixels, GraphicsFormat.R8G8B8A8_SRGB, width, height, 0);
+                return (png.IsCreated ? png.ToArray() : null, null);
+            }
+            catch (Exception e)
+            {
+                return (null, "Re-encode failed: " + e.Message);
+            }
+        }
+
+        private static bool AcceptCleanPng(byte[] png, string encodeError, out string error)
+        {
+            if (encodeError != null)
+            {
+                error = encodeError;
+                return false;
+            }
+            if (png == null || png.Length == 0)
+            {
+                error = "PNG sanitization produced no image data.";
+                return false;
+            }
+            if (png.Length > BasisImagePickupSettings.MaxImageBytes)
+            {
+                error = DescribeByteLimit("Sanitized PNG", png.Length, BasisImagePickupSettings.MaxImageBytes);
+                return false;
+            }
+            error = null;
+            return true;
+        }
+
+        private static BasisImageValidationResult CompleteFit(ref BasisImageFit fit, byte[] clean)
+        {
+            Texture2D finalTexture = new Texture2D(
+                fit.Width,
+                fit.Height,
+                GraphicsFormatUtility.GetGraphicsFormat(TextureFormat.RGBA32, true),
+                TextureCreationFlags.DontInitializePixels | TextureCreationFlags.DontUploadUponCreate
+            );
+            finalTexture.SetPixelData(fit.Pixels, 0);
+            finalTexture.wrapMode = TextureWrapMode.Clamp;
+            finalTexture.Apply(false, true);
+
+            return new BasisImageValidationResult
+            {
+                Ok = true,
+                Texture = finalTexture,
+                CleanPng = clean,
+                Width = fit.Width,
+                Height = fit.Height,
+                HasAlpha = fit.HasAlpha(),
+            };
+        }
+
+        /// <summary>True when the data begins with a GIF signature, so it may carry animation.</summary>
+        public static bool IsGifData(byte[] data)
+        {
+            return TryGetSourceFormatFromSignature(data, out SourceImageFormat format)
+                && format == SourceImageFormat.Gif;
+        }
+
+        private static BasisImageValidationResult BuildFromGifData(byte[] bytes)
+        {
+            try
+            {
+                using BasisGifDecodeJobRequest request = BasisAnimatedImageJobs.ScheduleGifDecode(bytes);
+                BasisGifDecodeJobResult worker = request.Complete();
+                return BasisAnimatedImageJobs.FinalizeGifDecode(worker);
+            }
+            catch (Exception exception)
+            {
+                return new BasisImageValidationResult
+                {
+                    Error = "GIF Burst pipeline failed: " + exception.Message,
+                };
+            }
+        }
+
         private static BasisImageValidationResult BuildFromBytes(
             byte[] bytes,
             SourceImageFormat sourceFormat,
@@ -227,80 +757,80 @@ namespace Basis.ImagePickup
             }
             catch (Exception e)
             {
-                UnityEngine.Object.Destroy(decoded);
+                DestroyDecoded(decoded);
                 result.Error = "Decode failed: " + e.Message;
                 return result;
             }
 
             if (!loaded)
             {
-                UnityEngine.Object.Destroy(decoded);
+                DestroyDecoded(decoded);
                 result.Error = "Decode failed";
                 return result;
             }
             if (decoded.width != headerW || decoded.height != headerH)
             {
-                UnityEngine.Object.Destroy(decoded);
+                DestroyDecoded(decoded);
                 result.Error = "Header/pixel size mismatch";
                 return result;
             }
 
-            Texture2D finalTexture = decoded;
-            if (allowDownscale && ExceedsDisplayCaps(decoded.width, decoded.height))
-            {
-                Texture2D scaled = DownscaleToFit(decoded, BasisImagePickupSettings.MaxDimension);
-                if (scaled == null || scaled == decoded)
-                {
-                    UnityEngine.Object.Destroy(decoded);
-                    result.Error = "Resize failed";
-                    return result;
-                }
-                UnityEngine.Object.Destroy(decoded);
-                finalTexture = scaled;
-            }
+            return FinishTexture(decoded, bytes, reencode, allowDownscale);
+        }
 
-            if (!DimensionsWithinCaps(finalTexture.width, finalTexture.height, out string finalCapError))
+        /// <summary>
+        /// The half of import that is the same whatever the pixels came from: fit the display caps,
+        /// re-encode to a PNG that carries nothing but image data, and hand back a texture ready to
+        /// show. Shared by the file, network, and clipboard paths so all three obey one set of limits.
+        /// Runs the same Burst fit job as the async path, completed in place.
+        /// </summary>
+        private static BasisImageValidationResult FinishTexture(
+            Texture2D decoded,
+            byte[] bytes,
+            bool reencode,
+            bool allowDownscale
+        )
+        {
+            var result = new BasisImageValidationResult();
+            if (!TryScheduleFit(decoded, allowDownscale, out BasisImageFit fit, out NativeArray<Color32> ownedSource, out string scheduleError))
             {
-                UnityEngine.Object.Destroy(finalTexture);
-                result.Error = finalCapError;
+                DestroyDecoded(decoded);
+                result.Error = scheduleError;
                 return result;
             }
 
-            byte[] clean = bytes;
-            if (reencode)
+            try
             {
-                try
+                fit.Handle.Complete();
+                DestroyDecoded(decoded);
+                decoded = null;
+
+                if (!DimensionsWithinCaps(fit.Width, fit.Height, out string finalCapError))
                 {
-                    clean = finalTexture.EncodeToPNG();
-                }
-                catch (Exception e)
-                {
-                    UnityEngine.Object.Destroy(finalTexture);
-                    result.Error = "Re-encode failed: " + e.Message;
+                    result.Error = finalCapError;
                     return result;
                 }
-                if (clean == null || clean.Length == 0 || clean.Length > BasisImagePickupSettings.MaxImageBytes)
+
+                byte[] clean = bytes;
+                if (reencode)
                 {
-                    UnityEngine.Object.Destroy(finalTexture);
-                    result.Error =
-                        clean == null || clean.Length == 0
-                            ? "PNG sanitization produced no image data."
-                            : DescribeByteLimit("Sanitized PNG", clean.Length, BasisImagePickupSettings.MaxImageBytes);
-                    return result;
+                    (byte[] png, string encodeError) = EncodePng(fit.Pixels, (uint)fit.Width, (uint)fit.Height);
+                    if (!AcceptCleanPng(png, encodeError, out string cleanError))
+                    {
+                        result.Error = cleanError;
+                        return result;
+                    }
+                    clean = png;
                 }
+
+                return CompleteFit(ref fit, clean);
             }
-
-            result.HasAlpha = HasTransparency(finalTexture);
-
-            finalTexture.wrapMode = TextureWrapMode.Clamp;
-            finalTexture.Apply(false, true);
-
-            result.Ok = true;
-            result.Texture = finalTexture;
-            result.CleanPng = clean;
-            result.Width = finalTexture.width;
-            result.Height = finalTexture.height;
-            return result;
+            finally
+            {
+                if (decoded != null) DestroyDecoded(decoded);
+                if (ownedSource.IsCreated) ownedSource.Dispose();
+                fit.Dispose();
+            }
         }
 
         private static BasisImageValidationResult BuildFromGifFile(string path)
@@ -319,82 +849,6 @@ namespace Basis.ImagePickup
                     Error = "GIF Burst pipeline failed: " + exception.Message,
                 };
             }
-        }
-
-        private static bool HasTransparency(Texture2D texture)
-        {
-            Color32[] pixels = texture.GetPixels32();
-            int pixelCount = pixels.Length;
-            for (int i = 0; i < pixelCount; i++)
-            {
-                if (pixels[i].a < 255)
-                    return true;
-            }
-            return false;
-        }
-
-        private static bool ExceedsDisplayCaps(int width, int height)
-        {
-            return width > BasisImagePickupSettings.MaxDimension
-                || height > BasisImagePickupSettings.MaxDimension
-                || (long)width * height > BasisImagePickupSettings.MaxTotalPixels;
-        }
-
-        private static Texture2D DownscaleToFit(Texture2D source, int maxDimension)
-        {
-            int sw = source.width;
-            int sh = source.height;
-            float scale = Mathf.Min((float)maxDimension / sw, (float)maxDimension / sh);
-            if (scale >= 1f)
-                return source;
-
-            int tw = Mathf.Max(1, Mathf.RoundToInt(sw * scale));
-            int th = Mathf.Max(1, Mathf.RoundToInt(sh * scale));
-
-            Color32[] src = source.GetPixels32();
-            Color32[] dst = new Color32[tw * th];
-
-            for (int y = 0; y < th; y++)
-            {
-                float v = (y + 0.5f) / th * sh - 0.5f;
-                int y0 = Mathf.Clamp(Mathf.FloorToInt(v), 0, sh - 1);
-                int y1 = Mathf.Min(y0 + 1, sh - 1);
-                float fy = Mathf.Clamp01(v - y0);
-                int row0 = y0 * sw;
-                int row1 = y1 * sw;
-                int drow = y * tw;
-                for (int x = 0; x < tw; x++)
-                {
-                    float u = (x + 0.5f) / tw * sw - 0.5f;
-                    int x0 = Mathf.Clamp(Mathf.FloorToInt(u), 0, sw - 1);
-                    int x1 = Mathf.Min(x0 + 1, sw - 1);
-                    float fx = Mathf.Clamp01(u - x0);
-                    dst[drow + x] = MixBilinear(src[row0 + x0], src[row0 + x1], src[row1 + x0], src[row1 + x1], fx, fy);
-                }
-            }
-
-            Texture2D scaled = new Texture2D(tw, th, TextureFormat.RGBA32, false);
-            scaled.SetPixels32(dst);
-            scaled.Apply(false, false);
-            return scaled;
-        }
-
-        private static Color32 MixBilinear(Color32 c00, Color32 c10, Color32 c01, Color32 c11, float fx, float fy)
-        {
-            float topR = c00.r + (c10.r - c00.r) * fx;
-            float topG = c00.g + (c10.g - c00.g) * fx;
-            float topB = c00.b + (c10.b - c00.b) * fx;
-            float topA = c00.a + (c10.a - c00.a) * fx;
-            float botR = c01.r + (c11.r - c01.r) * fx;
-            float botG = c01.g + (c11.g - c01.g) * fx;
-            float botB = c01.b + (c11.b - c01.b) * fx;
-            float botA = c01.a + (c11.a - c01.a) * fx;
-            return new Color32(
-                (byte)Mathf.Clamp(Mathf.RoundToInt(topR + (botR - topR) * fy), 0, 255),
-                (byte)Mathf.Clamp(Mathf.RoundToInt(topG + (botG - topG) * fy), 0, 255),
-                (byte)Mathf.Clamp(Mathf.RoundToInt(topB + (botB - topB) * fy), 0, 255),
-                (byte)Mathf.Clamp(Mathf.RoundToInt(topA + (botA - topA) * fy), 0, 255)
-            );
         }
 
         /// <summary>
@@ -521,6 +975,43 @@ namespace Basis.ImagePickup
                 format = SourceImageFormat.Gif;
             return true;
         }
+            return false;
+        }
+
+        /// <summary>
+        /// Picks the format from the leading signature bytes. Only the three formats the feature
+        /// already supports are recognized; anything else is refused rather than handed to the decoder
+        /// to find out, so an unknown container never reaches <c>LoadImage</c>.
+        /// </summary>
+        internal static bool TryGetSourceFormatFromSignature(byte[] data, out SourceImageFormat format)
+        {
+            format = default;
+            if (data == null || data.Length < 6)
+                return false;
+
+            if (VerifyPngSignature(data))
+            {
+                format = SourceImageFormat.Png;
+                return true;
+            }
+            if (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
+            {
+                format = SourceImageFormat.Jpeg;
+                return true;
+            }
+            if (
+                data[0] == (byte)'G'
+                && data[1] == (byte)'I'
+                && data[2] == (byte)'F'
+                && data[3] == (byte)'8'
+                && (data[4] == (byte)'7' || data[4] == (byte)'9')
+                && data[5] == (byte)'a'
+            )
+            {
+                format = SourceImageFormat.Gif;
+                return true;
+            }
+
             return false;
         }
 
@@ -721,11 +1212,12 @@ namespace Basis.ImagePickup
 
         private static bool DimensionsWithinCaps(int width, int height, out string error)
         {
+            int limit = BasisImagePickupSettings.LocalShareDimension;
             long pixels = (long)width * height;
             if (
-                width > BasisImagePickupSettings.MaxDimension
-                || height > BasisImagePickupSettings.MaxDimension
-                || pixels > BasisImagePickupSettings.MaxTotalPixels
+                width > limit
+                || height > limit
+                || pixels > (long)limit * limit
             )
             {
                 error = DescribeDimensionLimit(
@@ -733,8 +1225,8 @@ namespace Basis.ImagePickup
                     width,
                     height,
                     pixels,
-                    BasisImagePickupSettings.MaxDimension,
-                    BasisImagePickupSettings.MaxTotalPixels
+                    limit,
+                    (long)limit * limit
                 );
                 return false;
             }

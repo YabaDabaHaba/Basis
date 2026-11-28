@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -5,18 +6,6 @@ using UnityEngine;
 
 namespace Basis.BasisUI
 {
-    /// <summary>
-    /// Per-person policy for handling an incoming direct (P2P) connection request.
-    /// </summary>
-    public enum BasisDirectConnectionPolicy
-    {
-        /// <summary>Prompt the user each time (default for unknown people).</summary>
-        Ask,
-        /// <summary>Auto-accept without prompting.</summary>
-        AlwaysAccept,
-        /// <summary>Auto-decline without prompting.</summary>
-        AlwaysDecline,
-    }
 
     /// <summary>
     /// Persisted per-UUID policy for incoming direct-connection requests. Mirrors
@@ -24,7 +13,8 @@ namespace Basis.BasisUI
     /// memory. Only non-default (non-Ask) policies are stored; everyone else falls back
     /// to <see cref="BasisDirectConnectionPolicy.Ask"/>.
     /// </summary>
-    public static class BasisTrustedConnections
+    [AutoStaticsCleanup]
+    public static partial class BasisTrustedConnections
     {
         private const string FileName = "trustedConnections.json";
         private static readonly string FilePath = Path.Combine(Application.persistentDataPath, FileName);

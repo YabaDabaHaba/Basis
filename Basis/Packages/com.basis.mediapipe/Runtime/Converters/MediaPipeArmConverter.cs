@@ -1,124 +1,69 @@
-﻿using Basis.Scripts.Drivers;
-using Unity.Mathematics;
+using Basis.IK;
 using UnityEngine;
-
 namespace Basis.MediaPipe
 {
-    /// <summary>
-    /// Retargets the arms from PoseLandmarker WORLD landmarks (metric metres, real depth) instead of
-    /// image positions.
-    ///
-    /// Wrist and elbow are measured relative to the user's own shoulder, expressed in a body frame built
-    /// from their shoulder line and torso, then divided by the user's own arm length. What is left is a
-    /// unitless "fraction of my reach, in my body's frame" vector that does not care how far from the
-    /// camera the user sits or how long their arms are. Multiplying by the avatar's arm length and
-    /// applying the avatar's body frame — built by the exact same rule — puts the hand where it is on you.
-    ///
-    /// Reach matching alone still misses when the avatar's head sits at a different height above the
-    /// shoulders than yours, which is precisely the "hand next to my face" case, so the vertical component
-    /// is blended toward a head-relative scale as the hand rises to head height.
-    /// </summary>
     public sealed class MediaPipeArmConverter
     {
-        public float Smoothing = 0.5f;
-        public float HeadAnchor = 1f;
-        public float MaxReach = 0.98f;
-        public float HandReachGain = 1.1f;
-
-        /// <summary>How far to pull the elbow swivel toward the resting pole. 0 = trust the camera's elbow completely.</summary>
-        public float ElbowRestBias = 0.5f;
-
-        /// <summary>How far the resting elbow sits away from the ribs, relative to straight down.</summary>
-        private const float ElbowOutward = 0.3f;
-
-        // One-euro tuning, applied on the CAMERA clock. It only has to take the sensor noise off; the carry pass
-        // below is what bridges the gap between samples, so this stays light rather than stacking two heavy
-        // low-passes and burying the hands in latency. Beta matches the FBIK tracker default.
-        private const float CutoffResponsive = 10f;
-        private const float CutoffSmooth = 1.5f;
-        private const float DepthCutoffScale = 0.4f;
-        private const float Beta = 3.25f;
-        private const float DerivativeCutoff = 1f;
+        public float HeadAnchor = 1f, MaxReach = 0.98f;
+        public bool RejectGlitches = true;
+        private const float ElbowOutward = 0.3f, BendTrustStart = 0.15f, BendTrustFull = 0.5f, MaxElbowTrust = 0.5f, ElbowTrustHz = 2f;
         // Asymmetric, because the measurement error is asymmetric — see TrackUserArm.
         private const float ArmLengthRiseHz = 3f;        // a straight side-on arm locks in within ~a third of a second
         private const float ArmLengthFallHz = 0.1f;      // ~10s to let go: only for a bad initial lock or a new user
         private const float ArmLengthMaxJump = 1.25f;    // an arm cannot grow 25% between samples; that is a blown landmark
-
-        private ArmFilter _leftWrist, _leftElbow, _rightWrist, _rightElbow;
-        private float _leftUserArm, _rightUserArm;
-
-        /// <summary>
-        /// Two-stage filter over a body-space offset.
-        ///
-        /// Stage one runs ONLY when a fresh camera sample lands, on the camera's own delta — a one-euro filter
-        /// fed a held sample at render rate reads every new sample as a burst of speed, opens its cutoff and
-        /// snaps to it, which is precisely the stutter. Depth gets its own filter on a lower cutoff, because
-        /// monocular z is by far the noisiest axis.
-        ///
-        /// Stage two runs every rendered frame and carries the pose toward that sample, turning the camera's
-        /// staircase back into continuous motion.
-        ///
-        /// Both stages work in BODY space, so the avatar turning underneath is applied instantly and never
-        /// looks like hand movement to the filter.
-        /// </summary>
-        private struct ArmFilter
+        private const float FocalHeight = 0.8156f, MinDepth = 0.1f, MaxDepth = 5f, MinHandImage = 0.01f;
+        public const float MinPoseWristVisibility = 0.5f;
+        private const float TypicalUserArm = 0.6f, PoseAgreementPalms = 2f;
+        private const float FaceBlendHz = 5f, FaceMinCutoff = 1.5f, FaceDepthMinCutoff = 0.7f, FaceSpeedBeta = 8f, FaceSpeedCutoff = 1f;
+        private static readonly (int from, int to)[] HandSpans = { (0, 5), (0, 9), (0, 13), (0, 17), (5, 9), (9, 13), (13, 17) };
+        private static readonly int[] PalmPoints = { 0, 5, 9, 13, 17 };
+        private MediaPipePositionFilter leftWrist, leftElbow, rightWrist, rightElbow;
+        private FaceRelativeHand leftFace, rightFace;
+        public struct HandFaceInput
         {
-            public BasisEuroVec3State Lateral;
-            public BasisEuroVec3State Depth;
-            public Vector3 Sampled;
-            public Vector3 Carried;
-            public bool HasSample;
-
-            public Vector3 Apply(Vector3 body, in MediaPipeTiming timing, float cutoff)
+            public Vector3[] HandImage, HandWorld;
+            public Vector2 FaceImage, PoseWristImage;
+            public float FaceDepth, Aspect;
+            public bool HasPoseWrist;
+        }
+        private struct FaceRelativeHand
+        {
+            public MediaPipePositionFilter Filter;
+            public Vector3 Smoothed, Speed, Target;
+            public float Weight;
+            public bool HasSmoothed;
+            public Vector3 Smooth(Vector3 x, float dt)
             {
-                if (timing.IsNewSample || !HasSample)
+                if (!HasSmoothed || !MediaPipeSpace.IsFinite(Smoothed))
                 {
-                    float dt = timing.SampleDelta;
-                    float3 lateral = BasisFilterMath.EuroVec3(ref Lateral, new float3(body.x, body.y, 0f),
-                        dt, cutoff, Beta, DerivativeCutoff);
-                    float3 depth = BasisFilterMath.EuroVec3(ref Depth, new float3(0f, 0f, body.z),
-                        dt, cutoff * DepthCutoffScale, Beta, DerivativeCutoff);
-                    Sampled = new Vector3(lateral.x, lateral.y, depth.z);
-
-                    if (!HasSample)
-                    {
-                        Carried = Sampled;
-                        HasSample = true;
-                        return Carried;
-                    }
+                    Smoothed = x;
+                    Speed = Vector3.zero;
+                    HasSmoothed = true;
+                    return x;
                 }
-
-                Carried = Vector3.Lerp(Carried, Sampled,
-                    BasisFilterMath.Alpha(timing.CarryCutoff, timing.RenderDelta));
-                return Carried;
-            }
-
-            public void Reset()
-            {
-                Lateral = default;
-                Depth = default;
-                HasSample = false;
+                dt = Mathf.Max(dt, 1e-4f);
+                Speed = Vector3.Lerp(Speed, (x - Smoothed) / dt, CutoffAlpha(FaceSpeedCutoff, dt));
+                float planar = CutoffAlpha(FaceMinCutoff + FaceSpeedBeta * new Vector2(Speed.x, Speed.y).magnitude, dt);
+                float depth = CutoffAlpha(FaceDepthMinCutoff + FaceSpeedBeta * Mathf.Abs(Speed.z), dt);
+                Smoothed = new Vector3(Mathf.Lerp(Smoothed.x, x.x, planar), Mathf.Lerp(Smoothed.y, x.y, planar), Mathf.Lerp(Smoothed.z, x.z, depth));
+                return Smoothed;
             }
         }
-
-        /// <summary>Avatar arm geometry in player-root-local space, rebuilt per frame by the manager.</summary>
+        private float leftUserArm, rightUserArm, leftElbowTrust, rightElbowTrust;
         public struct AvatarArmRig
         {
-            public Vector3 LeftAnchor;
-            public Vector3 RightAnchor;
+            public Vector3 LeftAnchor, RightAnchor;
             public float LeftUpperLen, LeftForeLen;
             public float RightUpperLen, RightForeLen;
             public Vector3 Right, Up, Forward;
-            public Vector3 HeadLocal;
-            public float HeadMetric;
+            public Vector3 HeadLocal, FaceLocal;
             public bool Valid;
         }
-
-        private float Cutoff => Mathf.Lerp(CutoffResponsive, CutoffSmooth, Mathf.Clamp01(Smoothing));
-
-        /// <summary>Full arm reconstruction from the metric body pose, with a kinematically valid elbow.</summary>
-        public bool TryGetArm(Vector3[] pose, in AvatarArmRig rig, bool avatarLeft, in MediaPipeTiming timing,
-            out Vector3 wristLocal, out Vector3 elbowLocal, out Quaternion wristRotation)
+        public int RejectedSamples => leftWrist.Rejected + leftElbow.Rejected + rightWrist.Rejected + rightElbow.Rejected;
+        private float MaxSpeed => RejectGlitches ? MediaPipeFilterMath.MaxHandSpeed : 0f;
+        public bool TryGetArm(Vector3[] pose, float[] visibility, in AvatarArmRig rig, bool avatarLeft, in MediaPipeTiming timing, out Vector3 wristLocal, out Vector3 elbowLocal, out Quaternion wristRotation)
+            => TryGetArm(pose, visibility, default, in rig, avatarLeft, in timing, out wristLocal, out elbowLocal, out wristRotation);
+        public bool TryGetArm(Vector3[] pose, float[] visibility, in HandFaceInput handFace, in AvatarArmRig rig, bool avatarLeft, in MediaPipeTiming timing, out Vector3 wristLocal, out Vector3 elbowLocal, out Quaternion wristRotation)
         {
             wristLocal = Vector3.zero;
             elbowLocal = Vector3.zero;
@@ -137,28 +82,21 @@ namespace Basis.MediaPipe
 
             float userArm = TrackUserArm(avatarLeft, shoulder, elbow, wrist, timing);
             float upperLen = avatarLeft ? rig.LeftUpperLen : rig.RightUpperLen;
-            float foreLen = avatarLeft ? rig.LeftForeLen : rig.RightForeLen;
-            float avatarArm = upperLen + foreLen;
+            float foreLen = avatarLeft ? rig.LeftForeLen : rig.RightForeLen, avatarArm = upperLen + foreLen;
             if (!(userArm > 1e-3f) || !(avatarArm > 1e-4f)) return false;
 
             Quaternion toBody = Quaternion.Inverse(bodyFrame);
-            Vector3 wristBody = toBody * (wrist - shoulder);
-            Vector3 elbowBody = toBody * (elbow - shoulder);
+            Vector3 wristBody = toBody * (wrist - shoulder), elbowBody = toBody * (elbow - shoulder);
             Vector3 headBody = toBody * (pose[MediaPipeSpace.Nose] - shoulder);
-
-            float cutoff = Cutoff;
-            wristBody = avatarLeft
-                ? _leftWrist.Apply(wristBody, in timing, cutoff)
-                : _rightWrist.Apply(wristBody, in timing, cutoff);
-            elbowBody = avatarLeft
-                ? _leftElbow.Apply(elbowBody, in timing, cutoff)
-                : _rightElbow.Apply(elbowBody, in timing, cutoff);
+            float maxSpeed = MaxSpeed;
+            wristBody = avatarLeft ? leftWrist.Apply(wristBody, in timing, maxSpeed) : rightWrist.Apply(wristBody, in timing, maxSpeed);
+            elbowBody = avatarLeft ? leftElbow.Apply(elbowBody, in timing, maxSpeed) : rightElbow.Apply(elbowBody, in timing, maxSpeed);
 
             Vector3 anchor = avatarLeft ? rig.LeftAnchor : rig.RightAnchor;
             float reach = avatarArm / userArm;
             float lift = VerticalScale(headBody, Vector3.Dot(rig.HeadLocal - anchor, rig.Up), wristBody.y, reach);
-
-            Vector3 wristTarget = ClampReach(anchor, Place(anchor, wristBody, reach, lift, in rig), avatarArm);
+            Vector3 wristTarget = Place(anchor, wristBody, reach, lift, in rig);
+            wristTarget = ClampReach(anchor, BlendFaceWrist(in handFace, in rig, avatarLeft, reach, wristTarget, in timing), avatarArm);
 
             // The elbow scales UNIFORMLY by reach — never by lift. lift is the head-anchor scale derived from the
             // WRIST's height; it exists to pull the HAND up to the avatar's face and means nothing for the elbow.
@@ -168,87 +106,146 @@ namespace Basis.MediaPipe
             Vector3 measuredElbow = Place(anchor, elbowBody, reach, reach, in rig);
 
             wristLocal = wristTarget;
-            elbowLocal = SolveElbow(anchor, wristTarget, measuredElbow, upperLen, foreLen, in rig, avatarLeft);
+            elbowLocal = SolveElbow(anchor, wristTarget, measuredElbow, upperLen, foreLen, in rig, avatarLeft, SmoothElbowTrust(avatarLeft, ElbowTrust(visibility, avatarLeft, elbowBody, wristBody), timing.RenderDelta));
             wristRotation = LookFrom(wristLocal - elbowLocal, rig.Up);
             return true;
         }
-
-        /// <summary>
-        /// Wrist-only fallback for when the body pose is lost but a hand is still tracked. Placed relative
-        /// to the avatar's head and scaled by apparent face size, so it stays put as the user moves toward
-        /// or away from the camera. Image x runs camera-right, which is the user's left, hence the negation.
-        /// </summary>
-        public bool TryGetArmFromHand(Vector3 handWrist, Vector2 headImage, float faceSize, float aspect,
-            in AvatarArmRig rig, bool avatarLeft, in MediaPipeTiming timing, out Vector3 wristLocal, out Quaternion wristRotation)
+        public bool TryGetArmFromFace(in HandFaceInput handFace, in AvatarArmRig rig, bool avatarLeft, in MediaPipeTiming timing, out Vector3 wristLocal, out Quaternion wristRotation)
         {
             wristLocal = Vector3.zero;
             wristRotation = Quaternion.identity;
-            if (!rig.Valid || faceSize <= 1e-4f || rig.HeadMetric <= 1e-4f) return false;
+            ref FaceRelativeHand face = ref avatarLeft ? ref leftFace : ref rightFace;
+            float avatarArm = avatarLeft ? rig.LeftUpperLen + rig.LeftForeLen : rig.RightUpperLen + rig.RightForeLen;
+            float userArm = avatarLeft ? leftUserArm : rightUserArm;
+            float reach = avatarArm / (userArm > 1e-4f ? userArm : TypicalUserArm);
+            if (!rig.Valid || !(avatarArm > 1e-4f) || !TryUpdateFaceTarget(ref face, in handFace, in rig, reach, in timing))
+            {
+                face = default;
+                return false;
+            }
 
-            float metric = rig.HeadMetric * HandReachGain / faceSize;
-            float h = -(handWrist.x - headImage.x) * aspect * metric;
-            float v = (handWrist.y - headImage.y) * metric;
+            face.Weight = 1f;
+            if (avatarLeft) { leftWrist.Reset(); leftElbow.Reset(); }
+            else { rightWrist.Reset(); rightElbow.Reset(); }
 
             Vector3 anchor = avatarLeft ? rig.LeftAnchor : rig.RightAnchor;
-            float avatarArm = avatarLeft
-                ? rig.LeftUpperLen + rig.LeftForeLen
-                : rig.RightUpperLen + rig.RightForeLen;
-
-            Vector3 offset = new Vector3(h, v, 0f);
-            offset = avatarLeft
-                ? _leftWrist.Apply(offset, in timing, Cutoff)
-                : _rightWrist.Apply(offset, in timing, Cutoff);
-
-            wristLocal = ClampReach(anchor, rig.HeadLocal + offset.x * rig.Right + offset.y * rig.Up, avatarArm);
+            wristLocal = ClampReach(anchor, face.Target, avatarArm);
             wristRotation = LookFrom(wristLocal - anchor, rig.Up);
             return true;
         }
-
         public void Reset()
         {
-            _leftWrist.Reset();
-            _leftElbow.Reset();
-            _rightWrist.Reset();
-            _rightElbow.Reset();
-            _leftUserArm = _rightUserArm = 0f;
+            leftWrist.Reset();
+            leftElbow.Reset();
+            rightWrist.Reset();
+            rightElbow.Reset();
+            leftFace = rightFace = default;
+            leftUserArm = rightUserArm = leftElbowTrust = rightElbowTrust = 0f;
         }
+        private Vector3 BlendFaceWrist(in HandFaceInput handFace, in AvatarArmRig rig, bool avatarLeft, float reach, Vector3 poseTarget, in MediaPipeTiming timing)
+        {
+            ref FaceRelativeHand face = ref avatarLeft ? ref leftFace : ref rightFace;
+            bool measured = TryUpdateFaceTarget(ref face, in handFace, in rig, reach, in timing);
+            if (!measured && face.Weight <= 0f)
+            {
+                face = default;
+                return poseTarget;
+            }
+            face.Weight = Approach(face.Weight, measured ? 1f : 0f, FaceBlendHz, timing.RenderDelta);
+            if (face.Weight < 0.001f) face.Weight = 0f;
+            else if (face.Weight > 0.999f) face.Weight = 1f;
+            return Vector3.Lerp(poseTarget, face.Target, face.Weight);
+        }
+        private bool TryUpdateFaceTarget(ref FaceRelativeHand face, in HandFaceInput handFace, in AvatarArmRig rig, float reach, in MediaPipeTiming timing)
+        {
+            if (!TryMeasureHandFromFace(in handFace, out Vector3 offset)) return false;
+            offset = face.Smooth(face.Filter.Apply(offset, in timing, MaxSpeed), timing.RenderDelta);
+            face.Target = rig.FaceLocal + (offset.x * rig.Right + offset.y * rig.Up + offset.z * rig.Forward) * reach;
+            return true;
+        }
+        public static bool TryMeasureHandFromFace(in HandFaceInput input, out Vector3 offset)
+        {
+            offset = Vector3.zero;
+            if (input.HandImage == null || input.HandWorld == null || input.HandImage.Length < MediaPipeSpace.HandCount
+                || input.HandWorld.Length < MediaPipeSpace.HandCount || !(input.Aspect > 0f) || !InDepthRange(input.FaceDepth))
+            {
+                return false;
+            }
+            if (!AgreesWithPoseWrist(in input)) return false;
 
-        /// <summary>
-        /// Places the elbow on the circle the avatar's own bone lengths allow, around a swivel direction taken
-        /// from the measured elbow and pulled toward the anatomical rest pole.
-        ///
-        /// What the arm solver actually consumes is only the DIRECTION of this hint in the swing plane
-        /// (BasisArmSolveCore: `hintR = FromToRotation(abProj, ahProj)`), so the swivel is the entire ballgame —
-        /// the radius only conditions how far the hint fades in. And that swivel is the least trustworthy thing
-        /// we compute: it is dominated by the elbow's DEPTH, which is the worst number a monocular pose model
-        /// produces. A depth error does not push the elbow forward or back, it ROTATES it around the arm — and
-        /// it reads as the elbow winging UP, which a real elbow essentially never does.
-        ///
-        /// So bias it toward where an elbow actually lives: hanging down, a little away from the ribs. The solver
-        /// already reaches for the same prior (`downPole = -PlayerUp`) whenever it has no hint at all.
-        /// </summary>
-        private Vector3 SolveElbow(Vector3 shoulder, Vector3 wrist, Vector3 measured,
-            float upperLen, float foreLen, in AvatarArmRig rig, bool avatarLeft)
+            float metric = 0f, image = 0f;
+            foreach ((int from, int to) in HandSpans)
+            {
+                Vector3 w = input.HandWorld[to] - input.HandWorld[from], p = input.HandImage[to] - input.HandImage[from];
+                metric += new Vector2(w.x, w.y).magnitude;
+                image += new Vector2(p.x * input.Aspect, p.y).magnitude;
+            }
+            if (!(image > MinHandImage) || !(metric > 0f)) return false;
+
+            float handScale = metric / image, handDepth = FocalHeight * handScale;
+            if (!InDepthRange(handDepth)) return false;
+
+            Vector3 palmImage = Vector3.zero, palmWorld = Vector3.zero;
+            foreach (int i in PalmPoints)
+            {
+                palmImage += input.HandImage[i];
+                palmWorld += input.HandWorld[i];
+            }
+            palmImage /= PalmPoints.Length;
+            palmWorld /= PalmPoints.Length;
+
+            Vector2 hand = ImageToMetric(palmImage, input.Aspect, handScale) + (Vector2)(input.HandWorld[MediaPipeSpace.HandWrist] - palmWorld);
+            Vector2 face = ImageToMetric(input.FaceImage, input.Aspect, input.FaceDepth / FocalHeight);
+            offset = new Vector3(face.x - hand.x, hand.y - face.y, input.FaceDepth - handDepth);
+            return MediaPipeSpace.IsFinite(offset);
+        }
+        private static bool AgreesWithPoseWrist(in HandFaceInput input)
+        {
+            if (!input.HasPoseWrist) return true;
+            Vector2 wrist = input.HandImage[MediaPipeSpace.HandWrist];
+            float palm = Vector2.Scale((Vector2)input.HandImage[MediaPipeSpace.HandMiddleMcp] - wrist, new Vector2(input.Aspect, 1f)).magnitude;
+            float gap = Vector2.Scale(input.PoseWristImage - wrist, new Vector2(input.Aspect, 1f)).magnitude;
+            return gap <= PoseAgreementPalms * palm;
+        }
+        private static bool InDepthRange(float depth) => depth > MinDepth && depth < MaxDepth;
+        private static Vector2 ImageToMetric(Vector2 image, float aspect, float scale) => new Vector2((image.x - 0.5f) * aspect, image.y - 0.5f) * scale;
+        private static float CutoffAlpha(float cutoff, float dt) => 1f / (1f + 1f / (2f * Mathf.PI * cutoff * dt));
+        private static float Approach(float current, float target, float hz, float dt) => Mathf.Lerp(current, target, 1f - Mathf.Exp(-hz * Mathf.Max(dt, 1e-4f)));
+        private float SmoothElbowTrust(bool avatarLeft, float target, float dt)
+        {
+            float trust = avatarLeft ? leftElbowTrust : rightElbowTrust;
+            trust = Approach(trust, target, ElbowTrustHz, dt);
+            if (avatarLeft) leftElbowTrust = trust;
+            else rightElbowTrust = trust;
+            return trust;
+        }
+        public static float ElbowTrust(float[] visibility, bool avatarLeft, Vector3 elbowBody, Vector3 wristBody)
+        {
+            float arm = MediaPipeSpace.ArmVisibility(visibility, avatarLeft), torso = MediaPipeSpace.TorsoVisibility(visibility);
+            float seen = arm < 0f || torso < 0f ? 1f : Mathf.Clamp01((Mathf.Min(arm, torso) - 0.5f) / 0.4f);
+            Vector3 upper = elbowBody, fore = wristBody - elbowBody;
+            if (upper.sqrMagnitude < 1e-8f || fore.sqrMagnitude < 1e-8f) return 0f;
+            float bend = Vector3.Cross(upper.normalized, fore.normalized).magnitude;
+            return MaxElbowTrust * seen * Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(BendTrustStart, BendTrustFull, bend));
+        }
+        private static Vector3 SolveElbow(Vector3 shoulder, Vector3 wrist, Vector3 measured, float upperLen, float foreLen, in AvatarArmRig rig, bool avatarLeft, float trust)
         {
             Vector3 toWrist = wrist - shoulder;
             float span = toWrist.magnitude;
             if (span < 1e-4f) return measured;
 
             Vector3 axis = toWrist / span;
-            float along = span >= upperLen + foreLen - 1e-4f
-                ? upperLen
-                : (upperLen * upperLen - foreLen * foreLen + span * span) / (2f * span);
-
+            float along = span >= upperLen + foreLen - 1e-4f ? upperLen : (upperLen * upperLen - foreLen * foreLen + span * span) / (2f * span);
             Vector3 center = shoulder + axis * along;
             float radiusSq = upperLen * upperLen - along * along;
             if (radiusSq <= 1e-8f) return center;
 
-            Vector3 outward = avatarLeft ? -rig.Right : rig.Right;
-            Vector3 rest = Vector3.ProjectOnPlane(-rig.Up + outward * ElbowOutward, axis);
+            Vector3 outward = avatarLeft ? -rig.Right : rig.Right, toHand = toWrist / Mathf.Max(upperLen + foreLen, 1e-4f);
+            Vector3 prior = BasisArmPriorModel.ElbowDir(new Vector3(Vector3.Dot(toHand, outward), Vector3.Dot(toHand, rig.Up), Vector3.Dot(toHand, rig.Forward)));
+            Vector3 rest = Vector3.ProjectOnPlane(outward * prior.x + rig.Up * prior.y + rig.Forward * prior.z, axis);
+            if (rest.sqrMagnitude < 1e-8f) rest = Vector3.ProjectOnPlane(-rig.Up + outward * ElbowOutward, axis);
             Vector3 swivel = Vector3.ProjectOnPlane(measured - center, axis);
-
-            bool hasRest = rest.sqrMagnitude > 1e-8f;
-            bool hasSwivel = swivel.sqrMagnitude > 1e-8f;
+            bool hasRest = rest.sqrMagnitude > 1e-8f, hasSwivel = swivel.sqrMagnitude > 1e-8f;
             if (!hasSwivel && !hasRest) return center;
 
             if (!hasSwivel)
@@ -257,18 +254,12 @@ namespace Basis.MediaPipe
             }
             else if (hasRest)
             {
-                swivel = Vector3.Slerp(swivel.normalized, rest.normalized, Mathf.Clamp01(ElbowRestBias));
+                swivel = Vector3.Slerp(rest.normalized, swivel.normalized, Mathf.Clamp01(trust));
             }
             if (swivel.sqrMagnitude < 1e-8f) return center;
 
             return center + swivel.normalized * Mathf.Sqrt(radiusSq);
         }
-
-        /// <summary>
-        /// Blends the vertical scale from pure reach matching at shoulder height toward a head-relative
-        /// scale at head height, so a hand held beside the face lands beside the avatar's face even when
-        /// the avatar's neck is proportioned differently.
-        /// </summary>
         private float VerticalScale(Vector3 headBody, float avatarHeadUp, float wristUp, float reach)
         {
             if (HeadAnchor <= 0f || headBody.y < 1e-3f || avatarHeadUp < 1e-4f) return reach;
@@ -277,21 +268,13 @@ namespace Basis.MediaPipe
             float t = Mathf.Clamp01(wristUp / headBody.y) * Mathf.Clamp01(HeadAnchor);
             return Mathf.Lerp(reach, headScale, t);
         }
-
-        private static Vector3 Place(Vector3 anchor, Vector3 body, float reach, float lift, in AvatarArmRig rig) =>
-            anchor
-            + (body.x * reach) * rig.Right
-            + (body.y * lift) * rig.Up
-            + (body.z * reach) * rig.Forward;
-
+        private static Vector3 Place(Vector3 anchor, Vector3 body, float reach, float lift, in AvatarArmRig rig) => anchor + (body.x * reach) * rig.Right + (body.y * lift) * rig.Up + (body.z * reach) * rig.Forward;
         private Vector3 ClampReach(Vector3 anchor, Vector3 target, float limit)
         {
             Vector3 delta = target - anchor;
-            float max = limit * Mathf.Max(0.1f, MaxReach);
-            float distance = delta.magnitude;
+            float max = limit * Mathf.Max(0.1f, MaxReach), distance = delta.magnitude;
             return distance > max && distance > 1e-6f ? anchor + delta * (max / distance) : target;
         }
-
         // Arm length is a body CONSTANT, and the error in measuring it is ONE-SIDED. MediaPipe estimates depth
         // from a single camera, and depth is its weakest axis: point your arm at the lens and the
         // shoulder->elbow->wrist chain reads short. It essentially never reads LONG. So an averaging filter does
@@ -314,11 +297,10 @@ namespace Basis.MediaPipe
         // `reach = avatarArm / NaN` NaN and every target after it, ending in a Burst abort inside the IK.
         private float TrackUserArm(bool left, Vector3 shoulder, Vector3 elbow, Vector3 wrist, in MediaPipeTiming timing)
         {
-            float stored = left ? _leftUserArm : _rightUserArm;
+            float stored = left ? leftUserArm : rightUserArm;
             if (!timing.IsNewSample) return stored;
 
-            Vector3 upper = elbow - shoulder;
-            Vector3 fore = wrist - elbow;
+            Vector3 upper = elbow - shoulder, fore = wrist - elbow;
             float measured = upper.magnitude + fore.magnitude;
             if (!(measured > 1e-3f && measured < 100f)) return stored;
 
@@ -326,8 +308,8 @@ namespace Basis.MediaPipe
             {
                 // Nothing to compare against yet. Take whatever we have, even if it is a poor look — a first
                 // reading that is too short is corrected within a third of a second of the first good one.
-                if (left) _leftUserArm = measured;
-                else _rightUserArm = measured;
+                if (left) leftUserArm = measured;
+                else rightUserArm = measured;
                 return measured;
             }
 
@@ -352,17 +334,10 @@ namespace Basis.MediaPipe
             float hz = (measured > stored ? ArmLengthRiseHz : ArmLengthFallHz) * trust;
             float updated = Mathf.Lerp(stored, measured, 1f - Mathf.Exp(-hz * timing.SampleDelta));
 
-            if (left) _leftUserArm = updated;
-            else _rightUserArm = updated;
+            if (left) leftUserArm = updated;
+            else rightUserArm = updated;
             return updated;
         }
-
-        /// <summary>
-        /// How much of the arm points AT the camera: 0 when it lies in the image plane (its length is fully
-        /// visible), 1 when it aims straight down the lens. Depth is MediaPipe's weakest axis, so a segment lying
-        /// along camera Z is precisely the segment whose length it cannot see — and it reads it SHORT. The worse
-        /// of the two segments governs, because either one coming back short shortens the whole chain.
-        /// </summary>
         private static float Foreshortening(Vector3 upper, Vector3 fore)
         {
             float worst = Mathf.Max(DepthAlignment(upper), DepthAlignment(fore));
@@ -372,14 +347,11 @@ namespace Basis.MediaPipe
             // flips between learning and not learning from one frame to the next.
             return Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((worst - 0.34f) / 0.60f));
         }
-
         private static float DepthAlignment(Vector3 segment)
         {
             float len = segment.magnitude;
             return len > 1e-4f ? Mathf.Abs(segment.z) / len : 1f;   // degenerate segment: trust it with nothing
         }
-
-        private static Quaternion LookFrom(Vector3 forward, Vector3 up) =>
-            forward.sqrMagnitude > 1e-6f ? Quaternion.LookRotation(forward.normalized, up) : Quaternion.identity;
+        private static Quaternion LookFrom(Vector3 forward, Vector3 up) => forward.sqrMagnitude > 1e-6f ? Quaternion.LookRotation(forward.normalized, up) : Quaternion.identity;
     }
 }

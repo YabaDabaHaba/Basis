@@ -10,6 +10,7 @@ public static class BasisBundleConversionNetwork
             {
                 RemoteBeeFileLocation = AvatarNetworkLoadInformation.URL,
                 RemoteVersionTag = AvatarNetworkLoadInformation.VersionTag,
+                IsNetworkSourced = true,
             },
              BasisBundleConnector = new BasisBundleConnector(),
             BasisLocalEncryptedBundle = new BasisStoredEncryptedBundle(),
@@ -42,6 +43,12 @@ public static class BasisBundleConversionNetwork
     {
         BasisAvatarNetworkLoad ANLI = BasisAvatarNetworkLoad.DecodeFromBytes(BasisLoadableBundle);
         return ConvertFromNetwork(ANLI);
+    }
+    public static BasisLoadableBundle ConvertNetworkBytesToBasisLoadableBundle(byte[] BasisLoadableBundle, ushort senderId)
+    {
+        BasisLoadableBundle bundle = ConvertNetworkBytesToBasisLoadableBundle(BasisLoadableBundle);
+        Basis.Scripts.Networking.BasisContentKeyClient.TagSender(bundle, senderId);
+        return bundle;
     }
 
     // Converts AvatarNetworkLoadInformation to byte array (serialization)

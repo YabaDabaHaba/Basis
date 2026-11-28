@@ -1,25 +1,11 @@
+using Unity.Scripting.LifecycleManagement;
 using System.Collections.Generic;
 using System.Reflection;
 using UnityEngine;
 
 namespace Basis.Scripts.Networking.Sync
 {
-    public enum BasisTransformAxisMode : byte
-    {
-        Inherit = 0,
-        Raw = 1,
-        Half = 2,
-        Ranged = 3,
-    }
 
-    /// <summary>How a synced transform encodes orientation on the wire.</summary>
-    public enum BasisRotationSyncMode : byte
-    {
-        SmallestThree = 0,
-        Euler = 1,
-        QuaternionHalf = 2,
-        QuaternionRaw = 3,
-    }
 
     /// <summary>Per-axis wire compression for a synced transform component.</summary>
     [System.Serializable]
@@ -61,7 +47,8 @@ namespace Basis.Scripts.Networking.Sync
     /// For custom values use the code API on <see cref="BasisSyncedObject"/> directly
     /// (RegisterFloat / RegisterColor / RegisterUShort / ... then LocalSet / RemoteGet).
     /// </summary>
-    public class BasisSyncedTransform : BasisSyncedObject
+    [AutoStaticsCleanup]
+    public partial class BasisSyncedTransform : BasisSyncedObject
     {
         public Transform Target;
 
@@ -305,9 +292,11 @@ namespace Basis.Scripts.Networking.Sync
         /// </summary>
         internal override bool TryGetJobApplyBinding(out BasisSyncApplyBinding binding, out Transform target, out bool replacesMainThreadApply)
         {
-            if (Target == null || RelativeTo != null || HasCustomApply())
+            bool customApply = HasCustomApply();
+            if (Target == null || RelativeTo != null || (customApply && !CustomApplyHasJobPath))
                 return base.TryGetJobApplyBinding(out binding, out target, out replacesMainThreadApply);
 
+            JobApplyConditional = customApply;
             binding = BasisSyncApplyBinding.Empty;
             target = Target;
             replacesMainThreadApply = true;
@@ -348,6 +337,7 @@ namespace Basis.Scripts.Networking.Sync
         }
 
         private int ContOffset(BasisSyncHandle h) => Schema.GetField(h.FieldIndex).Offset;
+        protected virtual bool CustomApplyHasJobPath => false;
 
         private static readonly Dictionary<System.Type, bool> _customApplyByType = new Dictionary<System.Type, bool>();
 

@@ -1,4 +1,5 @@
 using System;
+using Basis.Editor.Localization;
 using UnityEditor;
 using UnityEngine;
 
@@ -55,6 +56,35 @@ public abstract class BasisTabbedEditorWindow : EditorWindow
     protected BasisEditorTabPage Current =>
         _pages != null && _tab >= 0 && _tab < _pages.Length ? _pages[_tab] : null;
 
+    /// <summary>This window's first tab of the given type, or null when it has none.</summary>
+    protected T Page<T>() where T : BasisEditorTabPage
+    {
+        if (_pages == null) return null;
+        foreach (BasisEditorTabPage page in _pages)
+        {
+            if (page is T match) return match;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Brings a tab to the front, for when something outside the window opens it at a particular
+    /// page. Returns false when the page does not belong to this window.
+    /// </summary>
+    protected bool SelectPage(BasisEditorTabPage page)
+    {
+        if (_pages == null || page == null) return false;
+
+        int index = Array.IndexOf(_pages, page);
+        if (index < 0) return false;
+
+        _tab = index;
+        EditorPrefs.SetInt(PrefKey, _tab);
+        GUI.FocusControl(null);
+        Repaint();
+        return true;
+    }
+
     protected virtual void OnEnable()
     {
         _pages = BuildPages() ?? Array.Empty<BasisEditorTabPage>();
@@ -85,7 +115,7 @@ public abstract class BasisTabbedEditorWindow : EditorWindow
     {
         if (_pages == null || _pages.Length == 0)
         {
-            BasisEditorUI.Help("This window has no tabs.", MessageType.Warning);
+            BasisEditorUI.Help(BasisEditorLocalization.Get("sdk.editorUi.noTabs"), MessageType.Warning);
             return;
         }
 
@@ -119,7 +149,7 @@ public abstract class BasisTabbedEditorWindow : EditorWindow
         }
         catch (Exception e)
         {
-            BasisEditorUI.Help($"'{page?.Title}' threw while drawing:\n{e}", MessageType.Error);
+            BasisEditorUI.Help(BasisEditorLocalization.Get("sdk.editorUi.drawFailed", page?.Title, e), MessageType.Error);
         }
 
         BasisEditorUI.EndPage();

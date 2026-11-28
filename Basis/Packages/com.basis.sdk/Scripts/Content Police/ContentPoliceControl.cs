@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -6,9 +7,12 @@ using Basis.Scripts.BasisSdk;
 using Basis.Scripts.BasisSdk.Constraints;
 using UnityEngine;
 using UnityEngine.Events;
+using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 
-public static class ContentPoliceControl
+[AutoStaticsCleanup]
+public static partial class ContentPoliceControl
 {
     public static bool ShaderPrewarmEnabled = false;
     public static bool MaterialCorrectionEnabled = false;
@@ -17,14 +21,53 @@ public static class ContentPoliceControl
     public static bool ShaderBlocklistEnabled = false;
     public static bool VerboseLogging = false;
 
-    // Reused renderer buffer for the no-content-removal path when no harvest is
-    // supplied. Main-thread only; consumed synchronously by prewarm/correction.
-    private static readonly List<Renderer> NoRemovalRendererScratch = new List<Renderer>(64);
+    private static readonly List<Component> UnapprovedRemovalScratch = new List<Component>(16);
+    // Authored media settings avatars and props may not keep, cleared as the
+    // content loads: auto-start (a BasisMediaPlayerStreaming that configures
+    // itself at Start, a BasisMediaPlayer that opens its URL at Start) and the
+    // player's local-address exemption, which would let imported content
+    // reach the viewer's own network.
+    private sealed class MediaFieldPolicy
+    {
+        public readonly string AssemblyQualifiedTypeName;
+        public readonly string TypeName;
+        public readonly string[] FieldNames;
+        public Type Type;
+        // The bool fields that resolved, in FieldNames order; the rest are
+        // reported once and skipped.
+        public FieldInfo[] Fields;
+        public bool Resolved;
+
+        public MediaFieldPolicy(string typeName, params string[] fieldNames)
+        {
+            AssemblyQualifiedTypeName = typeName + ", BasisMediaPlayer";
+            TypeName = typeName;
+            FieldNames = fieldNames;
+        }
+
+        public bool Valid => Type != null && Fields != null && Fields.Length > 0;
+
+        public void Clear(Component component)
+        {
+            for (int i = 0; i < Fields.Length; i++)
+            {
+                Fields[i].SetValue(component, false);
+            }
+        }
+    }
+
+    [NoAutoStaticsCleanup] private static readonly MediaFieldPolicy[] mediaFieldPolicies =
+    {
+        new MediaFieldPolicy("BasisMediaPlayerStreaming", "ConfigureOnStart"),
+        new MediaFieldPolicy("BasisMediaPlayer", "playOnStart", "allowLocalAddresses"),
+    };
 
     // Server-pushed admin lock, mirrored from BasisNetworkModeration.GlobalCilboxLocked by the
     // shim bridge. While set, the avatar content walk strips the Cilbox sandbox host + proxies so
     // no avatar script runs. Avatar content only — props and worlds keep their own Cilbox.
     public static bool AvatarCilboxLocked = false;
+
+    public static Action<GameObject> OnBeforeContentActivated;
 
     // Cilbox lives in com.cnlohr.cilbox which this assembly does not reference, so the lock strip
     // matches by full type name: the avatar sandbox host and its per-behaviour proxies.
@@ -39,6 +82,93 @@ public static class ContentPoliceControl
     // for one component per GameObject, which on a bone-heavy avatar is most of the walk.
     private static bool IsAlwaysApproved(Component component) => component is Transform;
 
+    private static bool IsAvatarOrPropSelector(BundledContentHolder.Selector selector)
+        => selector == BundledContentHolder.Selector.Avatar || selector == BundledContentHolder.Selector.Prop;
+
+    // BasisSDK intentionally does not reference the media-player assembly. Resolve the optional
+    // runtime types/fields lazily and cache them so the normal Content Police walk only pays a
+    // Type reference comparison per component. If the media-player assembly is not loaded yet,
+    // leave a policy unresolved so a later content load can retry. True when any policy is usable.
+    private static bool TryGetMediaFieldPolicies()
+    {
+        bool any = false;
+        for (int i = 0; i < mediaFieldPolicies.Length; i++)
+        {
+            MediaFieldPolicy policy = mediaFieldPolicies[i];
+            if (!policy.Resolved)
+            {
+                Type resolvedType = Type.GetType(policy.AssemblyQualifiedTypeName, throwOnError: false);
+                if (resolvedType != null)
+                {
+                    policy.Type = resolvedType;
+                    policy.Resolved = true;
+                    var fields = new List<FieldInfo>(policy.FieldNames.Length);
+                    for (int f = 0; f < policy.FieldNames.Length; f++)
+                    {
+                        FieldInfo field = resolvedType.GetField(policy.FieldNames[f], BindingFlags.Public | BindingFlags.Instance);
+                        if (field != null && field.FieldType == typeof(bool))
+                        {
+                            fields.Add(field);
+                            continue;
+                        }
+
+                        BasisDebug.LogWarning(
+                            $"[ContentPolice] {policy.TypeName} no longer exposes a public bool {policy.FieldNames[f]}; it cannot be cleared on avatar/prop content.",
+                            BasisDebug.LogTag.Event);
+                    }
+
+                    policy.Fields = fields.ToArray();
+                }
+            }
+
+            any |= policy.Valid;
+        }
+
+        return any;
+    }
+
+    private static bool IsMediaPolicyComponent(Component component, out MediaFieldPolicy policy)
+    {
+        if (component != null)
+        {
+            Type type = component.GetType();
+            for (int i = 0; i < mediaFieldPolicies.Length; i++)
+            {
+                policy = mediaFieldPolicies[i];
+                if (policy.Valid && type == policy.Type)
+                {
+                    return true;
+                }
+            }
+        }
+
+        policy = null;
+        return false;
+    }
+
+    private static void ClearMediaFields(GameObject root, BundledContentHolder.Selector selector)
+    {
+        if (!IsAvatarOrPropSelector(selector) || root == null || !TryGetMediaFieldPolicies())
+        {
+            return;
+        }
+
+        for (int i = 0; i < mediaFieldPolicies.Length; i++)
+        {
+            MediaFieldPolicy policy = mediaFieldPolicies[i];
+            if (!policy.Valid)
+            {
+                continue;
+            }
+
+            Component[] mediaComponents = root.GetComponentsInChildren(policy.Type, true);
+            for (int j = 0; j < mediaComponents.Length; j++)
+            {
+                policy.Clear(mediaComponents[j]);
+            }
+        }
+    }
+
     /// <summary>
     /// Creates a copy of a GameObject, removes any unapproved MonoBehaviours, and returns the cleaned copy through instantiation. 
     /// </summary>
@@ -48,10 +178,13 @@ public static class ContentPoliceControl
     /// <param name="Rotation">The rotation to instantiate the cleaned copy.</param>
     /// <param name="Parent">The parent transform for the instantiated copy. Defaults to null.</param>
     /// <returns>A copy of the GameObject with unapproved scripts removed.</returns>
-    public static GameObject ContentControl(GameObject DisabledGameobject, GameObject SearchAndDestroy, ChecksRequired ChecksRequired, Vector3 Position, Quaternion Rotation, bool ModifyScale, Vector3 Scale, BundledContentHolder.Selector Selector, Transform Parent = null,int colliderlayer = -1, List<BasisHeadChop.HeadChopTarget> HarvestedHeadChop = null, BasisContentHarvest harvest = null)
+    public static GameObject ContentControl(GameObject DisabledGameobject, GameObject SearchAndDestroy, ChecksRequired ChecksRequired, Vector3 Position, Quaternion Rotation, bool ModifyScale, Vector3 Scale, BundledContentHolder.Selector Selector, Transform Parent = null,int colliderlayer = -1, List<BasisHeadChop.HeadChopTarget> HarvestedHeadChop = null, BasisContentHarvest harvest = null, GraphicsStateCollection contentGraphicsStates = null, int rendererLayer = -1)
     {
-        ContentControlState state = BeginContentControl(DisabledGameobject, SearchAndDestroy, ChecksRequired, Position, Rotation, ModifyScale, Scale, Selector, Parent, colliderlayer, HarvestedHeadChop, harvest);
-        return FinishContentControl(state);
+        ContentControlState state = BeginContentControl(DisabledGameobject, SearchAndDestroy, ChecksRequired, Position, Rotation, ModifyScale, Scale, Selector, Parent, colliderlayer, HarvestedHeadChop, harvest, contentGraphicsStates, null, rendererLayer);
+        GameObject result = PrepareContentControl(state, out BasisGraphicsStatePrewarm.WarmupRequest warmup);
+        warmup.CompleteAndDispose();
+        ActivateContentControl(state, result);
+        return result;
     }
 
     // Phase one of the content walk: the atomic GameObject.Instantiate (the single largest cost,
@@ -59,7 +192,7 @@ public static class ContentPoliceControl
     // inactive host, so it stays dormant — no Awake/OnEnable/event fires — until FinishContentControl
     // runs the strip/scrub and activates it. That dormancy is what lets the heavy component walk run
     // on a later frame: deferring it is as safe as the original single-frame walk. Main-thread only.
-    public static ContentControlState BeginContentControl(GameObject DisabledGameobject, GameObject SearchAndDestroy, ChecksRequired ChecksRequired, Vector3 Position, Quaternion Rotation, bool ModifyScale, Vector3 Scale, BundledContentHolder.Selector Selector, Transform Parent = null, int colliderlayer = -1, List<BasisHeadChop.HeadChopTarget> HarvestedHeadChop = null, BasisContentHarvest harvest = null)
+    public static ContentControlState BeginContentControl(GameObject DisabledGameobject, GameObject SearchAndDestroy, ChecksRequired ChecksRequired, Vector3 Position, Quaternion Rotation, bool ModifyScale, Vector3 Scale, BundledContentHolder.Selector Selector, Transform Parent = null, int colliderlayer = -1, List<BasisHeadChop.HeadChopTarget> HarvestedHeadChop = null, BasisContentHarvest harvest = null, GraphicsStateCollection contentGraphicsStates = null, Action<IList<Renderer>> rendererPostprocessor = null, int rendererLayer = -1)
     {
         ContentControlState state = default;
         state.Checks = ChecksRequired;
@@ -67,6 +200,9 @@ public static class ContentPoliceControl
         state.Parent = Parent;
         state.ColliderLayer = colliderlayer;
         state.HarvestedHeadChop = HarvestedHeadChop;
+        state.ContentGraphicsStates = contentGraphicsStates;
+        state.RendererPostprocessor = rendererPostprocessor;
+        state.RendererLayer = rendererLayer;
         if (ChecksRequired.UseContentRemoval)
         {
             if (DisabledGameobject == null)
@@ -107,6 +243,15 @@ public static class ContentPoliceControl
             {
                 SearchAndDestroy = GameObject.Instantiate(SearchAndDestroy, Position, Rotation, Parent);
             }
+            // Do not let the first visible frame race the scoped DX12 PSO warm-up. This also keeps
+            // the no-removal path consistent with the inactive-host path used above.
+            SearchAndDestroy.SetActive(false);
+            // Avatar/prop media must not auto-start or reach the local network from authored
+            // data. This path skips the normal component-removal walk, so apply the
+            // content-specific rewrite explicitly immediately after Instantiate; Unity Start
+            // has not run yet.
+            ClearMediaFields(SearchAndDestroy, Selector);
+
             // No content-removal walk happened, so a dedicated Renderer-typed walk is the only
             // way to feed the prewarm here. Cheaper than the full component walk above. Only the
             // renderer bucket is filled; the harvest's other buckets stay null so EnsureHarvest
@@ -119,21 +264,23 @@ public static class ContentPoliceControl
             }
             else
             {
-                rawRenderers = NoRemovalRendererScratch;
+                rawRenderers = new List<Renderer>(64);
             }
             SearchAndDestroy.GetComponentsInChildren(true, rawRenderers);
+            SetRendererLayer(rawRenderers, rendererLayer);
             bool blockShaders = ShaderBlocklistEnabled && BasisShaderFallback.HasBlocklist;
             if (MaterialCorrectionEnabled || blockShaders)
             {
                 BasisShaderFallback.MaterialCorrection(rawRenderers, BundledContentHolder.Instance.UrpShader, MaterialCorrectionEnabled, blockShaders);
             }
-            if (ShaderPrewarmEnabled)
+            rendererPostprocessor?.Invoke(rawRenderers);
+            if (ShaderPrewarmEnabled && !(BasisGraphicsStatePrewarm.Enabled && BasisGraphicsStatePrewarm.BackendBenefits()))
             {
                 BasisShaderPrewarm.Warm(rawRenderers, SearchAndDestroy.name);
             }
-            BasisGraphicsStatePrewarm.WarmResident(SearchAndDestroy.name);
             state.Clone = SearchAndDestroy;
             state.Harvest = harvest;
+            state.RenderersForPrewarm = rawRenderers;
         }
         return state;
     }
@@ -142,7 +289,18 @@ public static class ContentPoliceControl
     // final reparent + SetActive. Every security strip still completes before the clone goes active.
     public static GameObject FinishContentControl(ContentControlState state)
     {
+        GameObject result = PrepareContentControl(state, out BasisGraphicsStatePrewarm.WarmupRequest warmup);
+        warmup.CompleteAndDispose();
+        ActivateContentControl(state, result);
+        return result;
+    }
+
+    /// <summary>Scrubs content and schedules cached PSOs, but deliberately leaves it inactive.</summary>
+    public static GameObject PrepareContentControl(ContentControlState state, out BasisGraphicsStatePrewarm.WarmupRequest warmup)
+    {
         GameObject SearchAndDestroy = state.Clone;
+        warmup = null;
+        IList<Renderer> renderersForVisibility = state.RenderersForPrewarm;
         if (state.RemovalWalkPending)
         {
             // The clone is parked under the inactive host; if the load was torn down during the
@@ -165,6 +323,7 @@ public static class ContentPoliceControl
                 SearchAndDestroy.GetComponentsInChildren(true, components);
                 int count = components.Count;
                 List<Renderer> renderersForPrewarm = harvest.Renderers;
+                renderersForVisibility = renderersForPrewarm;
                 List<SkinnedMeshRenderer> skinnedForHarvest = harvest.SkinnedMeshRenderers;
                 List<BasisAuthoredMotion> authoredForHarvest = harvest.AuthoredMotions;
                 List<BasisComponentKind> kinds = harvest.Kinds;
@@ -174,6 +333,7 @@ public static class ContentPoliceControl
                 // is appended only when the caller passed a non-null collector — that way the
                 // data flows back through the call chain rather than living on BasisAvatar.
                 BasisConstraintConversion.Report constraintReport = default;
+                bool sanitizeMediaFields = IsAvatarOrPropSelector(Selector) && TryGetMediaFieldPolicies();
                 for (int Index = 0; Index < count; Index++)
                 {
                     Component component = components[Index];
@@ -181,6 +341,9 @@ public static class ContentPoliceControl
                     //do this first before we nuke stuff
                     switch (component)
                     {
+                        case Component media when sanitizeMediaFields && IsMediaPolicyComponent(media, out MediaFieldPolicy policy):
+                            policy.Clear(media);
+                            break;
                         case BasisHeadChop headChop:
                             // Authoring-only component: harvest its targets (when a collector
                             // was supplied — local-avatar loads only) and then destroy it so
@@ -305,15 +468,17 @@ public static class ContentPoliceControl
                     // Any component off the approved list is removed, engine built-ins included.
                     if (component != null && !IsAlwaysApproved(component))
                     {
-                        string typeName = component.GetType().FullName;
-                        if (!PoliceCheck.ApprovedTypeNames.Contains(typeName))
+                        Type componentType = component.GetType();
+                        if (!PoliceCheck.IsTypeApproved(componentType))
                         {
-                            BasisDebug.LogErrorUnreported($"Component {typeName} is not approved and will be removed. Request the {Application.productName} team to add it to the approved list, or add it yourself!", BasisDebug.LogTag.System);
-                            GameObject.DestroyImmediate(component);
+                            BasisDebug.LogErrorUnreported($"Component {componentType.FullName} is not approved and will be removed. Request the {Application.productName} team to add it to the approved list, or add it yourself!", BasisDebug.LogTag.System);
+                            UnapprovedRemovalScratch.Add(component);
                             kinds[Index] = BasisComponentKind.Removed;
                         }
                     }
                 }
+                DestroyUnapprovedComponents();
+                SetRendererLayer(renderersForPrewarm, state.RendererLayer);
 
                 bool blockShaders = ShaderBlocklistEnabled && BasisShaderFallback.HasBlocklist;
                 // One line per load, never per component: a busy instance converts hundreds of these
@@ -328,13 +493,15 @@ public static class ContentPoliceControl
                     BasisShaderFallback.MaterialCorrection(renderersForPrewarm, BundledContentHolder.Instance.UrpShader, MaterialCorrectionEnabled, blockShaders);
                 }
 
+                state.RendererPostprocessor?.Invoke(renderersForPrewarm);
+
                 // Compile shader variants for everything we just walked before we set the clone
                 // active, so the first frame it's visible doesn't stall on a hitch.
-                if (ShaderPrewarmEnabled)
+                if (ShaderPrewarmEnabled && !(BasisGraphicsStatePrewarm.Enabled && BasisGraphicsStatePrewarm.BackendBenefits()))
                 {
                     BasisShaderPrewarm.Warm(renderersForPrewarm, SearchAndDestroy.name);
                 }
-                BasisGraphicsStatePrewarm.WarmResident(SearchAndDestroy.name);
+                warmup = BasisGraphicsStatePrewarm.ScheduleResident(renderersForPrewarm, SearchAndDestroy.name, state.ContentGraphicsStates);
 
                 // Persistent UnityEvent listeners are the second attack surface:
                 // a Button.onClick wired in the editor to Application.OpenURL /
@@ -346,24 +513,84 @@ public static class ContentPoliceControl
                     ScrubDangerousPersistentListeners(components, PoliceCheck);
                 }
 
-                // Instantiate the cleaned GameObject copy
+                // Leaving the disabled host would activate the clone here, and on DX12/Vulkan the
+                // caller waits frames for the PSO warm-up before ActivateContentControl, so Start
+                // (Cilbox proxies included) ran before the pre-activation hooks. Stay inactive
+                // until ActivateContentControl, like the no-removal path.
+                SearchAndDestroy.SetActive(false);
                 if (Parent == null)
                 {
                     SearchAndDestroy.transform.parent = null;
-                    SearchAndDestroy.SetActive(true);
                 }
                 else
                 {
                     SearchAndDestroy.transform.parent = Parent;
-                    SearchAndDestroy.SetActive(true);
                 }
             }
         }
+        else if (SearchAndDestroy != null)
+        {
+            warmup = BasisGraphicsStatePrewarm.ScheduleResident(state.RenderersForPrewarm, SearchAndDestroy.name, state.ContentGraphicsStates);
+        }
+        warmup ??= BasisGraphicsStatePrewarm.ScheduleResident(null, SearchAndDestroy != null ? SearchAndDestroy.name : "destroyed content");
         if (state.Harvest != null && SearchAndDestroy != null && SearchAndDestroy.TryGetComponent(out BasisContentBase contentBase))
         {
             contentBase.Harvest = state.Harvest;
         }
+        if (SearchAndDestroy != null && state.Selector == BundledContentHolder.Selector.Avatar &&
+            BasisGraphicsStatePrewarm.Enabled && BasisGraphicsStatePrewarm.BackendBenefits() &&
+            SearchAndDestroy.TryGetComponent(out BasisAvatar avatar))
+        {
+            avatar.BeginLoadVisibilityGate(renderersForVisibility);
+        }
         return SearchAndDestroy;
+    }
+
+    /// <summary>Reveals a fully scrubbed content root atomically after its PSO request completes.</summary>
+    public static void ActivateContentControl(ContentControlState state, GameObject content)
+    {
+        if (content != null)
+        {
+            try
+            {
+                OnBeforeContentActivated?.Invoke(content);
+            }
+            catch (Exception e)
+            {
+                BasisDebug.LogError($"[ContentPolice] Pre-activation hook failed for {content.name}: {e}", BasisDebug.LogTag.Event);
+            }
+            content.SetActive(true);
+        }
+    }
+
+    private static void DestroyUnapprovedComponents()
+    {
+        for (int Index = UnapprovedRemovalScratch.Count - 1; Index >= 0; Index--)
+        {
+            Component component = UnapprovedRemovalScratch[Index];
+            if (component != null)
+            {
+                GameObject.DestroyImmediate(component);
+            }
+        }
+        UnapprovedRemovalScratch.Clear();
+    }
+
+    public static void SetRendererLayer(IList<Renderer> renderers, int layer)
+    {
+        if (layer < 0 || renderers == null)
+        {
+            return;
+        }
+        int count = renderers.Count;
+        for (int Index = 0; Index < count; Index++)
+        {
+            Renderer renderer = renderers[Index];
+            if (renderer != null)
+            {
+                renderer.gameObject.layer = layer;
+            }
+        }
     }
 
     // Carries the parked clone plus the inputs the deferred strip/scrub pass needs, so the loader
@@ -377,28 +604,54 @@ public static class ContentPoliceControl
         public BundledContentHolder.Selector Selector;
         public Transform Parent;
         public int ColliderLayer;
+        public int RendererLayer;
         public List<BasisHeadChop.HeadChopTarget> HarvestedHeadChop;
         public BasisContentHarvest Harvest;
+        public List<Renderer> RenderersForPrewarm;
+        public GraphicsStateCollection ContentGraphicsStates;
+        public Action<IList<Renderer>> RendererPostprocessor;
     }
     /// <summary>
     /// Scrubs a scene by removing any unapproved MonoBehaviours and applying optional safety checks.
     /// </summary>
-    public static void ContentControl(ChecksRequired checks, BundledContentHolder.Selector selector, Scene targetScene, bool includeInactive = true)
+    public static BasisGraphicsStatePrewarm.WarmupRequest ContentControl(
+        ChecksRequired checks,
+        BundledContentHolder.Selector selector,
+        Scene targetScene,
+        bool includeInactive = true,
+        GraphicsStateCollection contentGraphicsStates = null,
+        Action<IList<Renderer>> rendererPostprocessor = null)
     {
         if (!checks.UseContentRemoval)
         {
-            return;
+            return BasisGraphicsStatePrewarm.ScheduleResident(null, targetScene.name);
         }
-
-        if (!BundledContentHolder.Instance.GetSelector(selector, out ContentPoliceSelector policeCheck))
+        List<Renderer> renderersForPrewarm = new List<Renderer>();
+        if (!ScrubScene(checks, selector, targetScene, includeInactive, rendererPostprocessor, renderersForPrewarm))
+        {
+            return BasisGraphicsStatePrewarm.ScheduleResident(null, targetScene.name);
+        }
+        return ScheduleScenePrewarm(renderersForPrewarm, targetScene, contentGraphicsStates);
+    }
+    public static BasisGraphicsStatePrewarm.WarmupRequest ScheduleScenePrewarm(List<Renderer> renderersForPrewarm, Scene targetScene, GraphicsStateCollection contentGraphicsStates)
+    {
+        if (ShaderPrewarmEnabled && !(BasisGraphicsStatePrewarm.Enabled && BasisGraphicsStatePrewarm.BackendBenefits()))
+        {
+            BasisShaderPrewarm.Warm(renderersForPrewarm, targetScene.name);
+        }
+        return BasisGraphicsStatePrewarm.ScheduleResident(renderersForPrewarm, targetScene.name, contentGraphicsStates);
+    }
+    public static bool ScrubScene(ChecksRequired checks, BundledContentHolder.Selector selector, Scene targetScene, bool includeInactive, Action<IList<Renderer>> rendererPostprocessor, List<Renderer> renderersForPrewarm)
+    {
+        if (BundledContentHolder.Instance == null || !BundledContentHolder.Instance.GetSelector(selector, out ContentPoliceSelector policeCheck) || policeCheck == null)
         {
             BasisDebug.LogError("Can't find Police check for " + selector, BasisDebug.LogTag.Event);
-            return;
+            return false;
         }
         if (!targetScene.IsValid() || !targetScene.isLoaded)
         {
             BasisDebug.LogError("Target scene is not valid or not loaded.");
-            return;
+            return false;
         }
 
         List<GameObject> roots = new List<GameObject>();
@@ -406,9 +659,10 @@ public static class ContentPoliceControl
         // Renderers harvested across all roots during the same walk that strips dangerous
         // components, so shader prewarm runs without paying for a second walk. Both scratch
         // lists are reused across roots so the scrub allocates only these once.
-        List<Renderer> renderersForPrewarm = new List<Renderer>();
+        renderersForPrewarm ??= new List<Renderer>();
         List<Component> components = new List<Component>();
         BasisConstraintConversion.Report constraintReport = default;
+        bool sanitizeMediaFields = IsAvatarOrPropSelector(selector) && TryGetMediaFieldPolicies();
         for (int RootIndex = 0; RootIndex < roots.Count; RootIndex++)
         {
             roots[RootIndex].transform.GetComponentsInChildren(includeInactive, components);
@@ -419,6 +673,9 @@ public static class ContentPoliceControl
                 //do this first before we nuke stuff
                 switch (component)
                 {
+                    case Component media when sanitizeMediaFields && IsMediaPolicyComponent(media, out MediaFieldPolicy policy):
+                        policy.Clear(media);
+                        break;
                     case Animator animator:
                         // See the Animator case in the GameObject overload for the
                         // full threat-model comment. AnimationEvents fire via
@@ -483,10 +740,11 @@ public static class ContentPoliceControl
                     if (!policeCheck.ApprovedTypeNames.Contains(typeName))
                     {
                         BasisDebug.LogErrorUnreported($"Component {typeName} is not approved and will be removed. Request the {Application.productName} team to add it to the approved list, or add it yourself!");
-                        GameObject.DestroyImmediate(component);
+                        UnapprovedRemovalScratch.Add(component);
                     }
                 }
             }
+            DestroyUnapprovedComponents();
 
             if (checks.ScrubPersistentUnityEvents)
             {
@@ -510,12 +768,11 @@ public static class ContentPoliceControl
             BasisShaderFallback.MaterialCorrection(renderersForPrewarm, BundledContentHolder.Instance.UrpShader, MaterialCorrectionEnabled, blockShaders);
         }
 
-        // Warm shaders for every renderer we just collected. One call per scene scrub.
-        if (ShaderPrewarmEnabled)
-        {
-            BasisShaderPrewarm.Warm(renderersForPrewarm, targetScene.name);
-        }
-        BasisGraphicsStatePrewarm.WarmResident(targetScene.name);
+        // The component scrub already owns the authoritative renderer list, including renderer
+        // subclasses and objects that are replaced while the scene is sanitized. Let callers run
+        // material migrations on that exact list before shader variants are selected and warmed.
+        rendererPostprocessor?.Invoke(renderersForPrewarm);
+        return true;
     }
 
     // ------------------------------------------------------------------
@@ -952,7 +1209,7 @@ public static class ContentPoliceControl
     // asset is mutated.
     // ------------------------------------------------------------------
 
-    private static readonly AnimationEvent[] EmptyAnimationEvents = new AnimationEvent[0];
+    [NoAutoStaticsCleanup] private static readonly AnimationEvent[] EmptyAnimationEvents = new AnimationEvent[0];
 
     private static void StripEventsFromRuntimeController(RuntimeAnimatorController controller)
     {
@@ -1005,6 +1262,7 @@ public static class ContentPoliceControl
     // .NET Standard 2.0 has no ReferenceEqualityComparer; supply one so the
     // visited set uses identity, not UnityEngine.Object.Equals (which is
     // value-equal across destroyed objects).
+    [NoAutoStaticsCleanup]
     private sealed class ReferenceEqualityComparerLocal : IEqualityComparer<object>
     {
         public static readonly ReferenceEqualityComparerLocal Instance = new ReferenceEqualityComparerLocal();

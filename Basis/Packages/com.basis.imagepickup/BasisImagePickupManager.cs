@@ -1,4 +1,6 @@
+﻿using Unity.Scripting.LifecycleManagement;
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -11,9 +13,9 @@ using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Drivers;
 using Basis.Scripts.Networking;
 using Basis.Scripts.Networking.NetworkedAvatar;
+using Unity.Burst;
 using Unity.Collections;
 using Unity.Jobs;
-using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -21,9 +23,10 @@ namespace Basis.ImagePickup
 {
     /// <summary>
     /// Per-client image pickup service. It shares a deterministic network identity across all clients, so any
-    /// client can message the others. The server (or the P2P link) relays the bytes and never stores them: an
-    /// image exists only while its spawner is connected, and a late joiner is served by the owner re-sending.
-    /// Anyone may delete any image for everyone.
+    /// client can message the others. A sharer sends the picture only to the players it judges close enough;
+    /// the server keeps a copy and offers it to everyone else, who measure the distance themselves and ask for
+    /// it once they are near enough to want it. An image exists only while its spawner is connected, and
+    /// anyone may delete any image for everyone.
     ///
     /// The animation scheduler lives here too. It advances image-pickup animations only while their front face
     /// is visible to a gameplay camera: a per-frame CPU facing/frustum broad phase rejects cards before depth,
@@ -34,14 +37,21 @@ namespace Basis.ImagePickup
     /// Image transfer work runs on the update tick; animation scheduling runs on the late-update tick, after
     /// camera and transform writes have settled and before the render.
     /// </summary>
-    public static class BasisImagePickupManager
+    [AutoStaticsCleanup]
+    public static partial class BasisImagePickupManager
     {
         private const string FixedNetworkIdentifier = "BasisImagePickupManager";
         private const int MaxIgnoredOwnerNameBytes = 1024;
+
+        /// <summary>
+        /// Stands in for "no player" where an owner id is required but none exists. Cannot be 0:
+        /// peer ids are handed out from zero up, so 0 is the net id of the first player to join.
+        /// </summary>
+        private const ushort UnownedPlayerId = ushort.MaxValue;
         private const BasisDebug.LogTag LogTag = BasisDebug.LogTag.Pickups;
         private const BasisDebug.LogTag RenderLogTag = BasisDebug.LogTag.Rendering;
         internal const int MaxOwnerNameUtf8Bytes = 256;
-        private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+        [NoAutoStaticsCleanup] private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
         private const byte OpSpawn = 1;
         private const byte OpChunk = 2;
@@ -51,9 +61,47 @@ namespace Basis.ImagePickup
         private const byte OpAnimationSpawn = 6;
         private const byte OpAnimationChunk = 7;
 
+        /// <summary>
+        /// Server → owner only: whether the server is holding this image in its own buffer and will
+        /// serve it to arrivals. Never sent by a client. See <see cref="HandleServerCacheState"/>.
+        /// </summary>
+        private const byte OpServerCacheState = 8;
+
+        /// <summary>
+        /// Server offering an image it holds: the sharer's own spawn header, opcode swapped. It tells
+        /// us the picture exists and where it is standing, and nothing else moves until we ask.
+        /// </summary>
+        private const byte OpServerCacheOffer = 9;
+
+        /// <summary>
+        /// Us asking the server for an offered image. Addressed to ourselves so the relay observes it
+        /// on the way past and delivers it to nobody; the server is the only intended reader.
+        /// </summary>
+        private const byte OpServerCacheRequest = 10;
+
+        /// <summary>
+        /// Server to everyone left in the room: "this player left and that one owns their images now".
+        /// Sent only while <see cref="BasisNetworkModeration.GlobalKeepSharedMediaOnLeave"/> is on, and
+        /// trusted only under our own player id, like the cache notices.
+        /// </summary>
+        private const byte OpServerHandover = 11;
+
+        /// <summary>
+        /// How long a kept image waits for the server to name its new owner before it is removed after
+        /// all. The notice normally lands within a round trip of the leave.
+        /// </summary>
+        private const float OrphanGraceSeconds = 30f;
+
+        /// <summary>
+        /// Us telling the server our Media Persistence choice: [op][16 unused][byte enabled], addressed
+        /// to ourselves like a cache request so nobody else receives it.
+        /// </summary>
+        private const byte OpPersistence = 12;
+
         // Values 0 and 1 were used by pre-release animation transport experiments and remain
         // reserved so stale clients cannot misinterpret the production V2 native-LZ4 payload.
-        private const byte AnimationFormatNativeLz4 = 2;
+        private const byte AnimationFormatNativeLz4 = BasisNativeAnimationPayload.FormatNativeLz4;
+        private const byte AnimationFormatGif = BasisNativeAnimationPayload.FormatGif;
 
         /// <summary>Opcode, image id, chunk index, and chunk length — see <see cref="EncodeChunk"/>.</summary>
         private const int ImageChunkHeaderBytes = 1 + BasisGuid128.SerializedSize + sizeof(int) * 2;
@@ -63,12 +111,6 @@ namespace Basis.ImagePickup
         private const int RaycastHitBufferSize = 16;
         private const int MaximumCpuFacingCameraBits = 64;
 
-        private static readonly ProfilerMarker ScheduleMarker = new("Basis.ImagePickup.AnimatedImage.Schedule");
-        private static readonly ProfilerMarker GpuCommandsMarker = new("Basis.ImagePickup.AnimatedImage.GpuCommands");
-        private static readonly ProfilerMarker JobFlushMarker = new("Basis.ImagePickup.AnimatedImage.JobFlush");
-        private static readonly ProfilerMarker CpuFrontFacingMarker = new(
-            "Basis.ImagePickup.AnimatedImage.CpuFrontFacing"
-        );
 
         public static bool HasNetworkID;
         public static ushort NetworkID;
@@ -88,6 +130,46 @@ namespace Basis.ImagePickup
             public string OwnerName;
             public BasisNativeAnimationPayload AnimationPayload;
             public long PlaybackEpochUtcTicks;
+            /// <summary>The departed sharer's name when this image was taken over rather than shared by us.</summary>
+            public string AdoptedFrom;
+            public readonly HashSet<ushort> SentRecipients = new();
+            public readonly HashSet<ushort> AnimationRecipients = new();
+        }
+
+        /// <summary>
+        /// Distances for every outstanding offer at once. Scheduled early in the tick and collected at
+        /// the end, so it runs underneath the transfer and animation work rather than in front of it.
+        /// </summary>
+        [BurstCompile]
+        private struct OfferRangeJob : IJobParallelFor
+        {
+            [ReadOnly]
+            public NativeArray<Vector3> Positions;
+
+            public Vector3 Viewer;
+            public float RangeSquared;
+
+            [WriteOnly]
+            public NativeArray<byte> InRange;
+
+            public void Execute(int index)
+            {
+                if (RangeSquared <= 0f)
+                {
+                    InRange[index] = 1;
+                    return;
+                }
+                Vector3 delta = Positions[index] - Viewer;
+                float distanceSquared = (delta.x * delta.x) + (delta.y * delta.y) + (delta.z * delta.z);
+                InRange[index] = distanceSquared <= RangeSquared ? (byte)1 : (byte)0;
+            }
+        }
+
+        /// <summary>One player's replication anchor, sampled once per range pass.</summary>
+        internal struct ReplicationCandidate
+        {
+            public ushort PlayerId;
+            public Vector3 Position;
         }
 
         private sealed class InboundTransfer
@@ -159,6 +241,7 @@ namespace Basis.ImagePickup
         {
             public ushort Sender;
             public Guid Id;
+            public byte Format;
             public NativeArray<byte> Buffer;
             public long ReservedBytes;
             public NativeArray<byte> Received;
@@ -172,6 +255,13 @@ namespace Basis.ImagePickup
         private sealed class QueuedFileSpawn
         {
             public string Path;
+            /// <summary>
+            /// Image data for a spawn that never had a file — a clipboard paste. Null for a dropped
+            /// file, which is what <see cref="Path"/> being set means.
+            /// </summary>
+            public byte[] Data;
+            /// <summary>What rejection popups name this import; the path for a file, a description otherwise.</summary>
+            public string Label;
             public Vector3 Position;
             public Quaternion Rotation;
         }
@@ -179,6 +269,9 @@ namespace Basis.ImagePickup
         private sealed class PendingGifSpawn
         {
             public string Path;
+            /// <summary>GIF data for a pasted animation; null when <see cref="Path"/> supplies it.</summary>
+            public byte[] Data;
+            public string Label;
             public Vector3 Position;
             public Quaternion Rotation;
             public BasisGifDecodeJobRequest Job;
@@ -207,7 +300,7 @@ namespace Basis.ImagePickup
             public int PayloadBytes;
             public int DecodedBytes;
             public long PlaybackEpochUtcTicks;
-            public BasisBurstAnimationDecodeRequest Job;
+            public IBasisAnimationDecodeRequest Job;
         }
 
         private sealed class OutboundImageTransfer
@@ -264,14 +357,66 @@ namespace Basis.ImagePickup
         private static readonly HashSet<Guid> _animationAttempted = new();
         private static long _reservedInboundTransferBytes;
         private static bool _gifDecodePausedForMemory;
+        private static bool _gifLockNoticeShown;
+        private static bool _gifsBlocked;
         private static bool _backPanelsVisible;
         private static bool _backPanelSyncPending;
         private static bool _destroying;
         private static readonly Dictionary<ushort, SpawnRateLimitState> _spawnRateBySender = new();
         private static readonly List<Guid> _scratchIds = new();
+        private static readonly List<ushort> _scratchRecipientIds = new(256);
+        private static readonly List<ReplicationCandidate> _scratchCandidates = new(256);
+
+        /// <summary>
+        /// Images the server has told us it holds but which we have not asked for yet, and where each
+        /// one is standing. The distance decision is ours alone: the server never learns where anybody
+        /// is, and an offer costs a spawn header rather than a picture.
+        /// </summary>
+        private static readonly Dictionary<Guid, Vector3> _pendingOffers = new();
+
+        private static readonly ushort[] _selfRecipient = new ushort[1];
+        private static Guid[] _offerRangeIds = Array.Empty<Guid>();
+        [NoAutoStaticsCleanup] private static NativeArray<Vector3> _offerRangePositions;
+        [NoAutoStaticsCleanup] private static NativeArray<byte> _offerRangeResults;
+        private static JobHandle _offerRangeHandle;
+        private static int _offerRangeCount;
+        private static bool _offerRangeScheduled;
+        private static float _nextOfferRangeCheckTime;
+
+        /// <summary>
+        /// Images of ours the server is holding in its own buffer and offers to arrivals itself, who
+        /// then apply their own range test and ask for what they want. It tells us the moment it stops
+        /// holding one and we resume providing from the next pass.
+        /// </summary>
+        private static readonly HashSet<Guid> _serverHeldImages = new();
+
+        private struct OrphanedImage
+        {
+            public ushort Leaver;
+            public float Deadline;
+        }
+
+        /// <summary>Images kept after their owner left, waiting for the server's handover notice.</summary>
+        private static readonly Dictionary<Guid, OrphanedImage> _orphanedImages = new();
         private static bool _initialized;
-        private static int _broadcastDirectRecipients;
-        private static int _broadcastRelayRecipients;
+
+        /// <summary>
+        /// Bumped every time this client leaves an instance. The network id resolve is asynchronous, so a
+        /// reply still in flight when the connection went away would otherwise arm the next server with the
+        /// previous server's id; the resolve captures this and drops its answer if it moved.
+        /// <see cref="_identityResolveGeneration"/> doubles as the in-flight token, so several joins arriving
+        /// before the first answer do not each start their own resolve.
+        /// </summary>
+        private static int _connectionGeneration;
+        private static int _identityResolveGeneration = -1;
+        private static float _nextRecipientRangeRefreshTime;
+
+        /// <summary>
+        /// Last replication range we reported, so a server that never advertised one - the single most
+        /// common reason the range appears not to work at all - says so once rather than every frame.
+        /// NaN means nothing has been reported yet, so the first real read always prints.
+        /// </summary>
+        private static float _lastReportedRangeMeters = float.NaN;
 
         private static readonly List<BasisAnimatedImagePlayer> _players = new(64);
         private static readonly List<BasisAnimatedImagePlayer> _pendingRemoval = new(8);
@@ -284,10 +429,11 @@ namespace Basis.ImagePickup
         private static readonly List<Vector3> _visibilityCameraPositions = new(8);
         private static readonly List<Vector3> _visibilityCameraForwards = new(8);
         private static readonly List<bool> _visibilityCameraOrthographic = new(8);
+        private static readonly List<int> _visibilityCameraCullingMasks = new(8);
         private static readonly List<Camera> _registeredCameraScratch = new(8);
         private static readonly List<Plane[]> _visibilityFrustums = new(8);
-        private static readonly RaycastHit[] _raycastHits = new RaycastHit[RaycastHitBufferSize];
-        private static CommandBuffer _commands;
+        [NoAutoStaticsCleanup] private static readonly RaycastHit[] _raycastHits = new RaycastHit[RaycastHitBufferSize];
+        [NoAutoStaticsCleanup] private static CommandBuffer _commands;
         private static Material _compositorMaterial;
         private static BasisAnimatedImagePlayer _compositorPriorityCandidate;
         private static int _localVisibilityCameraIndex = -1;
@@ -309,11 +455,15 @@ namespace Basis.ImagePickup
 
             BasisImagePickupLinkProbe.Reset();
             BasisImagePickupBandwidth.Reset();
+            _nextRecipientRangeRefreshTime = 0f;
+            _nextOfferRangeCheckTime = 0f;
+            _lastReportedRangeMeters = float.NaN;
             EnsureSchedulerResources();
             BasisEventDriver.OnUpdate += SimulateUpdate;
             BasisNetworkPlayer.OnLocalPlayerJoined += HandleLocalPlayerJoined;
             BasisNetworkPlayer.OnPlayerJoined += OnPlayerJoined;
             BasisNetworkPlayer.OnPlayerLeft += OnPlayerLeft;
+            BasisMediaPersistence.Enabled.OnChanged += OnMediaPersistenceChanged;
             Application.quitting += Shutdown;
 
             if (BasisNetworkConnection.LocalPlayerIsConnected)
@@ -338,12 +488,10 @@ namespace Basis.ImagePickup
             BasisNetworkPlayer.OnLocalPlayerJoined -= HandleLocalPlayerJoined;
             BasisNetworkPlayer.OnPlayerJoined -= OnPlayerJoined;
             BasisNetworkPlayer.OnPlayerLeft -= OnPlayerLeft;
+            BasisMediaPersistence.Enabled.OnChanged -= OnMediaPersistenceChanged;
             Application.quitting -= Shutdown;
 
-            if (HasNetworkID)
-                BasisNetworkGenericMessages.UnregisterDirectHandler(NetworkID);
-            HasNetworkID = false;
-            NetworkID = 0;
+            ReleaseNetworkIdentity();
 
             _scratchIds.Clear();
             foreach (Guid id in _images.Keys)
@@ -404,6 +552,12 @@ namespace Basis.ImagePickup
                 owned.AnimationPayload?.Dispose();
             }
             _owned.Clear();
+            _serverHeldImages.Clear();
+            ReleaseOfferRangeResources();
+            _pendingOffers.Clear();
+            _orphanedImages.Clear();
+            _nextOfferRangeCheckTime = 0f;
+            _lastReportedRangeMeters = float.NaN;
             foreach (BasisNativeAnimationPayload payload in _remoteAnimationPayloads.Values)
                 payload?.Dispose();
             _remoteAnimationPayloads.Clear();
@@ -411,8 +565,9 @@ namespace Basis.ImagePickup
             _spawnRateBySender.Clear();
             _reservedInboundTransferBytes = 0;
             _gifDecodePausedForMemory = false;
-            _broadcastDirectRecipients = 0;
-            _broadcastRelayRecipients = 0;
+            _gifLockNoticeShown = false;
+            _gifsBlocked = false;
+            _nextRecipientRangeRefreshTime = 0f;
             BasisImagePickupLinkProbe.Reset();
             BasisImagePickupBandwidth.Reset();
             BasisImagePickupProgressGizmos.Shutdown();
@@ -428,14 +583,19 @@ namespace Basis.ImagePickup
                 BasisDebug.LogError("Image pickup manager cannot start; the local player is not connected.", LogTag);
                 return;
             }
-            if (HasNetworkID)
+            int generation = _connectionGeneration;
+            if (HasNetworkID || _identityResolveGeneration == generation)
                 return;
+            _identityResolveGeneration = generation;
 
             BasisIdResolutionResult resolution = await BasisNetworkIdResolver.ResolveAsync(FixedNetworkIdentifier);
-            if (!_initialized || HasNetworkID)
+            // The id belongs to whichever connection answered. If that connection is gone the answer is the
+            // previous server's index, and arming with it leaves us listening on nothing.
+            if (!_initialized || HasNetworkID || generation != _connectionGeneration)
                 return;
             if (!resolution.Success)
             {
+                _identityResolveGeneration = -1;
                 BasisDebug.LogError(
                     $"Image pickup manager could not resolve the network identifier '{FixedNetworkIdentifier}'.",
                     LogTag
@@ -446,11 +606,13 @@ namespace Basis.ImagePickup
             NetworkID = resolution.Id;
             HasNetworkID = true;
             BasisNetworkGenericMessages.RegisterDirectHandler(NetworkID, OnDirectNetworkMessage);
-            // BasisNetworkLifeCycle nulls the whole delegate on teardown, so re-arm per join rather than
-            // once in Initialize — the same pattern BasisServerProvidedItems uses.
+            // Armed per join rather than once in Initialize so the leave handler only exists while there is a
+            // connection to leave — the same pattern BasisServerProvidedItems uses. The -= keeps that idempotent.
             BasisNetworkPlayer.OnLocalPlayerLeft -= HandleLocalPlayerLeft;
             BasisNetworkPlayer.OnLocalPlayerLeft += HandleLocalPlayerLeft;
             BasisDebug.Log($"Image pickup manager ready (network id {NetworkID}).", LogTag);
+            if (BasisMediaPersistence.Enabled.RawValue)
+                SendPersistence(true);
         }
 
         /// <summary>
@@ -460,6 +622,9 @@ namespace Basis.ImagePickup
         /// </summary>
         private static void HandleLocalPlayerLeft(BasisNetworkPlayer networkPlayer, BasisLocalPlayer localPlayer)
         {
+            // Ahead of the early out below, because the identity has to go even when there is nothing to clear.
+            ReleaseNetworkIdentity();
+
             int trackedImageCount = _images.Count;
             if (trackedImageCount == 0 && _inbound.Count == 0 && _inboundAnimations.Count == 0)
                 return;
@@ -491,6 +656,8 @@ namespace Basis.ImagePickup
             while (_outboundAnimations.Count > 0)
                 DisposeOutboundAnimationTransfer(_outboundAnimations.Dequeue());
             _spawnRateBySender.Clear();
+            _pendingOffers.Clear();
+            _orphanedImages.Clear();
             BasisImagePickupProgressGizmos.Shutdown();
             BasisImagePickupLinkProbe.Reset();
             BasisImagePickupBandwidth.Reset();
@@ -499,6 +666,56 @@ namespace Basis.ImagePickup
                 $"Image pickup manager cleared {trackedImageCount:N0} shared image(s) on leaving the instance.",
                 LogTag
             );
+        }
+
+        /// <summary>
+        /// Drops the network id and its handler registration, and opens a new connection generation.
+        ///
+        /// The id is per server, not per client: the server hands ids out from a counter that starts at zero on
+        /// an empty instance, so <see cref="FixedNetworkIdentifier"/> is a different ushort on every server a
+        /// client visits. Keeping the previous server's id past a disconnect left the manager armed on an index
+        /// the new server uses for something else, or for nothing, so every image message the new server
+        /// delivered found no handler and sat in the deferred queue forever - images already in the instance
+        /// never appeared, and ours never left.
+        /// </summary>
+        /// <summary>
+        /// Confirms the id we hold was issued by the connection we are actually on, and resolves a new one if
+        /// it was not.
+        ///
+        /// <see cref="HandleLocalPlayerLeft"/> is the ordinary place the id is released, but the teardown only
+        /// raises that event while it can still find the local player, so a connection that died hard leaves us
+        /// armed on the last server's index with nothing to say so. <c>BasisNetworkIdResolver.KnownIdMap</c> is
+        /// emptied on every teardown and refilled by the server on join, so an id it does not confirm is one
+        /// from a room we have already left.
+        /// </summary>
+        private static void EnsureNetworkIdentity()
+        {
+            if (!BasisNetworkConnection.LocalPlayerIsConnected)
+                return;
+
+            if (HasNetworkID)
+            {
+                if (BasisNetworkIdResolver.KnownIdMap.TryGetValue(FixedNetworkIdentifier, out ushort issued)
+                    && issued == NetworkID)
+                {
+                    return;
+                }
+                ReleaseNetworkIdentity();
+            }
+
+            HandleLocalPlayerJoined(null, null);
+        }
+
+        private static void ReleaseNetworkIdentity()
+        {
+            _connectionGeneration++;
+            _identityResolveGeneration = -1;
+            if (HasNetworkID)
+                BasisNetworkGenericMessages.UnregisterDirectHandler(NetworkID);
+            HasNetworkID = false;
+            NetworkID = 0;
+            // Whether the next server holds any of our images is its own answer to give.
+            _serverHeldImages.Clear();
         }
 
         /// <summary>
@@ -542,6 +759,82 @@ namespace Basis.ImagePickup
 
             GetSpawnPose(out Vector3 position, out Quaternion rotation);
             return SpawnFromFileAtPose(path, position, rotation);
+        }
+
+        /// <summary>
+        /// Spawns an image supplied as data rather than as a file — what a clipboard paste produces,
+        /// where the picture exists only in memory and no path can be handed around. From the import
+        /// queue onward it is treated exactly like a dropped file: same pacing, same caps, same
+        /// sanitized PNG on the wire, and the same animated path for a GIF.
+        /// </summary>
+        /// <param name="label">What rejection popups should call this image.</param>
+        public static bool SpawnFromImageData(byte[] data, string label)
+        {
+            if (data == null || data.Length == 0)
+                return false;
+            if (!CanStartLocalSpawn(label))
+                return false;
+
+            int currentCount = GetLocalReservedImageCount();
+            if (currentCount >= BasisImagePickupSettings.MaxConcurrentImagesPerSender)
+            {
+                BasisImagePickupRejectionPopup.ShowImageLimit(currentCount, 1);
+                BasisDebug.LogWarning(
+                    $"Image pickup rejected: local image limit of "
+                        + $"{BasisImagePickupSettings.MaxConcurrentImagesPerSender} reached.",
+                    LogTag
+                );
+                return false;
+            }
+
+            GetSpawnPose(out Vector3 position, out Quaternion rotation);
+            _queuedFileSpawns.Enqueue(
+                new QueuedFileSpawn
+                {
+                    Data = data,
+                    Label = label,
+                    Position = position,
+                    Rotation = rotation,
+                }
+            );
+            return true;
+        }
+
+        /// <summary>
+        /// Spawns an image supplied as unpacked pixels, which is what a clipboard bitmap becomes once
+        /// its header has been read. Immediate rather than queued: the caller has already paid the
+        /// unpacking cost, and re-encoding straight away is what makes this a normal shared image with
+        /// a sanitized PNG behind it, exactly like every other source.
+        /// </summary>
+        /// <param name="rgba">Top-down RGBA32, four bytes per pixel.</param>
+        public static bool SpawnFromRgba32(byte[] rgba, int width, int height, string label)
+        {
+            if (rgba == null || rgba.Length == 0)
+                return false;
+            if (!CanStartLocalSpawn(label))
+                return false;
+
+            int currentCount = GetLocalReservedImageCount();
+            if (currentCount >= BasisImagePickupSettings.MaxConcurrentImagesPerSender)
+            {
+                BasisImagePickupRejectionPopup.ShowImageLimit(currentCount, 1);
+                BasisDebug.LogWarning(
+                    $"Image pickup rejected: local image limit of "
+                        + $"{BasisImagePickupSettings.MaxConcurrentImagesPerSender} reached.",
+                    LogTag
+                );
+                return false;
+            }
+
+            GetSpawnPose(out Vector3 position, out Quaternion rotation);
+            return SpawnValidatedFile(
+                label,
+                BasisImageSecurity.ValidateRgba32(rgba, width, height),
+                position,
+                rotation,
+                Guid.NewGuid(),
+                null
+            );
         }
 
         /// <summary>
@@ -639,7 +932,7 @@ namespace Basis.ImagePickup
             return available <= 0 ? 0 : (int)Math.Min(int.MaxValue, available);
         }
 
-        private static bool CanStartLocalSpawn(string path)
+        private static bool CanStartLocalSpawn(string label)
         {
             if (!BasisNetworkModeration.GlobalImagesLocked || BasisNetworkModeration.LocalPlayerHasGlobalLockBypass())
             {
@@ -647,7 +940,7 @@ namespace Basis.ImagePickup
             }
 
             string reason = BasisLocalization.Get("imagePickup.popup.reason.adminLocked");
-            BasisImagePickupRejectionPopup.Show(path, reason);
+            BasisImagePickupRejectionPopup.Show(label, reason);
             BasisDebug.LogWarning($"Image pickup rejected: {reason}", LogTag);
             return false;
         }
@@ -662,6 +955,7 @@ namespace Basis.ImagePickup
                 new QueuedFileSpawn
                 {
                     Path = path,
+                    Label = path,
                     Position = position,
                     Rotation = rotation,
                 }
@@ -691,9 +985,9 @@ namespace Basis.ImagePickup
                 string lockedReason = BasisLocalization.Get(
                     "imagePickup.popup.reason.adminLockedDuringDecode"
                 );
-                string firstPath = _queuedFileSpawns.Peek().Path;
+                string firstLabel = _queuedFileSpawns.Peek().Label;
                 _queuedFileSpawns.Clear();
-                BasisImagePickupRejectionPopup.Show(firstPath, lockedReason);
+                BasisImagePickupRejectionPopup.Show(firstLabel, lockedReason);
                 BasisDebug.LogWarning($"Image pickup rejected: {lockedReason}", LogTag);
                 return;
             }
@@ -704,21 +998,53 @@ namespace Basis.ImagePickup
                 QueuedFileSpawn queued = _queuedFileSpawns.Dequeue();
                 budget--;
 
-                if (BasisAnimatedImageJobs.IsGifPath(queued.Path))
+                // Pasted data carries no name, so what it is has to come from the bytes themselves.
+                bool animated = queued.Data != null
+                    ? BasisImageSecurity.IsGifData(queued.Data)
+                    : BasisAnimatedImageJobs.IsGifPath(queued.Path);
+                if (animated)
                 {
-                    QueueGifSpawn(queued.Path, queued.Position, queued.Rotation);
+                    QueueGifSpawn(queued, queued.Position, queued.Rotation);
                     continue;
                 }
 
-                SpawnValidatedFile(
-                    queued.Path,
-                    BasisImageSecurity.ValidateFile(queued.Path),
-                    queued.Position,
-                    queued.Rotation,
-                    Guid.NewGuid(),
-                    null
-                );
+                SpawnValidatedFileAsync(queued);
             }
+        }
+
+        /// <summary>
+        /// Runs one queued static-image import through the async validation pipeline — decode on
+        /// the main thread, downscale/re-encode/alpha scan on a worker — then spawns the card.
+        /// The admin lock is re-checked when the result lands, the same window the GIF path guards.
+        /// </summary>
+        private static async void SpawnValidatedFileAsync(QueuedFileSpawn queued)
+        {
+            BasisImageValidationResult result = queued.Data != null
+                ? await BasisImageSecurity.ValidateSourceBytesAsync(queued.Data)
+                : await BasisImageSecurity.ValidateFileAsync(queued.Path);
+
+            if (
+                BasisNetworkModeration.GlobalImagesLocked
+                && !BasisNetworkModeration.LocalPlayerHasGlobalLockBypass()
+            )
+            {
+                DisposeRejectedValidationResult(ref result);
+                string lockedReason = BasisLocalization.Get(
+                    "imagePickup.popup.reason.adminLockedDuringDecode"
+                );
+                BasisImagePickupRejectionPopup.Show(queued.Label, lockedReason);
+                BasisDebug.LogWarning($"Image pickup rejected: {lockedReason}", LogTag);
+                return;
+            }
+
+            SpawnValidatedFile(
+                queued.Label,
+                result,
+                queued.Position,
+                queued.Rotation,
+                Guid.NewGuid(),
+                null
+            );
         }
 
         /// <summary>
@@ -727,21 +1053,28 @@ namespace Basis.ImagePickup
         /// gives the decoder's exact poster size, so the placeholder already has the GIF's true aspect and the
         /// card never resizes when <see cref="ProcessCompletedGifSpawns"/> swaps the poster in.
         /// </summary>
-        private static bool QueueGifSpawn(string path, Vector3 position, Quaternion rotation)
+        private static bool QueueGifSpawn(QueuedFileSpawn queued, Vector3 position, Quaternion rotation)
         {
-            if (
-                !BasisImageSecurity.TryReadGifFileDimensions(
-                    path,
-                    out int width,
-                    out int height,
-                    out string headerError
-                )
-                || !BasisImageSecurity.AnimationDimensionsWithinCaps(width, height, out headerError)
-            )
+            // Pasted data is already in hand, so its logical screen descriptor is read straight out of
+            // it; a dropped file reads only the first ten bytes off disk for the same answer.
+            int width;
+            int height;
+            string headerError;
+            bool headerOk = queued.Data != null
+                ? BasisGifDecoder.TryReadDimensions(queued.Data, out width, out height, out headerError)
+                : BasisImageSecurity.TryReadGifFileDimensions(queued.Path, out width, out height, out headerError);
+
+            if (!headerOk || !BasisImageSecurity.AnimationDimensionsWithinCaps(width, height, out headerError))
             {
-                BasisImagePickupRejectionPopup.Show(path, headerError);
+                BasisImagePickupRejectionPopup.Show(queued.Label, headerError);
                 BasisDebug.LogWarning($"Image pickup rejected: {headerError}", LogTag);
                 return false;
+            }
+
+            if (BasisNetworkModeration.GifsBlockedLocally && !_gifLockNoticeShown)
+            {
+                _gifLockNoticeShown = true;
+                BasisImagePickupRejectionPopup.ShowGifsLocked();
             }
 
             Guid id = Guid.NewGuid();
@@ -759,7 +1092,9 @@ namespace Basis.ImagePickup
             _queuedGifSpawns.Enqueue(
                 new PendingGifSpawn
                 {
-                    Path = path,
+                    Path = queued.Path,
+                    Data = queued.Data,
+                    Label = queued.Label,
                     Position = position,
                     Rotation = rotation,
                     Id = id,
@@ -767,7 +1102,7 @@ namespace Basis.ImagePickup
                 }
             );
             BasisDebug.Log(
-                $"Image pickup: queued GIF '{Path.GetFileName(path)}' "
+                $"Image pickup: queued GIF '{DescribeSpawn(queued.Path, queued.Label)}' "
                     + $"({_queuedGifSpawns.Count:N0} waiting, "
                     + $"{_pendingGifSpawns.Count:N0} active).",
                 LogTag
@@ -844,11 +1179,16 @@ namespace Basis.ImagePickup
                 });
         }
 
+        /// <summary>
+        /// The local player's net id, or <see cref="UnownedPlayerId"/> when there is no local
+        /// player yet. Falling back to 0 stamped the pickup as belonging to whoever joined the
+        /// instance first, and OnPlayerLeft destroys every image whose OwnerId matches the leaver.
+        /// </summary>
         private static ushort LocalPlayerId()
         {
             return BasisNetworkPlayer.LocalPlayer != null
                 ? BasisNetworkPlayer.LocalPlayer.playerId
-                : (ushort)0;
+                : UnownedPlayerId;
         }
 
         private static string LocalOwnerName()
@@ -885,7 +1225,7 @@ namespace Basis.ImagePickup
                     _queuedGifSpawns.Dequeue();
                     continue;
                 }
-                if (ShouldDeferGifDecodeForMemory(pending.Path))
+                if (ShouldDeferGifDecodeForMemory(pending))
                 {
                     LogGifDecodePausedForMemory();
                     return;
@@ -893,12 +1233,14 @@ namespace Basis.ImagePickup
                 _queuedGifSpawns.Dequeue();
                 try
                 {
-                    pending.Job = BasisAnimatedImageJobs.ScheduleGifDecode(pending.Path);
+                    pending.Job = pending.Data != null
+                        ? BasisAnimatedImageJobs.ScheduleGifDecode(pending.Data)
+                        : BasisAnimatedImageJobs.ScheduleGifDecode(pending.Path);
                     _pendingGifSpawns.Add(pending);
                     _gifDecodePausedForMemory = false;
                     BasisDebug.Log(
                         $"Image pickup: started GIF Burst pipeline for "
-                            + $"'{Path.GetFileName(pending.Path)}' "
+                            + $"'{DescribeSpawn(pending.Path, pending.Label)}' "
                             + $"({_pendingGifSpawns.Count:N0}/"
                             + $"{BasisImagePickupSettings.MaxConcurrentAnimationDecodeJobs:N0} active, "
                             + $"{_queuedGifSpawns.Count:N0} waiting).",
@@ -918,17 +1260,25 @@ namespace Basis.ImagePickup
                         "imagePickup.popup.reason.animationStartFailed",
                         exception.Message
                     );
-                    BasisImagePickupRejectionPopup.Show(pending.Path, reason);
+                    BasisImagePickupRejectionPopup.Show(pending.Label, reason);
                     BasisDebug.LogWarning($"Image pickup rejected: {reason}", LogTag);
                 }
             }
         }
 
-        private static bool ShouldDeferGifDecodeForMemory(string path)
+        /// <summary>Names an import for logging: the file it came from, or what it was pasted as.</summary>
+        private static string DescribeSpawn(string path, string label)
+        {
+            return string.IsNullOrEmpty(path) ? label : Path.GetFileName(path);
+        }
+
+        private static bool ShouldDeferGifDecodeForMemory(PendingGifSpawn pending)
         {
             try
             {
-                long length = new FileInfo(path).Length;
+                long length = pending.Data != null
+                    ? pending.Data.Length
+                    : new FileInfo(pending.Path).Length;
                 if (length <= 0 || length > BasisImagePickupSettings.MaxAnimationSourceBytes)
                 {
                     return false;
@@ -1003,7 +1353,7 @@ namespace Basis.ImagePickup
                         string lockedReason = BasisLocalization.Get(
                             "imagePickup.popup.reason.adminLockedDuringDecode"
                         );
-                        BasisImagePickupRejectionPopup.Show(pending.Path, lockedReason);
+                        BasisImagePickupRejectionPopup.Show(pending.Label, lockedReason);
                         BasisDebug.LogWarning($"Image pickup rejected: {lockedReason}", LogTag);
                         continue;
                     }
@@ -1031,7 +1381,7 @@ namespace Basis.ImagePickup
                         );
                     }
                     SpawnValidatedFile(
-                        pending.Path,
+                        pending.Label,
                         result,
                         pending.Position,
                         pending.Rotation,
@@ -1055,7 +1405,7 @@ namespace Basis.ImagePickup
         /// path) builds the card here instead. Rejections tear the placeholder back down.
         /// </summary>
         private static bool SpawnValidatedFile(
-            string path,
+            string label,
             BasisImageValidationResult result,
             Vector3 position,
             Quaternion rotation,
@@ -1066,7 +1416,7 @@ namespace Basis.ImagePickup
             if (!result.Ok)
             {
                 RemoveImage(id);
-                BasisImagePickupRejectionPopup.Show(path, result.Error);
+                BasisImagePickupRejectionPopup.Show(label, result.Error);
                 BasisDebug.LogWarning($"Image pickup rejected: {result.Error}", LogTag);
                 return false;
             }
@@ -1081,7 +1431,7 @@ namespace Basis.ImagePickup
             {
                 DisposeRejectedValidationResult(ref result);
                 RemoveImage(id);
-                BasisImagePickupRejectionPopup.Show(path, imageBudgetReason);
+                BasisImagePickupRejectionPopup.Show(label, imageBudgetReason);
                 BasisDebug.LogWarning($"Image pickup rejected: {imageBudgetReason}", LogTag);
                 return false;
             }
@@ -1163,10 +1513,10 @@ namespace Basis.ImagePickup
                     string attachmentMessage = decodedDataDeferred
                         ? "Image pickup: GIF animation retained as a compact payload and deferred to "
                             + $"the closest-animation decoded-data budget ({frameCount} frames, "
-                            + $"{animationPayload.Length} LZ4 bytes)."
+                            + $"{animationPayload.Length} payload bytes)."
                         : "Image pickup: GIF animation attached locally; Burst packet batches will use "
-                            + $"the compact persistent native payload ({frameCount} frames, "
-                            + $"{animationPayload.Length} LZ4 bytes).";
+                            + $"the GIF source as the persistent native payload ({frameCount} frames, "
+                            + $"{animationPayload.Length} payload bytes).";
                     BasisDebug.Log(attachmentMessage, LogTag);
                 }
                 else
@@ -1197,21 +1547,17 @@ namespace Basis.ImagePickup
 
             if (HasNetworkID)
             {
-                SendSpawn(
-                    id,
-                    ownerId,
-                    ownerName,
-                    result.Width,
-                    result.Height,
-                    result.CleanPng,
+                GatherReplicationCandidates(ownerId);
+                ushort[] recipients = SnapshotEligibleRecipients(
                     position,
-                    rotation,
-                    null
+                    ServerImagePickupRangeMeters(),
+                    owned.SentRecipients
                 );
-                if (animationPayload != null && playbackEpochUtcTicks > 0)
-                    SendAnimation(id, owned, null);
+                bool queued = QueueOwnedImageForRecipients(id, owned, ownerId, recipients);
                 BasisDebug.Log(
-                    $"Image pickup spawned and replicated ({result.Width}x{result.Height}, {result.CleanPng.Length} poster bytes, {animationPayload?.Length ?? 0} animation bytes).",
+                    queued
+                        ? $"Image pickup spawned and queued for {recipients.Length:N0} in-range recipient(s) ({result.Width}x{result.Height}, {result.CleanPng.Length} poster bytes, {animationPayload?.Length ?? 0} animation bytes)."
+                        : $"Image pickup spawned; no recipient queued yet, so it will replicate on the next range pass ({result.Width}x{result.Height}, {result.CleanPng.Length} poster bytes, {animationPayload?.Length ?? 0} animation bytes).",
                     LogTag
                 );
             }
@@ -1344,6 +1690,18 @@ namespace Basis.ImagePickup
 
         private static void SimulateUpdateBody()
         {
+            RefreshServerRelayBudget();
+            ExpireOrphanedImages();
+            bool gifsBlocked = BasisNetworkModeration.GifsBlockedLocally;
+            if (gifsBlocked != _gifsBlocked)
+            {
+                _gifsBlocked = gifsBlocked;
+                if (!gifsBlocked)
+                {
+                    _gifLockNoticeShown = false;
+                    _nextRecipientRangeRefreshTime = 0f;
+                }
+            }
             BasisImagePickupLinkProbe.Tick(Time.unscaledTime);
             BasisImagePickupBandwidth.Refill(Time.unscaledDeltaTime);
 
@@ -1358,6 +1716,7 @@ namespace Basis.ImagePickup
                 && _pendingGifSpawns.Count == 0
                 && _queuedInboundAnimationDecodes.Count == 0
                 && _pendingInboundAnimationDecodes.Count == 0
+                && _pendingOffers.Count == 0
             )
             {
                 BasisImagePickupProgressGizmos.Shutdown();
@@ -1374,6 +1733,9 @@ namespace Basis.ImagePickup
             bool transmit = HasNetworkID;
             float now = transmit ? Time.unscaledTime : 0f;
             float interval = 1f / BasisImagePickupSettings.TransmitTransformHz;
+
+            if (transmit)
+                ScheduleOfferRangeCheck(now);
 
             // One pass over the tracked cards handles destroyed-entry sweep, remote interpolation, and
             // controller transform transmission together. Externally destroyed pickups (scene unloads that
@@ -1443,54 +1805,43 @@ namespace Basis.ImagePickup
                 return;
             }
 
-            if (_outboundImages.Count > 0 || _outboundAnimations.Count > 0)
-                RefreshBroadcastRecipientCounts();
+            RefreshRangeRecipients(now);
+
             ProcessOutboundImageTransfers();
             ProcessOutboundAnimationTransfers();
             CleanupExpiredTransfers(now);
+            CompleteOfferRangeCheck();
 #if !UNITY_SERVER
             UpdateTransferProgressGizmos(now);
 #endif
         }
 
         /// <summary>
-        /// Snapshots how a broadcast splits between direct links and the relay, once per tick rather than
-        /// per chunk. Peers on a connected P2P session are reached directly and cost the server nothing;
-        /// everyone else is forwarded, and the server pays for each of them separately.
+        /// Picks up the egress budget the server advertised in the join handshake, in whatever units the
+        /// operator configured it: megabits per second, because that is how a server's line is sold, rather
+        /// than the bytes per second the bucket meters in.
+        ///
+        /// Read every tick instead of once on join so a budget that arrives after this manager arms — or is
+        /// re-sent when permissions change — is picked up without needing an event of its own. Zero means no
+        /// server has said anything and the fallback in <see cref="BasisImagePickupSettings"/> stands.
         /// </summary>
-        private static void RefreshBroadcastRecipientCounts()
+        private static void RefreshServerRelayBudget()
         {
-            if (!BasisNetworkConnection.TryGetLocalPlayerID(out ushort localId))
-                localId = ushort.MaxValue;
-
-            int direct = 0;
-            int relay = 0;
-            foreach (KeyValuePair<ushort, BasisNetworkPlayer> entry in BasisNetworkPlayers.Players)
-            {
-                if (entry.Key == localId)
-                    continue;
-                if (
-                    BasisP2PManager.GetSessionState(entry.Key)
-                    == BasisP2PManager.P2PSessionState.Connected
-                )
-                    direct++;
-                else
-                    relay++;
-            }
-
-            _broadcastDirectRecipients = direct;
-            _broadcastRelayRecipients = relay;
+            int advertisedMegabits = BasisNetworkManagement
+                .ServerMetaDataMessage
+                .ImageShareEgressMegabitsPerSecond;
+            BasisImagePickupBandwidth.ServerRelayBudgetBytesPerSecond =
+                advertisedMegabits > 0 ? advertisedMegabits * 125_000L : 0L;
         }
 
+        /// <summary>
+        /// Splits one cohort between direct links and the relay. Peers on a connected P2P session are
+        /// reached directly and cost the server nothing; everyone else is forwarded, and the server pays
+        /// for each of them separately. Every queued transfer carries a non-empty cohort, so there is no
+        /// broadcast case to fall back to.
+        /// </summary>
         private static void CountRecipients(ushort[] recipients, out int directCount, out int relayCount)
         {
-            if (recipients == null)
-            {
-                directCount = _broadcastDirectRecipients;
-                relayCount = _broadcastRelayRecipients;
-                return;
-            }
-
             directCount = 0;
             relayCount = 0;
             int recipientCount = recipients.Length;
@@ -1575,7 +1926,7 @@ namespace Basis.ImagePickup
 
             foreach (OutboundAnimationTransfer transfer in _outboundAnimations)
             {
-                if (HasPendingOutboundImageTransfer(transfer.Id))
+                if (HasPendingOutboundImageTransfer(transfer.Id, transfer.Recipients))
                     continue;
                 transfer.Rate.Sample(now);
                 ReportTransferProgress(
@@ -1615,24 +1966,208 @@ namespace Basis.ImagePickup
             );
         }
 
-        private static void OnPlayerJoined(BasisNetworkPlayer player)
+        internal static bool IsWithinReplicationRange(
+            Vector3 imagePosition,
+            Vector3 playerPosition,
+            float rangeMeters
+        )
         {
-            if (player == null || _owned.Count == 0)
-                return;
-            ushort[] recipients = { player.playerId };
-            ushort ownerId =
-                BasisNetworkPlayer.LocalPlayer != null
-                    ? BasisNetworkPlayer.LocalPlayer.playerId
-                    : (ushort)0;
+            if (rangeMeters <= 0f)
+                return true;
+            float rangeSq = rangeMeters * rangeMeters;
+            return (imagePosition - playerPosition).sqrMagnitude <= rangeSq;
+        }
 
-            foreach (KeyValuePair<Guid, OwnedImage> entry in _owned)
+        internal static bool RecipientSnapshotsMatch(ushort[] left, ushort[] right)
+        {
+            if (ReferenceEquals(left, right))
+                return true;
+            if (left == null || right == null || left.Length != right.Length)
+                return false;
+            for (int i = 0; i < left.Length; i++)
             {
-                OwnedImage owned = entry.Value;
-                if (owned.Object == null)
+                if (left[i] != right[i])
+                    return false;
+            }
+            return true;
+        }
+
+        internal static ushort[] RemoveRecipientFromSnapshot(ushort[] recipients, ushort recipient)
+        {
+            if (recipients == null)
+                return Array.Empty<ushort>();
+            if (recipients.Length == 0)
+                return recipients;
+            int index = Array.IndexOf(recipients, recipient);
+            if (index < 0)
+                return recipients;
+            if (recipients.Length == 1)
+                return Array.Empty<ushort>();
+
+            ushort[] reduced = new ushort[recipients.Length - 1];
+            if (index > 0)
+                Array.Copy(recipients, 0, reduced, 0, index);
+            if (index < recipients.Length - 1)
+                Array.Copy(recipients, index + 1, reduced, index, recipients.Length - index - 1);
+            return reduced;
+        }
+
+        private static bool TryGetReplicationPlayerPosition(IBasisPlayer basisPlayer, out Vector3 position)
+        {
+            position = default;
+            if (basisPlayer == null || basisPlayer.IsDestroyed)
+                return false;
+
+            // Unity's null is an overloaded operator rather than a reference test, so ?? hands back a
+            // destroyed transform and skips the fallbacks that exist for exactly that case.
+            Transform anchor = basisPlayer.Transform;
+            if (anchor == null)
+                anchor = basisPlayer.AvatarTransform;
+            if (anchor == null)
+                anchor = basisPlayer.PlayerSelf;
+            if (anchor == null)
+                return false;
+
+            position = anchor.position;
+            return true;
+        }
+
+        private static float ServerImagePickupRangeMeters()
+        {
+            float rangeMeters = Mathf.Max(0f, BasisNetworkManagement.ServerMetaDataMessage.ImagePickupRangeMeters);
+            ReportReplicationRange(rangeMeters);
+            return rangeMeters;
+        }
+
+        /// <summary>
+        /// Says out loud what range is actually in force, once per change. The range is a number the
+        /// server advertises in the join handshake, so every way this feature fails silently - an older
+        /// server, a server with the setting at 0, a handshake that never landed - looks identical from
+        /// in the world: every image loads at every distance. Printing the figure separates "the range
+        /// is not being applied" from "the range is unlimited because nobody set one".
+        /// </summary>
+        private static void ReportReplicationRange(float rangeMeters)
+        {
+            if (rangeMeters == _lastReportedRangeMeters)
+                return;
+            _lastReportedRangeMeters = rangeMeters;
+
+            if (rangeMeters <= 0f)
+            {
+                BasisDebug.LogWarning(
+                    "Image pickup replication range is UNLIMITED - every image replicates and loads at any "
+                        + "distance. The server advertised ImagePickupRangeMeters=0, or it is old enough not to "
+                        + "send the field at all. Set ImagePickupRangeMeters in the server config to enable "
+                        + "distance-based loading.",
+                    LogTag
+                );
+                return;
+            }
+
+            BasisDebug.Log(
+                $"Image pickup replication range is {rangeMeters:0.##}m (advertised by the server).",
+                LogTag
+            );
+        }
+
+        /// <summary>
+        /// Reads every other player's anchor once per pass rather than once per image: eight owned cards
+        /// in a forty-player instance is forty transform reads this way and three hundred and twenty
+        /// without.
+        /// </summary>
+        private static void GatherReplicationCandidates(ushort localId)
+        {
+            _scratchCandidates.Clear();
+            foreach (KeyValuePair<ushort, BasisNetworkPlayer> entry in BasisNetworkPlayers.Players)
+            {
+                if (entry.Key == localId)
                     continue;
-                owned.Object.transform.GetPositionAndRotation(out Vector3 position, out Quaternion rotation);
-                SendSpawn(
-                    entry.Key,
+                BasisNetworkPlayer networkPlayer = entry.Value;
+                if (networkPlayer == null || !networkPlayer.TryGetPlayer(out IBasisPlayer basisPlayer))
+                    continue;
+                if (!TryGetReplicationPlayerPosition(basisPlayer, out Vector3 playerPosition))
+                    continue;
+                _scratchCandidates.Add(
+                    new ReplicationCandidate { PlayerId = entry.Key, Position = playerPosition }
+                );
+            }
+        }
+
+        /// <summary>
+        /// Picks the players a card still owes a copy to, sorted so two cohorts with the same membership
+        /// compare equal. Reads <paramref name="alreadySent"/> and never writes it, so a cohort that
+        /// fails to queue leaves nothing behind claiming those players already hold the image.
+        /// </summary>
+        internal static void SelectEligibleRecipients(
+            List<ReplicationCandidate> candidates,
+            Vector3 imagePosition,
+            float rangeMeters,
+            HashSet<ushort> alreadySent,
+            List<ushort> results
+        )
+        {
+            results.Clear();
+            if (candidates == null)
+                return;
+            int candidateCount = candidates.Count;
+            for (int i = 0; i < candidateCount; i++)
+            {
+                ReplicationCandidate candidate = candidates[i];
+                if (!IsWithinReplicationRange(imagePosition, candidate.Position, rangeMeters))
+                    continue;
+                if (alreadySent != null && alreadySent.Contains(candidate.PlayerId))
+                    continue;
+                results.Add(candidate.PlayerId);
+            }
+            results.Sort();
+        }
+
+        private static ushort[] SnapshotEligibleRecipients(
+            Vector3 imagePosition,
+            float rangeMeters,
+            HashSet<ushort> alreadySent
+        )
+        {
+            SelectEligibleRecipients(
+                _scratchCandidates,
+                imagePosition,
+                rangeMeters,
+                alreadySent,
+                _scratchRecipientIds
+            );
+            return _scratchRecipientIds.ToArray();
+        }
+
+        private static void MarkRecipientsSent(HashSet<ushort> sentRecipients, ushort[] recipients)
+        {
+            if (sentRecipients == null || recipients == null)
+                return;
+            int recipientCount = recipients.Length;
+            for (int i = 0; i < recipientCount; i++)
+                sentRecipients.Add(recipients[i]);
+        }
+
+        /// <summary>
+        /// Queues one cohort and records it as served only once it is on the queue, so a send that never
+        /// leaves - no owner id yet, no poster bytes - is retried on the next pass instead of stranding
+        /// those players with an image marked delivered and never sent.
+        /// </summary>
+        private static bool QueueOwnedImageForRecipients(
+            Guid id,
+            OwnedImage owned,
+            ushort ownerId,
+            ushort[] recipients
+        )
+        {
+            if (owned?.Object == null || recipients == null || recipients.Length == 0)
+                return false;
+            if (ownerId == UnownedPlayerId)
+                return false;
+
+            owned.Object.transform.GetPositionAndRotation(out Vector3 position, out Quaternion rotation);
+            if (
+                !SendSpawn(
+                    id,
                     ownerId,
                     owned.OwnerName,
                     owned.Width,
@@ -1641,10 +2176,97 @@ namespace Basis.ImagePickup
                     position,
                     rotation,
                     recipients
-                );
-                if (owned.AnimationPayload != null && owned.PlaybackEpochUtcTicks > 0)
-                    SendAnimation(entry.Key, owned, recipients);
+                )
+            )
+                return false;
+
+            MarkRecipientsSent(owned.SentRecipients, recipients);
+            if (owned.AnimationPayload != null && owned.PlaybackEpochUtcTicks > 0 && !BasisNetworkModeration.GifsBlockedLocally)
+            {
+                SendAnimation(id, owned, recipients);
+                MarkRecipientsSent(owned.AnimationRecipients, recipients);
             }
+            return true;
+        }
+
+        private static void ResumeOwnedAnimations()
+        {
+            if (BasisNetworkModeration.GifsBlockedLocally)
+                return;
+            foreach (KeyValuePair<Guid, OwnedImage> entry in _owned)
+            {
+                OwnedImage owned = entry.Value;
+                if (owned?.Object == null || owned.AnimationPayload == null || owned.PlaybackEpochUtcTicks <= 0)
+                    continue;
+                _scratchRecipientIds.Clear();
+                foreach (ushort recipient in owned.SentRecipients)
+                {
+                    if (!owned.AnimationRecipients.Contains(recipient))
+                        _scratchRecipientIds.Add(recipient);
+                }
+                if (_scratchRecipientIds.Count == 0)
+                    continue;
+                _scratchRecipientIds.Sort();
+                ushort[] recipients = _scratchRecipientIds.ToArray();
+                SendAnimation(entry.Key, owned, recipients);
+                MarkRecipientsSent(owned.AnimationRecipients, recipients);
+            }
+        }
+
+        private static void RefreshRangeRecipients(float now)
+        {
+            if (now < _nextRecipientRangeRefreshTime)
+                return;
+            _nextRecipientRangeRefreshTime = now + BasisImagePickupSettings.RecipientRangeRefreshSeconds;
+            if (_owned.Count == 0)
+                return;
+
+            // Recipients key cleanup off this owner id. Do not use 0 as a sentinel because player 0 is valid.
+            ushort ownerId = LocalPlayerId();
+            if (ownerId == UnownedPlayerId)
+                return;
+
+            ResumeOwnedAnimations();
+            GatherReplicationCandidates(ownerId);
+            if (_scratchCandidates.Count == 0)
+                return;
+
+            float rangeMeters = ServerImagePickupRangeMeters();
+            foreach (KeyValuePair<Guid, OwnedImage> entry in _owned)
+            {
+                OwnedImage owned = entry.Value;
+                if (owned?.Object == null)
+                    continue;
+
+                // The server holds this one and offers it to everyone else itself, so re-uploading it
+                // is pure waste. It tells us the moment it stops holding it and we start providing again.
+                if (_serverHeldImages.Contains(entry.Key))
+                    continue;
+
+                ushort[] recipients = SnapshotEligibleRecipients(
+                    owned.Object.transform.position,
+                    rangeMeters,
+                    owned.SentRecipients
+                );
+                QueueOwnedImageForRecipients(entry.Key, owned, ownerId, recipients);
+            }
+        }
+
+        private static void OnPlayerJoined(BasisNetworkPlayer player)
+        {
+            if (player == null)
+                return;
+
+            // HandleLocalPlayerJoined is the ordinary way in, but it runs off events a connection that dropped
+            // hard never raises. OnPlayerJoined is raised for the local player too, so checking here confirms the
+            // id we hold was issued by the server we are actually on and re-resolves it when it was not.
+            EnsureNetworkIdentity();
+
+            if (_owned.Count == 0)
+                return;
+            // Let the next range pass batch every newly eligible player into one cohort rather than
+            // queueing a separate one-player transfer per arrival.
+            _nextRecipientRangeRefreshTime = 0f;
         }
 
         private static void OnPlayerLeft(BasisNetworkPlayer player)
@@ -1660,16 +2282,28 @@ namespace Basis.ImagePickup
                     _scratchIds.Add(entry.Key);
             }
             int ownedImageCount = _scratchIds.Count;
+            bool keep = BasisNetworkModeration.ServerAnnouncesMediaHandover;
+            float orphanDeadline = Time.unscaledTime + OrphanGraceSeconds;
+            int keptCount = 0;
+            for (int i = 0; i < ownedImageCount; i++)
+            {
+                Guid id = _scratchIds[i];
+                if (keep && _images.TryGetValue(id, out BasisImagePickupObject kept) && kept != null && !kept.IsLoading && !_inbound.ContainsKey(id))
+                {
+                    _orphanedImages[id] = new OrphanedImage { Leaver = left, Deadline = orphanDeadline };
+                    keptCount++;
+                    continue;
+                }
+                RemoveImage(id);
+            }
             if (ownedImageCount > 0)
             {
                 BasisDebug.Log(
-                    $"Image pickup removed {ownedImageCount:N0} image(s) because their owner "
-                        + $"({left}) left.",
+                    $"Image pickup removed {ownedImageCount - keptCount:N0} image(s) because their owner ({left}) left; "
+                        + $"{keptCount:N0} wait for the server to say who takes them over.",
                     LogTag
                 );
             }
-            for (int i = 0; i < ownedImageCount; i++)
-                RemoveImage(_scratchIds[i]);
 
             _scratchIds.Clear();
             foreach (KeyValuePair<Guid, InboundTransfer> entry in _inbound)
@@ -1718,6 +2352,14 @@ namespace Basis.ImagePickup
                 _pendingInboundAnimationDecodes.RemoveAt(i);
             }
 
+            foreach (OwnedImage owned in _owned.Values)
+            {
+                if (owned == null)
+                    continue;
+                owned.SentRecipients.Remove(left);
+                owned.AnimationRecipients.Remove(left);
+            }
+
             RemoveOutboundImageTransfersForRecipient(left);
             RemoveOutboundAnimationTransfersForRecipient(left);
             _spawnRateBySender.Remove(left);
@@ -1728,25 +2370,32 @@ namespace Basis.ImagePickup
             if (buffer == null || buffer.Length < 1)
                 return;
 
+            byte opcode = buffer[0];
+            if (opcode == OpChunk || opcode == OpAnimationChunk)
+            {
+                try
+                {
+                    if (opcode == OpChunk)
+                        HandleChunk(senderId, buffer);
+                    else
+                        HandleAnimationChunk(senderId, buffer);
+                }
+                catch (Exception e)
+                {
+                    BasisDebug.LogWarning($"Image pickup: malformed message from {senderId} ({e.Message}).", LogTag);
+                }
+                return;
+            }
+
             using var stream = new MemoryStream(buffer, false);
             using var reader = new BinaryReader(stream, Encoding.UTF8);
-            byte opcode = reader.ReadByte();
-            if (opcode != OpChunk && opcode != OpAnimationChunk)
-            {
-                BasisDebug.Log(
-                    $"Image pickup RX: opcode={opcode} from player {senderId} ({buffer.Length} bytes), my NetworkID={NetworkID}.",
-                    LogTag
-                );
-            }
+            reader.ReadByte();
             try
             {
                 switch (opcode)
                 {
                     case OpSpawn:
                         HandleSpawn(senderId, reader);
-                        break;
-                    case OpChunk:
-                        HandleChunk(senderId, reader);
                         break;
                     case OpTransform:
                         HandleTransform(senderId, reader);
@@ -1760,8 +2409,14 @@ namespace Basis.ImagePickup
                     case OpAnimationSpawn:
                         HandleAnimationSpawn(senderId, reader);
                         break;
-                    case OpAnimationChunk:
-                        HandleAnimationChunk(senderId, reader);
+                    case OpServerCacheState:
+                        HandleServerCacheState(senderId, reader);
+                        break;
+                    case OpServerCacheOffer:
+                        HandleServerCacheOffer(senderId, reader);
+                        break;
+                    case OpServerHandover:
+                        HandleServerHandover(senderId, reader);
                         break;
                 }
             }
@@ -1790,6 +2445,7 @@ namespace Basis.ImagePickup
 
             if (_images.ContainsKey(id) || _inbound.ContainsKey(id))
                 return;
+            _pendingOffers.Remove(id);
 
             if (!CanAcceptSpawn(senderId, totalBytes, width, height, totalChunks, out string reason))
             {
@@ -1848,11 +2504,25 @@ namespace Basis.ImagePickup
             }
         }
 
-        private static void HandleChunk(ushort senderId, BinaryReader reader)
+        internal static bool TryReadChunkHeader(byte[] buffer, out Guid id, out int chunkIndex, out int length)
         {
-            Guid id = new Guid(reader.ReadBytes(16));
-            int chunkIndex = reader.ReadInt32();
-            int length = reader.ReadInt32();
+            if (buffer == null || buffer.Length < ImageChunkHeaderBytes)
+            {
+                id = default;
+                chunkIndex = 0;
+                length = 0;
+                return false;
+            }
+            id = new Guid(new ReadOnlySpan<byte>(buffer, 1, BasisGuid128.SerializedSize));
+            chunkIndex = BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(buffer, 1 + BasisGuid128.SerializedSize, sizeof(int)));
+            length = BinaryPrimitives.ReadInt32LittleEndian(new ReadOnlySpan<byte>(buffer, 1 + BasisGuid128.SerializedSize + sizeof(int), sizeof(int)));
+            return true;
+        }
+
+        private static void HandleChunk(ushort senderId, byte[] buffer)
+        {
+            if (!TryReadChunkHeader(buffer, out Guid id, out int chunkIndex, out int length))
+                throw new EndOfStreamException("Image chunk header is truncated.");
 
             if (!_inbound.TryGetValue(id, out InboundTransfer transfer))
             {
@@ -1908,7 +2578,7 @@ namespace Basis.ImagePickup
                 return;
             }
 
-            long remainingBytes = reader.BaseStream.Length - reader.BaseStream.Position;
+            long remainingBytes = buffer.Length - ImageChunkHeaderBytes;
             if (remainingBytes < length)
             {
                 LogChunkRejected(
@@ -1919,24 +2589,13 @@ namespace Basis.ImagePickup
                 return;
             }
 
-            byte[] data = reader.ReadBytes(length);
-            if (data.Length != length)
-            {
-                LogChunkRejected(
-                    transfer,
-                    chunkIndex,
-                    $"only {data.Length} of {length} bytes could be read"
-                );
-                return;
-            }
-
             if (!transfer.Received[chunkIndex])
             {
                 transfer.Deadline =
                     Time.unscaledTime
                     + BasisImagePickupSettings.InboundTransferTimeoutSeconds;
                 transfer.LastProgressTime = Time.unscaledTime;
-                Buffer.BlockCopy(data, 0, transfer.Buffer, offset, length);
+                Buffer.BlockCopy(buffer, ImageChunkHeaderBytes, transfer.Buffer, offset, length);
                 transfer.Received[chunkIndex] = true;
                 transfer.ReceivedCount++;
                 transfer.Rate.MovedBytes += length;
@@ -1964,13 +2623,13 @@ namespace Basis.ImagePickup
             );
         }
 
-        private static void FinalizeTransfer(InboundTransfer transfer)
+        private static async void FinalizeTransfer(InboundTransfer transfer)
         {
             _inbound.Remove(transfer.Id);
             ReleaseInboundTransferBytes(transfer.ReservedBytes);
             transfer.ReservedBytes = 0;
 
-            BasisImageValidationResult result = BasisImageSecurity.ValidateBytes(transfer.Buffer);
+            BasisImageValidationResult result = await BasisImageSecurity.ValidateBytesAsync(transfer.Buffer);
             if (!result.Ok)
             {
                 RemoveImage(transfer.Id);
@@ -2027,7 +2686,7 @@ namespace Basis.ImagePickup
             int totalChunks = reader.ReadInt32();
             long playbackEpochUtcTicks = reader.ReadInt64();
 
-            if (format != AnimationFormatNativeLz4)
+            if (format != AnimationFormatNativeLz4 && format != AnimationFormatGif)
             {
                 BasisDebug.LogWarningOnce(
                     "BasisImagePickup.UnsupportedAnimationFormat",
@@ -2065,6 +2724,7 @@ namespace Basis.ImagePickup
                 {
                     Sender = senderId,
                     Id = id,
+                    Format = format,
                     Buffer = buffer,
                     ReservedBytes = totalBytes,
                     Received = received,
@@ -2094,11 +2754,10 @@ namespace Basis.ImagePickup
             }
         }
 
-        private static void HandleAnimationChunk(ushort senderId, BinaryReader reader)
+        private static void HandleAnimationChunk(ushort senderId, byte[] buffer)
         {
-            Guid id = new Guid(reader.ReadBytes(16));
-            int chunkIndex = reader.ReadInt32();
-            int length = reader.ReadInt32();
+            if (!TryReadChunkHeader(buffer, out Guid id, out int chunkIndex, out int length))
+                throw new EndOfStreamException("Animation chunk header is truncated.");
 
             if (!_inboundAnimations.TryGetValue(id, out InboundAnimationTransfer transfer))
                 return;
@@ -2116,8 +2775,7 @@ namespace Basis.ImagePickup
             if (length != expectedLength)
                 return;
 
-            byte[] data = reader.ReadBytes(length);
-            if (data.Length != length)
+            if (buffer.Length - ImageChunkHeaderBytes < length)
                 return;
 
             if (transfer.Received[chunkIndex] == 0)
@@ -2125,7 +2783,7 @@ namespace Basis.ImagePickup
                 transfer.Deadline =
                     Time.unscaledTime
                     + BasisImagePickupSettings.InboundTransferTimeoutSeconds;
-                NativeArray<byte>.Copy(data, 0, transfer.Buffer, offset, length);
+                NativeArray<byte>.Copy(buffer, ImageChunkHeaderBytes, transfer.Buffer, offset, length);
                 transfer.Received[chunkIndex] = 1;
                 transfer.ReceivedCount++;
                 transfer.Rate.MovedBytes += length;
@@ -2156,14 +2814,7 @@ namespace Basis.ImagePickup
                 return;
             }
 
-            if (
-                !BasisBurstAnimationCodec.TryReadOuterHeader(
-                    transfer.Buffer,
-                    transfer.Buffer.Length,
-                    out int decodedBytes,
-                    out string headerError
-                )
-            )
+            if (!TryReadInboundAnimationDecodedBytes(transfer, out int decodedBytes, out string headerError))
             {
                 if (transfer.Buffer.IsCreated)
                     transfer.Buffer.Dispose();
@@ -2206,7 +2857,7 @@ namespace Basis.ImagePickup
             bool payloadReservationHeld = true;
             try
             {
-                payload = new BasisNativeAnimationPayload(transfer.Buffer, payloadBytes, true);
+                payload = new BasisNativeAnimationPayload(transfer.Buffer, payloadBytes, true, transfer.Format);
                 payloadReservationHeld = false;
                 transfer.Buffer = default;
                 _queuedInboundAnimationDecodes.Add(
@@ -2251,6 +2902,43 @@ namespace Basis.ImagePickup
             StartQueuedInboundAnimationDecodes();
         }
 
+        private static bool TryReadInboundAnimationDecodedBytes(InboundAnimationTransfer transfer, out int decodedBytes, out string error)
+        {
+            if (transfer.Format != AnimationFormatGif)
+            {
+                return BasisBurstAnimationCodec.TryReadOuterHeader(
+                    transfer.Buffer,
+                    transfer.Buffer.Length,
+                    out decodedBytes,
+                    out error
+                );
+            }
+
+            decodedBytes = 0;
+            if (
+                !BasisBurstGifDecoder.TryScan(
+                    transfer.Buffer,
+                    transfer.Buffer.Length,
+                    BasisBurstGifDecoder.ResolveDecodedPixelLimit(BasisAnimationDecodeTrust.UntrustedRemote),
+                    out int frameCount,
+                    out int pixelCount,
+                    out error
+                )
+            )
+            {
+                return false;
+            }
+
+            long nativeBytes = BasisAnimatedImageData.CalculateNativeByteCount(frameCount, pixelCount, frameCount);
+            if (nativeBytes <= 0 || nativeBytes > int.MaxValue)
+            {
+                error = "GIF decoded size exceeds the configured limit.";
+                return false;
+            }
+            decodedBytes = (int)nativeBytes;
+            return true;
+        }
+
         private static void StartQueuedInboundAnimationDecodes()
         {
             int queuedDecodeCount = _queuedInboundAnimationDecodes.Count;
@@ -2286,13 +2974,12 @@ namespace Basis.ImagePickup
 
                 _queuedInboundAnimationDecodes.RemoveAt(index);
                 queuedDecodeCount--;
-                BasisBurstAnimationDecodeRequest job = null;
+                IBasisAnimationDecodeRequest job = null;
                 try
                 {
-                    job = new BasisBurstAnimationDecodeRequest(
-                        queued.Payload.Bytes,
-                        queued.Payload.Length,
-                        false
+                    job = BasisAnimatedImageJobs.ScheduleAnimationDecode(
+                        queued.Payload,
+                        BasisAnimationDecodeTrust.UntrustedRemote
                     );
                     _pendingInboundAnimationDecodes.Add(
                         new PendingInboundAnimationDecode
@@ -2541,6 +3228,13 @@ namespace Basis.ImagePickup
             );
             float scale = reader.ReadSingle();
 
+            // An offer we have not asked for yet is judged against the position it carried, and the
+            // server can only have sent us the one it had. Transforms are broadcast to the whole
+            // room whether or not you hold the picture, so following them here keeps a card that was
+            // carried over to us from staying out of range forever.
+            if (_pendingOffers.ContainsKey(id))
+                _pendingOffers[id] = position;
+
             if (_images.TryGetValue(id, out BasisImagePickupObject pickup) && pickup != null && !pickup.IsController)
             {
                 pickup.SetRemoteTarget(position, rotation, scale);
@@ -2554,6 +3248,348 @@ namespace Basis.ImagePickup
             {
                 pickup.SetController(false);
             }
+        }
+
+        /// <summary>
+        /// The server telling us whether it is holding one of our images. Only the server can cause
+        /// a message to arrive stamped with our own player id — the relay never echoes a sender back
+        /// to itself — so that check is what makes this unforgeable by another client.
+        /// </summary>
+        private static void HandleServerCacheState(ushort senderId, BinaryReader reader)
+        {
+            Guid id = new Guid(reader.ReadBytes(16));
+            bool held = reader.ReadBoolean();
+
+            if (!BasisNetworkConnection.TryGetLocalPlayerID(out ushort localId) || senderId != localId)
+                return;
+
+            if (held)
+                _serverHeldImages.Add(id);
+            else
+                _serverHeldImages.Remove(id);
+            RefreshAdoptedNote(id);
+        }
+
+        /// <summary>
+        /// The server telling us it is holding an image we have not got. Same unforgeable stamp as the
+        /// cache-state notice: only the server can make a message arrive under our own player id.
+        ///
+        /// The body is a spawn header, so this reads exactly like <see cref="HandleSpawn"/> up to the
+        /// pose - and then stops, because an offer is a claim about an image rather than the image.
+        /// </summary>
+        private static void HandleServerCacheOffer(ushort senderId, BinaryReader reader)
+        {
+            if (!BasisNetworkConnection.TryGetLocalPlayerID(out ushort localId) || senderId != localId)
+                return;
+
+            Guid id = new Guid(reader.ReadBytes(16));
+            reader.ReadUInt16();
+            if (!TrySkipWireString(reader, MaxIgnoredOwnerNameBytes))
+                return;
+            reader.ReadInt32();
+            reader.ReadInt32();
+            reader.ReadInt32();
+            reader.ReadInt32();
+            Vector3 position = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+
+            if (_images.ContainsKey(id) || _inbound.ContainsKey(id) || _owned.ContainsKey(id))
+                return;
+
+            _pendingOffers[id] = position;
+        }
+
+        /// <summary>
+        /// The server naming who owns a departed player's images now. Same unforgeable stamp as the
+        /// cache notices. Anything still arriving from the leaver is dropped, since the server re-offers
+        /// whatever it holds under the new owner straight after this notice.
+        /// </summary>
+        private static void HandleServerHandover(ushort senderId, BinaryReader reader)
+        {
+            if (!BasisNetworkConnection.TryGetLocalPlayerID(out ushort localId) || senderId != localId)
+                return;
+
+            ushort leaver = reader.ReadUInt16();
+            ushort successor = reader.ReadUInt16();
+            if (leaver == localId)
+                return;
+            bool removeAll = successor == UnownedPlayerId;
+
+            _scratchIds.Clear();
+            foreach (KeyValuePair<Guid, BasisImagePickupObject> entry in _images)
+            {
+                if (entry.Value != null && entry.Value.OwnerId == leaver)
+                    _scratchIds.Add(entry.Key);
+            }
+            int handed = 0;
+            int count = _scratchIds.Count;
+            for (int i = 0; i < count; i++)
+            {
+                Guid id = _scratchIds[i];
+                _orphanedImages.Remove(id);
+                BasisImagePickupObject pickup = _images[id];
+                if (removeAll || pickup.IsLoading || _inbound.ContainsKey(id))
+                {
+                    RemoveImage(id);
+                    continue;
+                }
+                string leaverName = string.IsNullOrEmpty(pickup.OwnerName) || pickup.OwnerName == "Unknown"
+                    ? BasisLocalization.Get("imagePickup.panel.unknownOwner")
+                    : pickup.OwnerName;
+                pickup.OwnerId = successor;
+                handed++;
+                if (successor != localId)
+                {
+                    pickup.HandoverNote = BasisLocalization.Get("imagePickup.panel.keptBy", ResolveOwnerName(successor), leaverName);
+                    pickup.RefreshPanelLabels();
+                }
+                else if (!AdoptImage(id, pickup, leaverName))
+                {
+                    pickup.HandoverNote = BasisLocalization.Get("imagePickup.panel.adoptFailed");
+                    pickup.RefreshPanelLabels();
+                }
+            }
+            _scratchIds.Clear();
+
+            if (handed > 0)
+            {
+                BasisDebug.Log(
+                    $"Image pickup: {handed:N0} image(s) from player {leaver} now belong to player {successor}"
+                        + (successor == localId ? " (us)." : "."),
+                    LogTag
+                );
+            }
+        }
+
+        /// <summary>
+        /// Takes over serving an image another player shared. Only the still is carried over: the
+        /// server keeps replaying any animation it holds, and the poster is enough for anyone it does not.
+        /// </summary>
+        private static bool AdoptImage(Guid id, BasisImagePickupObject pickup, string leaverName)
+        {
+            if (_owned.ContainsKey(id))
+                return true;
+            byte[] png = pickup.CleanPng;
+            if (png == null || png.Length == 0 || pickup.PosterWidth <= 0 || pickup.PosterHeight <= 0)
+            {
+                BasisDebug.LogWarning($"Image pickup: could not take over image {id}; its poster is not available here.", LogTag);
+                return false;
+            }
+            _owned[id] = new OwnedImage
+            {
+                Object = pickup,
+                CleanPng = png,
+                Width = pickup.PosterWidth,
+                Height = pickup.PosterHeight,
+                OwnerName = NormalizeOwnerNameForNetwork(pickup.OwnerName),
+                AdoptedFrom = leaverName,
+            };
+            _nextRecipientRangeRefreshTime = 0f;
+            RefreshAdoptedNote(id);
+            return true;
+        }
+
+        /// <summary>
+        /// The back of an image we took over says so, and warns while new arrivals can only get its
+        /// still: we never had its animation data to pass on, and the server is not holding a copy.
+        /// </summary>
+        private static void RefreshAdoptedNote(Guid id)
+        {
+            if (!_owned.TryGetValue(id, out OwnedImage owned) || owned.AdoptedFrom == null || owned.Object == null)
+                return;
+            string note = BasisLocalization.Get("imagePickup.panel.keptByYou", owned.AdoptedFrom);
+            if (owned.Object.AnimatedImagePlayer != null && !_serverHeldImages.Contains(id))
+                note += "\n" + BasisLocalization.Get("imagePickup.panel.stillOnly");
+            owned.Object.HandoverNote = note;
+            owned.Object.RefreshPanelLabels();
+        }
+
+        private static void OnMediaPersistenceChanged(bool enabled)
+        {
+            SendPersistence(enabled);
+        }
+
+        private static void SendPersistence(bool enabled)
+        {
+            if (!HasNetworkID || !BasisNetworkConnection.TryGetLocalPlayerID(out ushort localId))
+                return;
+            byte[] payload = new byte[1 + 16 + 1];
+            payload[0] = OpPersistence;
+            payload[1 + 16] = enabled ? (byte)1 : (byte)0;
+            _selfRecipient[0] = localId;
+            SendCustomNetworkEventDirect(payload, DeliveryMethod.ReliableOrdered, _selfRecipient);
+        }
+
+        private static void ExpireOrphanedImages()
+        {
+            if (_orphanedImages.Count == 0)
+                return;
+            float now = Time.unscaledTime;
+            _scratchIds.Clear();
+            foreach (KeyValuePair<Guid, OrphanedImage> entry in _orphanedImages)
+            {
+                if (now >= entry.Value.Deadline)
+                    _scratchIds.Add(entry.Key);
+            }
+            int count = _scratchIds.Count;
+            for (int i = 0; i < count; i++)
+            {
+                Guid id = _scratchIds[i];
+                ushort leaver = _orphanedImages[id].Leaver;
+                _orphanedImages.Remove(id);
+                if (_images.TryGetValue(id, out BasisImagePickupObject pickup) && pickup != null && pickup.OwnerId == leaver)
+                    RemoveImage(id);
+            }
+            _scratchIds.Clear();
+        }
+
+        private static void SendServerCacheRequest(Guid id)
+        {
+            if (!BasisNetworkConnection.TryGetLocalPlayerID(out ushort localId))
+                return;
+
+            byte[] payload = new byte[1 + 16];
+            payload[0] = OpServerCacheRequest;
+            Buffer.BlockCopy(id.ToByteArray(), 0, payload, 1, 16);
+
+            // Addressed to ourselves: the relay observes every image message on its way past, which is
+            // how the cache hears this, and a one-entry recipient list keeps it off everybody else's
+            // wire. The echo lands back here and falls through the dispatch switch unhandled.
+            _selfRecipient[0] = localId;
+            SendCustomNetworkEventDirect(payload, DeliveryMethod.ReliableOrdered, _selfRecipient);
+        }
+
+        private static bool TryGetLocalReplicationPosition(out Vector3 position)
+        {
+            position = default;
+            BasisLocalPlayer local = BasisLocalPlayer.Instance;
+            if (local == null)
+                return false;
+            position = local.transform.position;
+            return true;
+        }
+
+        private static void EnsureOfferRangeCapacity(int count)
+        {
+            if (_offerRangeIds.Length >= count && _offerRangePositions.IsCreated && _offerRangePositions.Length >= count)
+                return;
+
+            int capacity = Mathf.NextPowerOfTwo(Mathf.Max(count, 8));
+            _offerRangeIds = new Guid[capacity];
+            if (_offerRangePositions.IsCreated)
+                _offerRangePositions.Dispose();
+            if (_offerRangeResults.IsCreated)
+                _offerRangeResults.Dispose();
+            _offerRangePositions = new NativeArray<Vector3>(capacity, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            _offerRangeResults = new NativeArray<byte>(capacity, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+        }
+
+        /// <summary>
+        /// Starts the distance pass over everything the server has offered us. Buffers are persistent
+        /// and the ids are copied out, so nothing here allocates on a steady state and an offer that
+        /// arrives mid-tick cannot shift the indices the job is reading.
+        /// </summary>
+        private static void ScheduleOfferRangeCheck(float now)
+        {
+            if (_offerRangeScheduled || _pendingOffers.Count == 0)
+                return;
+            if (now < _nextOfferRangeCheckTime)
+                return;
+            _nextOfferRangeCheckTime = now + BasisImagePickupSettings.OfferRangeCheckSeconds;
+
+            if (!TryGetLocalReplicationPosition(out Vector3 viewer))
+                return;
+
+            int count = _pendingOffers.Count;
+            EnsureOfferRangeCapacity(count);
+
+            int index = 0;
+            foreach (KeyValuePair<Guid, Vector3> entry in _pendingOffers)
+            {
+                _offerRangeIds[index] = entry.Key;
+                _offerRangePositions[index] = entry.Value;
+                index++;
+            }
+
+            float rangeMeters = ServerImagePickupRangeMeters();
+            _offerRangeCount = count;
+            _offerRangeScheduled = true;
+            _offerRangeHandle = new OfferRangeJob
+            {
+                Positions = _offerRangePositions,
+                Viewer = viewer,
+                RangeSquared = rangeMeters * rangeMeters,
+                InRange = _offerRangeResults,
+            }.Schedule(count, 32);
+        }
+
+        /// <summary>
+        /// Collects the pass and asks for whatever came out in range. Offers that did not are left
+        /// queued: the player may still walk toward them.
+        /// </summary>
+        private static void CompleteOfferRangeCheck()
+        {
+            if (!_offerRangeScheduled)
+                return;
+            _offerRangeHandle.Complete();
+            _offerRangeScheduled = false;
+
+            int requested = 0;
+            int deferred = 0;
+            float nearestDeferredSq = float.MaxValue;
+            bool haveViewer = TryGetLocalReplicationPosition(out Vector3 viewer);
+
+            for (int index = 0; index < _offerRangeCount; index++)
+            {
+                if (_offerRangeResults[index] == 0)
+                {
+                    deferred++;
+                    if (haveViewer)
+                    {
+                        float distanceSq = (_offerRangePositions[index] - viewer).sqrMagnitude;
+                        if (distanceSq < nearestDeferredSq)
+                            nearestDeferredSq = distanceSq;
+                    }
+                    continue;
+                }
+                Guid id = _offerRangeIds[index];
+                if (!_pendingOffers.Remove(id))
+                    continue;
+                requested++;
+                SendServerCacheRequest(id);
+            }
+
+            if (requested > 0)
+            {
+                // Only the passes that actually do something say so; a player standing still next to a
+                // wall of pictures they have already asked for stays quiet.
+                string held = deferred > 0 && nearestDeferredSq < float.MaxValue
+                    ? $", still holding {deferred:N0} out of range (nearest {Mathf.Sqrt(nearestDeferredSq):0.#}m)"
+                    : deferred > 0
+                        ? $", still holding {deferred:N0} out of range"
+                        : string.Empty;
+                BasisDebug.Log(
+                    $"Image pickup requested {requested:N0} offered image(s) within "
+                        + $"{ServerImagePickupRangeMeters():0.##}m{held}.",
+                    LogTag
+                );
+            }
+
+            _offerRangeCount = 0;
+        }
+
+        private static void ReleaseOfferRangeResources()
+        {
+            if (_offerRangeScheduled)
+            {
+                _offerRangeHandle.Complete();
+                _offerRangeScheduled = false;
+            }
+            _offerRangeCount = 0;
+            _offerRangeIds = Array.Empty<Guid>();
+            if (_offerRangePositions.IsCreated)
+                _offerRangePositions.Dispose();
+            if (_offerRangeResults.IsCreated)
+                _offerRangeResults.Dispose();
         }
 
         private static void HandleDespawn(ushort senderId, BinaryReader reader)
@@ -2604,6 +3640,11 @@ namespace Basis.ImagePickup
             if ((long)width * height > BasisImagePickupSettings.MaxTotalPixels)
             {
                 reason = "pixel budget";
+                return false;
+            }
+            if (width > BasisImagePickupSettings.LocalMaxTextureSize || height > BasisImagePickupSettings.LocalMaxTextureSize)
+            {
+                reason = "larger than this GPU supports";
                 return false;
             }
 
@@ -3123,6 +4164,9 @@ namespace Basis.ImagePickup
             if (_owned.TryGetValue(id, out OwnedImage owned))
                 owned.AnimationPayload?.Dispose();
             _owned.Remove(id);
+            _serverHeldImages.Remove(id);
+            _pendingOffers.Remove(id);
+            _orphanedImages.Remove(id);
             if (_remoteAnimationPayloads.TryGetValue(id, out BasisNativeAnimationPayload remotePayload))
                 remotePayload?.Dispose();
             _remoteAnimationPayloads.Remove(id);
@@ -3161,7 +4205,7 @@ namespace Basis.ImagePickup
                 UnityEngine.Object.Destroy(pickup.gameObject);
         }
 
-        private static void SendSpawn(
+        private static bool SendSpawn(
             Guid id,
             ushort ownerId,
             string ownerName,
@@ -3173,8 +4217,8 @@ namespace Basis.ImagePickup
             ushort[] recipients
         )
         {
-            if (png == null || png.Length <= 0)
-                return;
+            if (png == null || png.Length <= 0 || recipients == null || recipients.Length == 0)
+                return false;
             _outboundImages.Enqueue(
                 new OutboundImageTransfer
                 {
@@ -3191,6 +4235,7 @@ namespace Basis.ImagePickup
                     HeaderSent = false,
                 }
             );
+            return true;
         }
 
         private static void ProcessOutboundImageTransfers()
@@ -3281,11 +4326,11 @@ namespace Basis.ImagePickup
             }
         }
 
-        private static bool HasPendingOutboundImageTransfer(Guid id)
+        private static bool HasPendingOutboundImageTransfer(Guid id, ushort[] recipients)
         {
             foreach (OutboundImageTransfer transfer in _outboundImages)
             {
-                if (transfer.Id == id)
+                if (transfer.Id == id && RecipientSnapshotsMatch(transfer.Recipients, recipients))
                     return true;
             }
             return false;
@@ -3308,17 +4353,20 @@ namespace Basis.ImagePickup
             for (int i = 0; i < count; i++)
             {
                 OutboundImageTransfer transfer = _outboundImages.Dequeue();
-                if (transfer.Recipients == null || Array.IndexOf(transfer.Recipients, recipient) < 0)
-                {
-                    _outboundImages.Enqueue(transfer);
-                }
+                ushort[] reduced = RemoveRecipientFromSnapshot(transfer.Recipients, recipient);
+                if (reduced.Length == 0)
+                    continue;
+                transfer.Recipients = reduced;
+                _outboundImages.Enqueue(transfer);
             }
         }
 
         private static void SendAnimation(Guid id, OwnedImage owned, ushort[] recipients)
         {
             if (
-                owned == null
+                recipients == null
+                || recipients.Length == 0
+                || owned == null
                 || owned.AnimationPayload == null
                 || !owned.AnimationPayload.IsCreated
                 || owned.AnimationPayload.Length <= 0
@@ -3358,7 +4406,7 @@ namespace Basis.ImagePickup
                 id,
                 animationPayload,
                 playbackEpochUtcTicks,
-                AnimationFormatNativeLz4,
+                animationPayload.Format,
                 OpAnimationSpawn,
                 OpAnimationChunk,
                 BasisImagePickupSettings.ChunkPayloadBytes,
@@ -3369,6 +4417,21 @@ namespace Basis.ImagePickup
 
         private static void ProcessOutboundAnimationTransfers()
         {
+            if (BasisNetworkModeration.GifsBlockedLocally)
+            {
+                while (_outboundAnimations.Count > 0)
+                {
+                    OutboundAnimationTransfer held = _outboundAnimations.Dequeue();
+                    if (_owned.TryGetValue(held.Id, out OwnedImage heldOwner) && held.Recipients != null)
+                    {
+                        for (int i = 0; i < held.Recipients.Length; i++)
+                            heldOwner.AnimationRecipients.Remove(held.Recipients[i]);
+                    }
+                    DisposeOutboundAnimationTransfer(held);
+                }
+                return;
+            }
+
             int chunksRemaining =
                 BasisImagePickupSettings.MaxAnimationNetworkChunksPerFrame;
 
@@ -3378,7 +4441,7 @@ namespace Basis.ImagePickup
             while (chunksRemaining > 0 && _outboundAnimations.Count > 0)
             {
                 OutboundAnimationTransfer transfer = _outboundAnimations.Peek();
-                if (HasPendingOutboundImageTransfer(transfer.Id))
+                if (HasPendingOutboundImageTransfer(transfer.Id, transfer.Recipients))
                     return;
                 if (
                     !_owned.TryGetValue(transfer.Id, out OwnedImage owned)
@@ -3594,14 +4657,14 @@ namespace Basis.ImagePickup
             for (int i = 0; i < count; i++)
             {
                 OutboundAnimationTransfer transfer = _outboundAnimations.Dequeue();
-                if (transfer.Recipients == null || Array.IndexOf(transfer.Recipients, recipient) < 0)
-                {
-                    _outboundAnimations.Enqueue(transfer);
-                }
-                else
+                ushort[] reduced = RemoveRecipientFromSnapshot(transfer.Recipients, recipient);
+                if (reduced.Length == 0)
                 {
                     DisposeOutboundAnimationTransfer(transfer);
+                    continue;
                 }
+                transfer.Recipients = reduced;
+                _outboundAnimations.Enqueue(transfer);
             }
         }
 
@@ -3751,7 +4814,7 @@ namespace Basis.ImagePickup
         /// <see cref="ImageChunkHeaderBytes"/> plus <paramref name="length"/> bytes long. The transports
         /// copy the buffer before returning, so a caller may reuse one array for every chunk of a transfer.
         /// </summary>
-        private static void EncodeChunkInto(
+        internal static void EncodeChunkInto(
             byte[] destination,
             Guid id,
             int chunkIndex,
@@ -3760,14 +4823,11 @@ namespace Basis.ImagePickup
             int length
         )
         {
-            using var stream = new MemoryStream(destination, true);
-            using var writer = new BinaryWriter(stream, Encoding.UTF8);
-            writer.Write(OpChunk);
-            BasisAnimatedImageNetworkCodec.WriteGuid(writer, id);
-            writer.Write(chunkIndex);
-            writer.Write(length);
-            writer.Write(source, offset, length);
-            writer.Flush();
+            destination[0] = OpChunk;
+            BasisGuid128.FromGuid(id).WriteTo(new Span<byte>(destination, 1, BasisGuid128.SerializedSize));
+            BinaryPrimitives.WriteInt32LittleEndian(new Span<byte>(destination, 1 + BasisGuid128.SerializedSize, sizeof(int)), chunkIndex);
+            BinaryPrimitives.WriteInt32LittleEndian(new Span<byte>(destination, 1 + BasisGuid128.SerializedSize + sizeof(int), sizeof(int)), length);
+            Buffer.BlockCopy(source, offset, destination, ImageChunkHeaderBytes, length);
         }
 
         private static byte[] EncodeTransform(Guid id, Vector3 position, Quaternion rotation, float scale)
@@ -3980,6 +5040,7 @@ namespace Basis.ImagePickup
             _visibilityCameraPositions.Clear();
             _visibilityCameraForwards.Clear();
             _visibilityCameraOrthographic.Clear();
+            _visibilityCameraCullingMasks.Clear();
             _registeredCameraScratch.Clear();
             _visibilityFrustums.Clear();
             _localVisibilityCameraIndex = -1;
@@ -4138,14 +5199,27 @@ namespace Basis.ImagePickup
             if (candidatePixels <= 0 || candidatePixels > limit)
                 return false;
 
-            ushort ownerId = candidate.OwnerId;
+            // The budget is per owner, so a player whose pickup has gone belongs to nobody's group
+            // and is neither counted nor evicted here — its data is released by the unregister
+            // path. Treating a missing pickup as owner 0 charged every orphan to whoever joined
+            // the instance first, so their images hit this cap and got evicted before anyone else's.
+            if (!candidate.TryGetOwnerId(out ushort ownerId))
+                return false;
+
             long decodedPixels = candidateNeedsDecode ? candidatePixels : 0;
             int playerCount = _players.Count;
             for (int i = 0; i < playerCount; i++)
             {
                 BasisAnimatedImagePlayer player = _players[i];
-                if (player == null || player.OwnerId != ownerId || !player.HasDecodedData)
+                if (
+                    player == null
+                    || !player.TryGetOwnerId(out ushort playerOwnerId)
+                    || playerOwnerId != ownerId
+                    || !player.HasDecodedData
+                )
+                {
                     continue;
+                }
                 decodedPixels += player.DecodedFramePixels;
             }
 
@@ -4156,7 +5230,8 @@ namespace Basis.ImagePickup
                 if (
                     player == null
                     || ReferenceEquals(player, candidate)
-                    || player.OwnerId != ownerId
+                    || !player.TryGetOwnerId(out ushort playerOwnerId)
+                    || playerOwnerId != ownerId
                     || player.HasDecodedData
                 )
                 {
@@ -4179,7 +5254,8 @@ namespace Basis.ImagePickup
                     BasisAnimatedImagePlayer player = _players[i];
                     if (
                         player == null
-                        || player.OwnerId != ownerId
+                        || !player.TryGetOwnerId(out ushort playerOwnerId)
+                        || playerOwnerId != ownerId
                         || !player.HasDecodedData
                         || !player.CanReleaseDecodedData
                     )
@@ -4211,7 +5287,8 @@ namespace Basis.ImagePickup
                     BasisAnimatedImagePlayer player = _players[i];
                     if (
                         player == null
-                        || player.OwnerId != ownerId
+                        || !player.TryGetOwnerId(out ushort playerOwnerId)
+                        || playerOwnerId != ownerId
                         || !player.HasDecodedData
                         || !player.CanReleaseDecodedData
                         || (deferReleases && _pendingDecodedReleases.Contains(player))
@@ -4322,7 +5399,7 @@ namespace Basis.ImagePickup
                 return;
             }
 
-            using (ScheduleMarker.Auto())
+            using (BasisImagePickupMarkers.Schedule.Auto())
             {
                 int registeredPlayerCount = _players.Count;
                 for (int i = registeredPlayerCount - 1; i >= 0; i--)
@@ -4344,6 +5421,12 @@ namespace Basis.ImagePickup
                 ApplyPendingDecodedReleases();
                 EnforceResidentNativeBudget();
                 _pendingRemoval.Clear();
+
+                if (BasisNetworkModeration.GifsBlockedLocally)
+                {
+                    SuspendPlayersForGifLock();
+                    return;
+                }
 
                 bool useDepthBufferOcclusion =
                     BasisImagePickupSettings.UseDepthBufferAnimationVisibility;
@@ -4394,7 +5477,7 @@ namespace Basis.ImagePickup
 
                 if (gpuCommandsAdded)
                 {
-                    using (GpuCommandsMarker.Auto())
+                    using (BasisImagePickupMarkers.GpuCommands.Auto())
                     {
                         Graphics.ExecuteCommandBuffer(_commands);
                     }
@@ -4434,7 +5517,7 @@ namespace Basis.ImagePickup
 
             try
             {
-                using (JobFlushMarker.Auto())
+                using (BasisImagePickupMarkers.JobFlush.Auto())
                 {
                     for (int i = 0; i < pendingCount; i++)
                     {
@@ -4462,7 +5545,7 @@ namespace Basis.ImagePickup
                 for (int i = playerCount - 1; i >= 0; i--)
                 {
                     BasisAnimatedImagePlayer player = _players[i];
-                    if (player == null || !player.CanReleaseDecodedData || (pass == 0 && player.HasAllocatedCompositor))
+                    if (player == null || !player.HasDecodedData || !player.CanReleaseDecodedData || (pass == 0 && player.HasAllocatedCompositor))
                     {
                         continue;
                     }
@@ -4470,6 +5553,17 @@ namespace Basis.ImagePickup
                     if (BasisAnimatedImageData.TotalResidentNativeBytes <= limit)
                         return;
                 }
+            }
+        }
+
+        private static void SuspendPlayersForGifLock()
+        {
+            int playerCount = _players.Count;
+            for (int i = 0; i < playerCount; i++)
+            {
+                BasisAnimatedImagePlayer player = _players[i];
+                if (player != null)
+                    player.SuspendForAdminLock();
             }
         }
 
@@ -4492,7 +5586,7 @@ namespace Basis.ImagePickup
 
         private static void PrepareCpuFrontFacingPlayers(int frame, float unscaledTime)
         {
-            using var scope = CpuFrontFacingMarker.Auto();
+            using var scope = BasisImagePickupMarkers.CpuFrontFacing.Auto();
             _cpuFrontFacingPlayers.Clear();
             int playerCount = _players.Count;
             for (int playerIndex = 0; playerIndex < playerCount; playerIndex++)
@@ -4523,15 +5617,15 @@ namespace Basis.ImagePickup
                 return 0;
 
             Bounds bounds = pickup.FrontRendererBounds;
+            int rendererLayer = pickup.FrontRendererLayer;
             pickup.GetFrontFacePose(out Vector3 faceCenter, out Vector3 frontNormal);
             int cameraCount = Mathf.Min(_visibilityCameras.Count, MaximumCpuFacingCameraBits);
             ulong cameraMask = 0;
             for (int cameraIndex = 0; cameraIndex < cameraCount; cameraIndex++)
             {
-                Camera camera = _visibilityCameras[cameraIndex];
                 if (
                     !IsCpuFrontFacingCandidate(
-                        pickup.FrontRendererLayer,
+                        rendererLayer,
                         bounds,
                         _visibilityFrustums[cameraIndex],
                         frontNormal,
@@ -4539,7 +5633,7 @@ namespace Basis.ImagePickup
                         _visibilityCameraPositions[cameraIndex],
                         _visibilityCameraForwards[cameraIndex],
                         _visibilityCameraOrthographic[cameraIndex],
-                        camera.cullingMask
+                        _visibilityCameraCullingMasks[cameraIndex]
                     )
                 )
                 {
@@ -4742,7 +5836,7 @@ namespace Basis.ImagePickup
                 if (
                     !TryHasUnoccludedFaceSample(
                         pickup,
-                        camera,
+                        _visibilityCameraCullingMasks[i],
                         _visibilityCameraPositions[i],
                         _visibilityCameraForwards[i],
                         _visibilityCameraOrthographic[i],
@@ -4780,7 +5874,7 @@ namespace Basis.ImagePickup
 
         private static bool TryHasUnoccludedFaceSample(
             BasisImagePickupObject pickup,
-            Camera camera,
+            int cameraCullingMask,
             Vector3 cameraPosition,
             Vector3 cameraForward,
             bool cameraOrthographic,
@@ -4797,7 +5891,7 @@ namespace Basis.ImagePickup
                 raycastsRemaining--;
 
                 Vector3 sample = pickup.GetFrontFaceOcclusionSample(sampleIndex, frontNormal);
-                if (IsFaceSampleUnoccluded(pickup, camera, cameraPosition, cameraForward, cameraOrthographic, sample))
+                if (IsFaceSampleUnoccluded(pickup, cameraCullingMask, cameraPosition, cameraForward, cameraOrthographic, sample))
                 {
                     visible = true;
                     return true;
@@ -4808,7 +5902,7 @@ namespace Basis.ImagePickup
 
         private static bool IsFaceSampleUnoccluded(
             BasisImagePickupObject pickup,
-            Camera camera,
+            int cameraCullingMask,
             Vector3 cameraPosition,
             Vector3 cameraForward,
             bool cameraOrthographic,
@@ -4847,7 +5941,7 @@ namespace Basis.ImagePickup
                 return true;
 
             // Use the camera's own culling mask so geometry it cannot render does not occlude.
-            int layerMask = camera.cullingMask & Physics.DefaultRaycastLayers;
+            int layerMask = cameraCullingMask & Physics.DefaultRaycastLayers;
             int hitCount = Physics.RaycastNonAlloc(
                 origin,
                 direction,
@@ -4902,6 +5996,7 @@ namespace Basis.ImagePickup
             _visibilityCameraPositions.Clear();
             _visibilityCameraForwards.Clear();
             _visibilityCameraOrthographic.Clear();
+            _visibilityCameraCullingMasks.Clear();
             for (int i = 0; i < cameraCount; i++)
             {
                 Camera camera = _visibilityCameras[i];
@@ -4909,6 +6004,7 @@ namespace Basis.ImagePickup
                 _visibilityCameraPositions.Add(cameraPosition);
                 _visibilityCameraForwards.Add(cameraRotation * Vector3.forward);
                 _visibilityCameraOrthographic.Add(camera.orthographic);
+                _visibilityCameraCullingMasks.Add(camera.cullingMask);
                 GeometryUtility.CalculateFrustumPlanes(camera, _visibilityFrustums[i]);
             }
         }

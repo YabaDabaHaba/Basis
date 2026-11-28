@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.Scripts.BasisSdk.Helpers;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Drivers;
@@ -14,34 +15,36 @@ using UnityEngine.InputSystem.Users;
 
 namespace Basis.Scripts.Device_Management.Devices.Desktop
 {
-    public static class BasisLocalInputActions
+    [AutoStaticsCleanup]
+    public static partial class BasisLocalInputActions
     {
         public static InputActionAsset Asset;
 
-        public static InputAction MoveAction;
-        public static InputAction LookAction;
-        public static InputAction JumpAction;
-        public static InputAction CrouchAction;
-        public static InputAction RunButton;
-        public static InputAction Escape;
-        public static InputAction Tab;
-        public static InputAction PrimaryButtonGetState;
-        public static InputAction PointerAction;
+        [NoAutoStaticsCleanup] public static InputAction MoveAction;
+        [NoAutoStaticsCleanup] public static InputAction LookAction;
+        [NoAutoStaticsCleanup] public static InputAction JumpAction;
+        [NoAutoStaticsCleanup] public static InputAction CrouchAction;
+        [NoAutoStaticsCleanup] public static InputAction ProneAction;
+        [NoAutoStaticsCleanup] public static InputAction RunButton;
+        [NoAutoStaticsCleanup] public static InputAction Escape;
+        [NoAutoStaticsCleanup] public static InputAction Tab;
+        [NoAutoStaticsCleanup] public static InputAction PrimaryButtonGetState;
+        [NoAutoStaticsCleanup] public static InputAction PointerAction;
 
-        public static InputAction DesktopSwitch;
-        public static InputAction VRSwitch;
-        public static InputAction XRSwitch;
+        [NoAutoStaticsCleanup] public static InputAction DesktopSwitch;
+        [NoAutoStaticsCleanup] public static InputAction VRSwitch;
+        [NoAutoStaticsCleanup] public static InputAction XRSwitch;
 
-        public static InputAction LeftMousePressed;
-        public static InputAction RightMousePressed;
-        public static InputAction MiddleMouseScroll;
-        public static InputAction MiddleMouseScrollClick;
+        [NoAutoStaticsCleanup] public static InputAction LeftMousePressed;
+        [NoAutoStaticsCleanup] public static InputAction RightMousePressed;
+        [NoAutoStaticsCleanup] public static InputAction MiddleMouseScroll;
+        [NoAutoStaticsCleanup] public static InputAction MiddleMouseScrollClick;
 
-        public static InputAction MoveLocalUpDown;
-        public static InputAction OpenChat;
-        public static InputAction ToggleMicMute;
-        public static InputAction ToggleThirdPerson;
-        public static InputAction CameraZoomAction;
+        [NoAutoStaticsCleanup] public static InputAction MoveLocalUpDown;
+        [NoAutoStaticsCleanup] public static InputAction OpenChat;
+        [NoAutoStaticsCleanup] public static InputAction ToggleMicMute;
+        [NoAutoStaticsCleanup] public static InputAction ToggleThirdPerson;
+        [NoAutoStaticsCleanup] public static InputAction CameraZoomAction;
 
         public static float MouseSensitivity = 1f;
         public static float JoystickSensitivity = 1f;
@@ -123,6 +126,7 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             LookAction = map.FindAction("Look Delta", throwIfNotFound: true);
             JumpAction = map.FindAction("Jump", throwIfNotFound: true);
             CrouchAction = map.FindAction("Crouch", throwIfNotFound: true);
+            ProneAction = map.FindAction("Prone", throwIfNotFound: true);
             RunButton = map.FindAction("Running", throwIfNotFound: true);
             Escape = map.FindAction("Escape", throwIfNotFound: true);
             Tab = map.FindAction("Tab", throwIfNotFound: true);
@@ -162,6 +166,7 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             LookAction.Enable();
             JumpAction.Enable();
             CrouchAction.Enable();
+            ProneAction.Enable();
             RunButton.Enable();
             Escape.Enable();
             Tab.Enable();
@@ -187,6 +192,7 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             LookAction?.Disable();
             JumpAction?.Disable();
             CrouchAction?.Disable();
+            ProneAction?.Disable();
             RunButton?.Disable();
             Escape?.Disable();
             Tab?.Disable();
@@ -209,6 +215,8 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
 
             CrouchAction.performed += OnCrouchPerformed;
             CrouchAction.canceled += OnCrouchCancelled;
+
+            ProneAction.performed += OnPronePerformed;
 
             MoveAction.performed += OnMoveActionPerformed;
             MoveAction.canceled += OnMoveActionCancelled;
@@ -277,6 +285,7 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
         {
             SafeRemoveCallbacks(PointerAction, OnPointerPerformed, OnPointerCancelled);
             SafeRemoveCallbacks(CrouchAction, OnCrouchPerformed, OnCrouchCancelled);
+            SafeRemoveCallbacks(ProneAction, OnPronePerformed);
             SafeRemoveCallbacks(MoveAction, OnMoveActionPerformed, OnMoveActionCancelled);
             SafeRemoveCallbacks(LookAction, OnLookActionPerformed, OnLookActionCancelled);
             SafeRemoveCallbacks(JumpAction, OnJumpActionPerformed, OnJumpActionCancelled);
@@ -401,14 +410,16 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
                 return;
             }
 
-            if (LocalCharacterDriver.CurrentModeKind == BasisLocalCharacterDriver.Mode.Fly)
+            if (BasisLocomotionOverrides.Resolve().Has(BasisLocomotionField.Mode))
             {
-                LocalCharacterDriver.SetMode(BasisLocalCharacterDriver.Mode.Walk);
+                BasisDebug.Log("Fly toggle ignored: the movement mode is currently overridden.");
+                return;
             }
-            else
-            {
-                LocalCharacterDriver.SetMode(BasisLocalCharacterDriver.Mode.Fly);
-            }
+
+            LocalCharacterDriver.BaselineMode = LocalCharacterDriver.CurrentModeKind == BasisLocalCharacterDriver.Mode.Fly
+                ? BasisLocalCharacterDriver.Mode.Walk
+                : BasisLocalCharacterDriver.Mode.Fly;
+            LocalCharacterDriver.SetMode(LocalCharacterDriver.BaselineMode);
         }
 
         public static void OnJumpActionCancelled(InputAction.CallbackContext ctx)
@@ -440,6 +451,13 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
             LocalCharacterDriver.UpdateMovementSpeed(IsRunHeld);
         }
 
+        public static void OnPronePerformed(InputAction.CallbackContext ctx)
+        {
+            if (BasisInputModuleHandler.Instance != null && BasisInputModuleHandler.Instance.IsTyping())
+                return;
+            LocalCharacterDriver.ProneToggle();
+        }
+
         public static void OnRunStarted(InputAction.CallbackContext ctx)
         {
             IsRunHeld = ctx.interaction is not TapInteraction || !IsRunHeld;
@@ -463,16 +481,28 @@ namespace Basis.Scripts.Device_Management.Devices.Desktop
         {
             if (BasisInputModuleHandler.Instance == null || BasisInputModuleHandler.Instance.IsTyping() == false)
             {
-                SettingsProvider.OpenToTab("settings.tab.chat");
+                SettingsProvider.OpenToTab("settings.tab.chatui");
             }
         }
 
         public static void OnOpenChatCancelled(InputAction.CallbackContext ctx) { }
 
+        private static bool IsShortcutModifierHeld()
+        {
+            Keyboard keyboard = Keyboard.current;
+            if (keyboard == null)
+                return false;
+
+            return keyboard.ctrlKey.isPressed || keyboard.leftCommandKey.isPressed || keyboard.rightCommandKey.isPressed;
+        }
+
         public static void OnToggleMicMutePerformed(InputAction.CallbackContext ctx)
         {
 #if !BASIS_DISABLE_MICROPHONE
             if (BasisInputModuleHandler.Instance != null && BasisInputModuleHandler.Instance.IsTyping())
+                return;
+
+            if (IsShortcutModifierHeld())
                 return;
 
             switch (SMDMicrophone.Current.TalkMode)

@@ -648,7 +648,7 @@ GameObject:
   - component: {fileID: 3862822240176920585}
   - component: {fileID: 2162034001241313835}
   - component: {fileID: 8448445719509802784}
-  m_Layer: 8
+  m_Layer: 11
   m_Name: ' Camera PP'
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -1159,7 +1159,7 @@ GameObject:
   - component: {fileID: 8341825270649406967}
   - component: {fileID: 138172265524768872}
   - component: {fileID: 6274092639850310123}
-  m_Layer: 8
+  m_Layer: 11
   m_Name: BasisCamera
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -2877,7 +2877,7 @@ GameObject:
   - component: {fileID: 5179867508575954381}
   - component: {fileID: 8280212263386802300}
   - component: {fileID: 3711318573083370660}
-  m_Layer: 8
+  m_Layer: 11
   m_Name: Overlay Image
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -3975,7 +3975,8 @@ GameObject:
   - component: {fileID: 213217111355778505}
   - component: {fileID: 3733254523009507069}
   - component: {fileID: 3294614558523437359}
-  m_Layer: 8
+  - component: {fileID: 7719236147771000001}
+  m_Layer: 11
   m_Name: Camera
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -4066,10 +4067,10 @@ MonoBehaviour:
   m_RequiresOpaqueTextureOption: 2
   m_CameraType: 0
   m_Cameras: []
-  m_RendererIndex: 1
+  m_RendererIndex: -1
   m_VolumeLayerMask:
     serializedVersion: 2
-    m_Bits: 256
+    m_Bits: 2048
   m_VolumeTrigger: {fileID: 3862822240176920585}
   m_VolumeFrameworkUpdateModeOption: 2
   m_RenderPostProcessing: 1
@@ -4093,6 +4094,23 @@ MonoBehaviour:
     m_VarianceClampScale: 0.9
     m_ContrastAdaptiveSharpening: 0
   m_Version: 2
+--- !u!114 &7719236147771000001
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 5113403265153328500}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 9e1b7a2d0d5a4f4eae42f2f9e0c3a1b7, type: 3}
+  m_Name:
+  m_EditorClassIdentifier:
+  UseWorldFog: 0
+  SuppressFog: 0
+  WorldVolumeLayerMask:
+    serializedVersion: 2
+    m_Bits: 1
 --- !u!1 &5319615029723065829
 GameObject:
   m_ObjectHideFlags: 0
@@ -4568,7 +4586,7 @@ GameObject:
   - component: {fileID: 1849650170420533500}
   - component: {fileID: 1045180460938415514}
   - component: {fileID: 3979263900647468684}
-  m_Layer: 8
+  m_Layer: 11
   m_Name: CursorPreviewScreen
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -5472,7 +5490,7 @@ GameObject:
   serializedVersion: 6
   m_Component:
   - component: {fileID: 4443430006390566858}
-  m_Layer: 8
+  m_Layer: 11
   m_Name: orientationSource
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -6028,7 +6046,7 @@ GameObject:
   - component: {fileID: 7645383868568982598}
   - component: {fileID: 6965530686622236972}
   - component: {fileID: 931780104200720558}
-  m_Layer: 8
+  m_Layer: 11
   m_Name: BasisCameraImagePreview
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -6353,7 +6371,7 @@ GameObject:
   - component: {fileID: 6265056561024954311}
   - component: {fileID: 6723639694777943521}
   - component: {fileID: 888522258817766430}
-  m_Layer: 8
+  m_Layer: 11
   m_Name: Player Held Camera
   m_TagString: Untagged
   m_Icon: {fileID: 0}
@@ -6444,8 +6462,8 @@ MonoBehaviour:
     m_PersistentCalls:
       m_Calls: []
   enableScaleWithGesture: 0
-  minScalePercent: 50
-  maxScalePercent: 200
+  minScalePercent: 25
+  maxScalePercent: 400
   constrainToAxis: 3
   positiveTravelLimit: 0.2
   negativeTravelLimit: 0
@@ -6497,31 +6515,29 @@ MonoBehaviour:
   autoLevelStrength: 2
   cinematicDamping: 0.8
   useVRHandheldSmoothing: 0
-  onlySmoothWhenStreamingToDesktop: 1
-  vrHandheldPositionSmoothing: 20
-  vrHandheldRotationSmoothing: 5
+  vrHandheldPositionDamping: 0.2
+  vrHandheldYawDamping: 0.9
+  vrHandheldPitchDamping: 0.9
+  vrHandheldRollDamping: 0.9
+  zoomStabilization: 1
+  zoomStabilizationResponse: 1
+  zoomStabilizationMinScale: 0.35
+  zoomStabilizationMaxScale: 4
   cameraPinConstraint:
     rid: -2
   flyCamera:
     rid: -2
   desktopScreenFitFraction: 0.85
   desktopEyeDistanceScale: 0.325
-  autoFollowEnabled: 0
-  autoFollowPositionOffset: {x: 0.5, y: 0, z: 1.4}
-  autoFollowRotationOffset: {x: 0, y: 0, z: 0}
-  autoFollowPlayspace: 1
-  autoFollowLookAtPlayer: 1
-  autoFollowLookAtHeightOffset: 0
-  autoFollowLateralTracking: 0.5
-  autoFollowPositionSmoothing: 4
-  autoFollowRotationSmoothing: 6
-  autoFollowTeleportDistance: 10
   autoFocusFollowSubject: 0
   followTargetPlayerId: 0
+  followTargetBound: 0
   CameraData: {fileID: 3294614558523437359}
   captureCamera: {fileID: 3733254523009507069}
+  VolumetricFogSource: {fileID: 7719236147771000001}
   Renderer: {fileID: 931780104200720558}
   Material: {fileID: 2100000, guid: 13bfd380801cfc1449238ef97ddc96df, type: 2}
+  TransparentVideoOutputShader: {fileID: 4800000, guid: 1f6cc7f984c4455896ef69d16c27c2aa, type: 3}
   countdownText: {fileID: 5389091222116337142}
   HandHeld:
     TakePhotoButton: {fileID: 1407687627588872993}
@@ -6569,7 +6585,6 @@ MonoBehaviour:
   depth: 24
   msaaSamples: 2
   InstanceID: 0
-  enableRecordingView: 0
   MetaData:
     Profile: {fileID: 11400000, guid: 49fa3e3e4ae0a5a43985fc094a849f4a, type: 2}
     tonemapping: {fileID: 0}
@@ -6588,13 +6603,6 @@ MonoBehaviour:
   pano360CubeFaceSize: 0
   pano360StereoSeparation: 0.064
   showFollowPip: 1
-  previewScreenSideOffset: 0.35
-  previewScreenWidth: 0.45
-  previewScreenMinScalePercent: 40
-  previewScreenMaxScalePercent: 1200
-  previewScreenReferenceDistance: 0.5
-  previewScreenMinDistance: 0.4
-  previewScreenMaxDistance: 1.5
   references:
     version: 2
     RefIds:

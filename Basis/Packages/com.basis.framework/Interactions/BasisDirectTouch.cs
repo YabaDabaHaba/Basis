@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Common;
@@ -20,7 +21,8 @@ namespace Basis.Scripts.BasisSdk.Interactions
     /// Touch flow per hand:
     ///   None ─▶ Hovering ─▶ Pressing ─▶ release ─▶ Hovering / None
     /// </summary>
-    public class BasisDirectTouch
+    [AutoStaticsCleanup]
+    public partial class BasisDirectTouch
     {
         // ── Geometry ────────────────────────────────────────────────────
         // User-tunable via BasisSettingsDefaults (VR Finger Touch settings);
@@ -38,6 +40,9 @@ namespace Basis.Scripts.BasisSdk.Interactions
         public static float ReleaseDistance = 0.025f;
         [Tooltip("Touch is disabled while the touch finger's curl is below this (extended ≈ 0.75, fist ≈ -1)")]
         public static float FistCurlThreshold = 0f;
+        // Two panels this close to the fingertip are coplanar as far as a finger is concerned, so
+        // which one it reaches first stops being a meaningful question and draw order answers it.
+        private const float CoplanarPanelTolerance = 0.001f;
 
         // ── Scroll ─────────────────────────────────────────────────────
         public static float ScrollSensitivity = 800f;
@@ -60,7 +65,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
 
         // ── Internals ──────────────────────────────────────────────────
         private const int k_MaxHovered = 32;
-        private static readonly Collider[] _hitBuffer = new Collider[16];
+        [NoAutoStaticsCleanup] private static readonly Collider[] _hitBuffer = new Collider[16];
         private static LayerMask _uiMask;
 
         // Fixed two slots: [0] = left, [1] = right
@@ -365,6 +370,29 @@ namespace Basis.Scripts.BasisSdk.Interactions
         // Core touch logic
         // ================================================================
 
+        /// <summary>
+        /// Picks between two touchable canvases. Normally the nearer one to the fingertip wins,
+        /// but a popup opened over a page sits at the same depth as it, and OverlapSphereNonAlloc
+        /// returns that tie in no particular order — so panels stacked on one layer fall back to
+        /// the order they are drawn in, and the popup is the one that gets poked.
+        /// </summary>
+        public static bool IsBetterTouchTarget(Canvas candidate, float candidateDistance, Canvas best, float bestDistance)
+        {
+            if (best == null)
+            {
+                return true;
+            }
+
+            if (candidate.gameObject.layer == best.gameObject.layer &&
+                Mathf.Abs(candidateDistance - bestDistance) <= CoplanarPanelTolerance &&
+                candidate.sortingOrder != best.sortingOrder)
+            {
+                return candidate.sortingOrder > best.sortingOrder;
+            }
+
+            return candidateDistance < bestDistance;
+        }
+
         private void ProcessTouch(FingerTouchState st, BasisInput input)
         {
             Vector3 tip = GetFingertip(input);
@@ -398,7 +426,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
                 Canvas c = col.GetComponent<Canvas>();
                 if (c == null) c = col.GetComponentInParent<Canvas>();
                 if (c == null) continue;
-                if (d < bestD) { bestD = d; best = c; }
+                if (IsBetterTouchTarget(c, d, best, bestD)) { bestD = d; best = c; }
             }
 
             if (bestPanel != null && (best == null || bestPanelD <= bestD))
@@ -440,6 +468,13 @@ namespace Basis.Scripts.BasisSdk.Interactions
             if (cam == null) return;
 
             GameObject graphic = FindGraphic(best, proj, cam);
+
+            // A panel still inside its open dead time is not there as far as touch is
+            // concerned, so a finger already travelling toward it cannot poke it through.
+            if (graphic != null && BasisPanelInputDelay.IsSuppressed(graphic))
+            {
+                graphic = null;
+            }
 
             switch (st.Phase)
             {
@@ -657,6 +692,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
             WriteEventData(st, surf, cam);
 
             var ed = st.EventData;
+
             ed.pressPosition = ed.position;
             ed.pointerPressRaycast = ed.pointerCurrentRaycast;
             ed.eligibleForClick = true;
@@ -668,6 +704,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
             if (sel != EventSystem.current.currentSelectedGameObject)
                 EventSystem.current.SetSelectedGameObject(sel, ed);
 
+            BasisUserActivation.Note(target);
             GameObject pressed = ExecuteEvents.ExecuteHierarchy(target, ed, ExecuteEvents.pointerDownHandler);
             if (pressed == null)
                 pressed = ExecuteEvents.GetEventHandler<IPointerClickHandler>(target);
@@ -739,6 +776,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
                 GameObject ch = ExecuteEvents.GetEventHandler<IPointerClickHandler>(st.Target);
                 if (ch == ed.pointerPress)
                 {
+                    BasisUserActivation.Note(ed.pointerPress);
                     ExecuteEvents.Execute(ed.pointerPress, ed, ExecuteEvents.pointerClickHandler);
                     PlayTouchHaptic(input, ClickHapticDuration, ClickHapticAmplitude, ClickHapticFrequency);
                 }

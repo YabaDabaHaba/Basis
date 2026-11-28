@@ -1,8 +1,10 @@
+using Unity.Scripting.LifecycleManagement;
 using Basis.BasisUI;
 using Basis.Scripts.BasisSdk.Players;
 using Basis.Scripts.Device_Management.Devices;
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace Basis.Scripts.BasisSdk.Interactions
@@ -12,8 +14,9 @@ namespace Basis.Scripts.BasisSdk.Interactions
     /// Provides hover, interact, and influence event management for input devices.
     /// Requires a <see cref="Rigidbody"/> if using trigger-based hover spheres.
     /// </summary>
+    [AutoStaticsCleanup]
     [Serializable]
-    public abstract class BasisInteractableObject : MonoBehaviour
+    public abstract partial class BasisInteractableObject : MonoBehaviour
     {
         /// <summary>
         /// Collider references used for range checks and interaction.
@@ -26,6 +29,10 @@ namespace Basis.Scripts.BasisSdk.Interactions
 
         private Collider[] _resolvedColliders;
         private GameObject[] _resolvedColliderObjects;
+
+        private const int ColliderOwnerSweepWatermark = 4096;
+        private static readonly Dictionary<Collider, BasisInteractableObject> ColliderOwners = new Dictionary<Collider, BasisInteractableObject>();
+        private static readonly List<Collider> ColliderOwnerSweepBuffer = new List<Collider>();
 
         /// <summary>
         /// Collection of input sources bound to this interactable.
@@ -96,6 +103,12 @@ namespace Basis.Scripts.BasisSdk.Interactions
             PrimaryButtonGetState = 7,
             SystemOrMenuButton = 8,
             GripButton = 9,
+            PrimaryButtonTouch = 10,
+            SecondaryButtonTouch = 11,
+            Primary2DAxisTouch = 12,
+            Secondary2DAxisTouch = 13,
+            TriggerTouch = 14,
+            ThumbrestTouch = 15,
         }
         public bool HasState(BasisInputState state, BasisInputKey Key)
         {
@@ -103,11 +116,11 @@ namespace Basis.Scripts.BasisSdk.Interactions
             {
                 case BasisInputKey.Trigger:
                     // Fire when main trigger is fully pressed
-                    return state.Trigger >= 0.9f;
+                    return state.Trigger >= BasisTriggerPressure.InteractableObjectIsTriggered;
 
                 case BasisInputKey.SecondaryTrigger:
                     // Fire when secondary trigger is fully pressed
-                    return state.SecondaryTrigger >= 0.9f;
+                    return state.SecondaryTrigger >= BasisTriggerPressure.InteractableObjectIsSecondaryTriggered;
 
                 case BasisInputKey.Primary2DAxis:
                     // Axis has state if it's non-zero (already deadzoned in BasisInputState)
@@ -133,6 +146,24 @@ namespace Basis.Scripts.BasisSdk.Interactions
 
                 case BasisInputKey.GripButton:
                     return state.GripButton;
+
+                case BasisInputKey.PrimaryButtonTouch:
+                    return state.PrimaryButtonTouch;
+
+                case BasisInputKey.SecondaryButtonTouch:
+                    return state.SecondaryButtonTouch;
+
+                case BasisInputKey.Primary2DAxisTouch:
+                    return state.Primary2DAxisTouch;
+
+                case BasisInputKey.Secondary2DAxisTouch:
+                    return state.Secondary2DAxisTouch;
+
+                case BasisInputKey.TriggerTouch:
+                    return state.TriggerTouch;
+
+                case BasisInputKey.ThumbrestTouch:
+                    return state.ThumbrestTouch;
 
                 default:
                     BasisDebug.LogError($"Unsupported BasisInputKey: {InputKey}");
@@ -253,6 +284,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
         /// </summary>
         public virtual void OnDestroy()
         {
+            UnregisterColliderOwners();
             BasisLocalPlayer.OnLocalPlayerInitialized -= SetupInputs;
             var Devices = Basis.Scripts.Device_Management.BasisDeviceManagement.Instance.AllInputDevices;
             Devices.OnListAdded -= OnInputAdded;
@@ -315,7 +347,11 @@ namespace Basis.Scripts.BasisSdk.Interactions
                 // not the player's: this is a world-space distance test, and SelectedScaledPlayerHeight is
                 // the real human's eye height, which does not move when the avatar is scaled — so on a
                 // 0.5x avatar the reach bonus was roughly its entire body height.
-                extraReach = BasisHeightDriver.SelectedScaledAvatarHeight / 2;
+                extraReach = BasisHeightDriver.ScaledAvatarEyeHeight / 2;
+            }
+            else
+            {
+                interactRange *= Mathf.Max(1f, BasisHeightDriver.AvatarToDefaultRatioScaledWithAvatarScale);
             }
             float limit = interactRange + extraReach;
             return limit >= 0f && (GetClosestPoint(source) - source).sqrMagnitude <= limit * limit;
@@ -406,6 +442,8 @@ namespace Basis.Scripts.BasisSdk.Interactions
         /// </summary>
         public void RefreshColliders()
         {
+            UnregisterColliderOwners();
+
             Collider[] colliders = ScanColliders();
             GameObject[] owners = new GameObject[colliders.Length];
             for (int i = 0; i < colliders.Length; i++)
@@ -416,6 +454,113 @@ namespace Basis.Scripts.BasisSdk.Interactions
 
             _resolvedColliderObjects = owners;
             _resolvedColliders = colliders;
+
+            RegisterColliderOwners();
+        }
+
+        /// <summary>
+        /// Maps every resolved collider back to the interactable that owns it, so the per-frame target
+        /// search resolves a physics hit with one dictionary lookup instead of walking the hierarchy.
+        /// A miss means the collider is not part of any interactable's resolved set.
+        /// </summary>
+        public static BasisInteractableObject OwnerOfCollider(Collider collider)
+        {
+            if (collider == null)
+            {
+                return null;
+            }
+            if (!ColliderOwners.TryGetValue(collider, out BasisInteractableObject owner))
+            {
+                return null;
+            }
+            if (owner == null)
+            {
+                ColliderOwners.Remove(collider);
+                return null;
+            }
+            return owner;
+        }
+
+        /// <summary>
+        /// Whether the collider is part of some interactable's body, including one whose Awake never ran.
+        /// Used to keep interactable geometry transparent to the pointer search rather than blocking it.
+        /// </summary>
+        public static bool BelongsToInteractable(Collider collider)
+        {
+            if (collider == null)
+            {
+                return false;
+            }
+            if (OwnerOfCollider(collider) != null)
+            {
+                return true;
+            }
+            BasisInteractableObject ancestor = collider.GetComponentInParent<BasisInteractableObject>(true);
+            if (ancestor == null)
+            {
+                return false;
+            }
+            if (ancestor._resolvedColliders == null)
+            {
+                ancestor.RefreshColliders();
+            }
+            return true;
+        }
+
+        private void RegisterColliderOwners()
+        {
+            Collider[] colliders = _resolvedColliders;
+            if (colliders == null)
+            {
+                return;
+            }
+            for (int i = 0; i < colliders.Length; i++)
+            {
+                Collider col = colliders[i];
+                if (col != null)
+                {
+                    ColliderOwners[col] = this;
+                }
+            }
+            SweepColliderOwners();
+        }
+
+        private void UnregisterColliderOwners()
+        {
+            Collider[] colliders = _resolvedColliders;
+            if (colliders == null)
+            {
+                return;
+            }
+            for (int i = 0; i < colliders.Length; i++)
+            {
+                Collider col = colliders[i];
+                if (col != null && ColliderOwners.TryGetValue(col, out BasisInteractableObject owner) && ReferenceEquals(owner, this))
+                {
+                    ColliderOwners.Remove(col);
+                }
+            }
+        }
+
+        private static void SweepColliderOwners()
+        {
+            if (ColliderOwners.Count < ColliderOwnerSweepWatermark)
+            {
+                return;
+            }
+            ColliderOwnerSweepBuffer.Clear();
+            foreach (KeyValuePair<Collider, BasisInteractableObject> pair in ColliderOwners)
+            {
+                if (pair.Key == null || pair.Value == null)
+                {
+                    ColliderOwnerSweepBuffer.Add(pair.Key);
+                }
+            }
+            for (int i = 0; i < ColliderOwnerSweepBuffer.Count; i++)
+            {
+                ColliderOwners.Remove(ColliderOwnerSweepBuffer[i]);
+            }
+            ColliderOwnerSweepBuffer.Clear();
         }
 
         /// <summary>
@@ -429,7 +574,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
             return input.CurrentInputState.GripButton ||
                 input.TryGetRole(out var role) &&
                 role == Basis.Scripts.TransformBinders.BoneControl.BasisBoneTrackedRole.CenterEye &&
-                input.CurrentInputState.Trigger == 1;
+                input.CurrentInputState.Trigger >= BasisTriggerPressure.InteractableObject;
         }
 
         /// <summary>
@@ -464,7 +609,7 @@ namespace Basis.Scripts.BasisSdk.Interactions
             }
 
             // Did we hit UI?
-            if (input.BasisUIRaycast.HadRaycastUITarget)
+            if (PointerClaimedByUI(input))
             {
             //    BasisDebug.Log("UI Raycast target was hit", BasisDebug.LogTag.System);
                 return false;
@@ -609,6 +754,16 @@ namespace Basis.Scripts.BasisSdk.Interactions
         public virtual bool IsInfluencable(BasisInput input)
         {
             return InteractableEnabled && (CanHover(input) || CanInteract(input));
+        }
+
+        public virtual bool PointerClaimedByUI(BasisInput input)
+        {
+            return input.BasisUIRaycast != null && input.BasisUIRaycast.HadRaycastUITarget;
+        }
+
+        public virtual float RayReach(float defaultReach)
+        {
+            return defaultReach;
         }
 
         /// <summary>

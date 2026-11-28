@@ -24,6 +24,7 @@ namespace UnityEngine.Rendering.Universal.Internal
 
         private class PassData
         {
+            internal System.IntPtr basisVrs;
             internal UniversalCameraData cameraData;
             internal UniversalLightData lightData;
             internal UniversalShadowData shadowData;
@@ -48,7 +49,12 @@ namespace UnityEngine.Rendering.Universal.Internal
                 passData.cameraData = cameraData;
                 passData.lightData = lightData;
                 passData.shadowData = shadowData;
+                passData.gbuffer = gbuffer;
 
+                if (resourceData.exposureMultiplier.IsValid())
+                {
+                    builder.UseTexture(resourceData.exposureMultiplier, AccessFlags.Read);
+                }
                 builder.SetRenderAttachment(color, 0, AccessFlags.Write);
                 builder.SetRenderAttachmentDepth(depth, AccessFlags.ReadWrite);
                 passData.deferredLights = m_DeferredLights;
@@ -58,14 +64,27 @@ namespace UnityEngine.Rendering.Universal.Internal
                     if (i == m_DeferredLights.GBufferLightingIndex)
                         continue;
 
-                    builder.SetInputAttachment(gbuffer[i], idx++); 
+                    builder.SetInputAttachment(gbuffer[i], idx++);
                 }
 
                 builder.AllowGlobalStateModification(true);
 
+#if ENABLE_VR && ENABLE_XR_MODULE
+                if (cameraData.xr.enabled)
+                {
+                    bool passSupportsFoveation = cameraData.xrUniversal.canFoveateIntermediatePasses || resourceData.isActiveTargetBackBuffer;
+                    builder.EnableFoveatedRasterization(
+                        cameraData.xr.supportsFoveatedRendering && passSupportsFoveation);
+                }
+#endif
+
+                passData.basisVrs = UniversalShadingRateData.TryBind(builder, frameData);
+
                 builder.SetRenderFunc(static (PassData data, RasterGraphContext context) =>
                 {
-                    data.deferredLights.ExecuteDeferredPass(context.cmd, data.cameraData, data.lightData, data.shadowData, data.gbuffer);
+                    UniversalShadingRateData.BeginNative(context.cmd, data.basisVrs);
+                    data.deferredLights.ExecuteDeferredPass(context.cmd, data.cameraData, data.lightData, data.shadowData, data.gbuffer, context);
+                    UniversalShadingRateData.EndNative(context.cmd, data.basisVrs);
                 });
             }
         }

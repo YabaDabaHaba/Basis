@@ -1,3 +1,4 @@
+using Unity.Scripting.LifecycleManagement;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -6,9 +7,12 @@ using System.Threading.Tasks;
 using Basis.Editor.Localization;
 using Basis.Scripts.BasisSdk;
 using UnityEditor;
+using UnityEditor.Build;
+using UnityEditor.Build.Reporting;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
+[NoAutoStaticsCleanup]
 public static class BasisAssetBundlePipeline
 {
     // Define static delegates
@@ -26,18 +30,24 @@ public static class BasisAssetBundlePipeline
     public static AfterBuildHandler OnAfterBuildScene;
     public static BuildErrorHandler OnBuildErrorScene;
 
-    public static async Task<(bool, (BasisBundleGenerated, AssetBundleBuilder.InformationHash))>
-    BuildAssetBundle(GameObject originalPrefab, BasisAssetBundleObject settings, string Password, BuildTarget Target, string buildId)
+    private static BasisBundleContentKind ResolveContentKind(bool isScene, GameObject asset)
     {
-        return await BuildAssetBundle(false, originalPrefab, new Scene(), settings, Password, Target, buildId);
+        if (isScene) return BasisBundleContentKind.Scene;
+        if (asset != null && asset.GetComponent<BasisAvatar>() != null) return BasisBundleContentKind.Avatar;
+        return BasisBundleContentKind.Prop;
+    }
+     public static async Task<(bool, BasisBundleBuild.BasisBundleBuildResult)>
+    BuildAssetBundle(GameObject originalPrefab, BasisAssetBundleObject settings, string Password, BuildTarget Target, string buildId, bool bakeFarLod = false)
+    {
+        return await BuildAssetBundle(false, originalPrefab, new Scene(), settings, Password, Target, buildId, bakeFarLod);
     }
 
-    public static async Task<(bool, (BasisBundleGenerated, AssetBundleBuilder.InformationHash))>
+    public static async Task<(bool, BasisBundleBuild.BasisBundleBuildResult)>
     BuildAssetBundle(Scene scene, BasisAssetBundleObject settings, string Password, BuildTarget Target, string buildId)
     {
         return await BuildAssetBundle(true, null, scene, settings, Password, Target, buildId);
     }
-    public static async Task<(bool, (BasisBundleGenerated, AssetBundleBuilder.InformationHash))>
+    public static async Task<(bool, BasisBundleBuild.BasisBundleBuildResult)>
   BuildAssetBundle(
       bool isScene,
       GameObject asset,
@@ -45,7 +55,8 @@ public static class BasisAssetBundlePipeline
       BasisAssetBundleObject settings,
       string Password,
       BuildTarget Target,
-      string Folder)
+      string Folder,
+      bool bakeFarLod = false)
     {
         if (EditorUserBuildSettings.activeBuildTarget != Target)
         {
@@ -62,13 +73,18 @@ public static class BasisAssetBundlePipeline
         string uniqueID = null;
         GameObject prefab = null;
         BasisSceneBuildName sceneBuildName = null;
+        string farLodBase64 = null;
+        BasisBundleContentKind contentKind = ResolveContentKind(isScene, asset);
+        BasisBundleGraphicsStateBuilder.BuildInputs graphicsStateInputs = null;
 
         try
         {
+            BasisBundleConnector.BasisMetaData meta;
             if (isScene)
             {
                 if (settings.RebakeOcclusionCulling)
                 {
+#pragma warning disable 618
                     if (settings.RebakeOcclusionCullingInThese.Contains(Target))
                     {
                         StaticOcclusionCulling.Compute();
@@ -77,9 +93,12 @@ public static class BasisAssetBundlePipeline
                     {
                         StaticOcclusionCulling.Clear();
                     }
+#pragma warning restore 618
                 }
 
                 OnBeforeBuildScene?.Invoke(scene, settings);
+                meta = BasisBundleBuild.GenerateSceneMetaData(scene);
+                graphicsStateInputs = BasisBundleGraphicsStateBuilder.CollectInputs(scene);
                 sceneBuildName = BasisSceneBuildName.Assign(scene);
                 if (sceneBuildName == null)
                 {
@@ -94,6 +113,12 @@ public static class BasisAssetBundlePipeline
                 DestroyEditorOnlyInAvatar(prefab);
                 OnBeforeBuildPrefab?.Invoke(prefab, settings);
                 PostProcessAvatar(prefab);
+                meta = BasisBundleBuild.GenerateMetaData(prefab);
+                graphicsStateInputs = BasisBundleGraphicsStateBuilder.CollectInputs(prefab);
+                if (bakeFarLod && contentKind == BasisBundleContentKind.Avatar)
+                {
+                    farLodBase64 = BasisBundleBuild.GenerateFarLod(prefab);
+                }
 
                 assetPath = TemporaryStorageHandler.SavePrefabToTemporaryStorage(prefab, settings, ref wasModified, out uniqueID);
 
@@ -117,9 +142,12 @@ public static class BasisAssetBundlePipeline
                     targetDirectory,
                     settings,
                     uniqueID,
-                    isScene ? "Scene" : "GameObject",
+                    isScene ? BasisBundleConnector.SceneAssetMode : BasisBundleConnector.GameObjectAssetMode,
                     Password,
-                    Target);
+                    Target,
+                    contentKind,
+                    true,
+                    graphicsStateInputs);
 
             TemporaryStorageHandler.ClearTemporaryStorage(settings.TemporaryStorage);
             AssetDatabase.Refresh();
@@ -131,12 +159,12 @@ public static class BasisAssetBundlePipeline
             BuildTarget buildTarget = EditorUserBuildSettings.activeBuildTarget;
             BuildTargetGroup targetGroup = BuildPipeline.GetBuildTargetGroup(buildTarget);
             var namedBuildTarget = UnityEditor.Build.NamedBuildTarget.FromBuildTargetGroup(targetGroup);
-            if (ScriptingImplementation.Mono2x != PlayerSettings.GetScriptingBackend(namedBuildTarget))
+            if (targetGroup == BuildTargetGroup.Standalone && ScriptingImplementation.CoreCLR != PlayerSettings.GetScriptingBackend(namedBuildTarget))
             {
-                PlayerSettings.SetScriptingBackend(namedBuildTarget, ScriptingImplementation.Mono2x);
+                PlayerSettings.SetScriptingBackend(namedBuildTarget, ScriptingImplementation.CoreCLR);
             }
 
-            return new(true, value);
+            return new(true, new BasisBundleBuild.BasisBundleBuildResult(value.Item1, value.Item2, meta, farLodBase64));
         }
         catch (Exception ex)
         {
@@ -158,12 +186,12 @@ public static class BasisAssetBundlePipeline
             BuildTarget buildTarget = EditorUserBuildSettings.activeBuildTarget;
             BuildTargetGroup targetGroup = BuildPipeline.GetBuildTargetGroup(buildTarget);
             var namedBuildTarget = UnityEditor.Build.NamedBuildTarget.FromBuildTargetGroup(targetGroup);
-            if (ScriptingImplementation.Mono2x != PlayerSettings.GetScriptingBackend(namedBuildTarget))
+            if (targetGroup == BuildTargetGroup.Standalone && ScriptingImplementation.CoreCLR != PlayerSettings.GetScriptingBackend(namedBuildTarget))
             {
-                PlayerSettings.SetScriptingBackend(namedBuildTarget, ScriptingImplementation.Mono2x);
+                PlayerSettings.SetScriptingBackend(namedBuildTarget, ScriptingImplementation.CoreCLR);
             }
 
-            return new(false, (null, new AssetBundleBuilder.InformationHash()));
+            return new(false, new BasisBundleBuild.BasisBundleBuildResult(null, new AssetBundleBuilder.InformationHash(), default));
         }
         finally
         {
@@ -173,6 +201,7 @@ public static class BasisAssetBundlePipeline
 
     public static void PostProcessAvatar(GameObject prefab)
     {
+        StripContentPasswords(prefab);
         if (prefab.TryGetComponent<BasisAvatar>(out BasisAvatar avatar))
         {
             var processing = avatar.ProcessingAvatarOptions;
@@ -191,6 +220,16 @@ public static class BasisAssetBundlePipeline
             {
                 avatar.TransformStorage = BasisAvatarTransformStorage.CaptureFrom(animator);
             }
+        }
+    }
+
+    public static void StripContentPasswords(GameObject root)
+    {
+        BasisContentBase[] contents = root.GetComponentsInChildren<BasisContentBase>(true);
+        for (int Index = 0; Index < contents.Length; Index++)
+        {
+            contents[Index].UseCustomPassword = false;
+            contents[Index].UserSelectedPassword = string.Empty;
         }
     }
 
@@ -282,6 +321,18 @@ public static class BasisAssetBundlePipeline
             {
                 DestroyIfEditorOnlyRecursive(child.gameObject);
             }
+        }
+    }
+}
+public class BasisContentPasswordSceneStripper : IProcessSceneWithReport
+{
+    public int callbackOrder => 0;
+    public void OnProcessScene(Scene scene, BuildReport report)
+    {
+        GameObject[] roots = scene.GetRootGameObjects();
+        for (int Index = 0; Index < roots.Length; Index++)
+        {
+            BasisAssetBundlePipeline.StripContentPasswords(roots[Index]);
         }
     }
 }

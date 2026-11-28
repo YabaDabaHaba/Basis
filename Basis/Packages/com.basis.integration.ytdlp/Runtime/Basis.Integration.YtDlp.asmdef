@@ -4,6 +4,7 @@
     "references": [
         "BasisMediaPlayer",
         "BasisDebug",
+        "Basis.Integration.YtDlp.Core",
         "YtDlp.Runtime"
     ],
     "includePlatforms": [],
@@ -21,6 +22,11 @@
             "name": "com.basis.mediaplayer",
             "expression": "",
             "define": "BASIS_MEDIAPLAYER_EXISTS"
+        },
+        {
+            "name": "town.mr.ytdlp",
+            "expression": "",
+            "define": "YTDLP_EXISTS"
         },
         {
             "name": "com.yewnyx.ytdlp",
