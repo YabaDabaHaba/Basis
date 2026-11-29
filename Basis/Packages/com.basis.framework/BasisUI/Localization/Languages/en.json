@@ -5939,6 +5939,14 @@
       "value": "Menu Edge"
     },
     {
+      "key": "settings.chat.menuShrinksWithAvatar",
+      "value": "Menu Shrinks With Small Avatars"
+    },
+    {
+      "key": "settings.chat.menuShrinksWithAvatar.tooltip",
+      "value": "Off: the menu keeps its normal size on an avatar smaller than default. On: it shrinks with the avatar."
+    },
+    {
       "key": "settings.chat.menuEdge.white",
       "value": "White Menu Edge"
     },

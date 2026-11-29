@@ -1849,6 +1849,9 @@ namespace Basis.BasisUI
         public static BasisSettingsBinding<string> UIPaletteDanger = new("ui_palette_danger", new BasisPlatformDefault<string>(""));
         public static BasisSettingsBinding<string> UIPaletteScrollbar = new("ui_palette_scrollbar", new BasisPlatformDefault<string>(""));
         public static BasisSettingsBinding<bool> MenuEdgeWhite = new("menu_edge_white", new BasisPlatformDefault<bool>(false));
+        // Off: the menu never shrinks below its size for a default-height avatar, so a small avatar still gets
+        // a readable menu (it still grows with a tall one).
+        public static BasisSettingsBinding<bool> MenuShrinksWithAvatar = new("menu_shrinks_with_avatar", new BasisPlatformDefault<bool>(false));
 
         // ---------------- MENU BACKGROUND ----------------
         public static BasisSettingsBinding<float> MenuBGAccentAmount = new("menubg_accentamount", new BasisPlatformDefault<float>(0.2f));
@@ -2625,6 +2628,7 @@ namespace Basis.BasisUI
             UIPaletteDanger.LoadBindingValue();
             UIPaletteScrollbar.LoadBindingValue();
             MenuEdgeWhite.LoadBindingValue();
+            MenuShrinksWithAvatar.LoadBindingValue();
 
             // Menu Background
             MenuBGAccentAmount.LoadBindingValue();

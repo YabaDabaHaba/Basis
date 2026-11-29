@@ -397,7 +397,8 @@ namespace Basis.BasisUI
                 return MIN_TMP_RENDER_SCALE;
             }
 
-            return Mathf.Max(avatarRelativeScale, MIN_TMP_RENDER_SCALE);
+            float floor = BasisSettingsDefaults.MenuShrinksWithAvatar.RawValue ? MIN_TMP_RENDER_SCALE : 1f;
+            return Mathf.Max(avatarRelativeScale, floor);
         }
 
         private void UpdateUILocation()

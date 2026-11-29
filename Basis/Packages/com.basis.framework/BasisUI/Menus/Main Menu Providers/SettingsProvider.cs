@@ -2543,6 +2543,11 @@ namespace Basis.BasisUI
                 BasisSettingsDefaults.PickupLineColor, pickupLineColorInit,
                 c => Basis.Scripts.UI.BasisRaycastLineCustomization.PreviewInteractionLineColor(c));
 
+            PanelToggle toggleMenuShrinks = PanelToggle.CreateNewEntry(content);
+            toggleMenuShrinks.Descriptor.SetTitle(BasisLocalization.Get("settings.chat.menuShrinksWithAvatar"));
+            toggleMenuShrinks.Descriptor.SetTooltip(BasisLocalization.Get("settings.chat.menuShrinksWithAvatar.tooltip"));
+            toggleMenuShrinks.AssignBinding(BasisSettingsDefaults.MenuShrinksWithAvatar);
+
             PanelElementDescriptor edgeGroup = PanelElementDescriptor.CreateNew(
                 PanelElementDescriptor.ElementStyles.Group, content);
             edgeGroup.SetTitle(BasisLocalization.Get("settings.chat.menuEdge.title"));
