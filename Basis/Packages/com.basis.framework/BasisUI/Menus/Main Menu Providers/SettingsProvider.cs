@@ -581,6 +581,14 @@ namespace Basis.BasisUI
                 toggleUIHaptics.Descriptor.SetTitle(BasisLocalization.Get("settings.general.uiHaptics"));
                 toggleUIHaptics.Descriptor.SetTooltip(BasisLocalization.Get("settings.general.uiHaptics.tooltip"));
 
+                if (Application.platform == RuntimePlatform.Android)
+                {
+                    PanelToggle toggleHeadsetKeyboard = PanelToggle.CreateNewEntry(container);
+                    toggleHeadsetKeyboard.AssignBinding(BasisSettingsDefaults.HeadsetKeyboard);
+                    toggleHeadsetKeyboard.Descriptor.SetTitle(BasisLocalization.Get("settings.general.headsetKeyboard"));
+                    toggleHeadsetKeyboard.Descriptor.SetTooltip(BasisLocalization.Get("settings.general.headsetKeyboard.tooltip"));
+                }
+
                 PanelToggle toggleHideRemoteCameras = PanelToggle.CreateNewEntry(container);
                 toggleHideRemoteCameras.AssignBinding(BasisSettingsDefaults.HideRemoteCameraPucks);
                 toggleHideRemoteCameras.Descriptor.SetTitle(BasisLocalization.Get("settings.general.hideRemoteCameras"));
@@ -874,6 +882,7 @@ namespace Basis.BasisUI
             BasisSettingsDefaults.DisableVRAutoHold.ResetToDefault();
             BasisSettingsDefaults.JiggleGrabInteractions.ResetToDefault();
             BasisSettingsDefaults.UIHaptics.ResetToDefault();
+            BasisSettingsDefaults.HeadsetKeyboard.ResetToDefault();
             BasisSettingsDefaults.HideRemoteCameraPucks.ResetToDefault();
             BasisSettingsDefaults.DesktopReticle.ResetToDefault();
             BasisSettingsDefaults.EnablePassthrough.ResetToDefault();
