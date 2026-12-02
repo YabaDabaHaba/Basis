@@ -19,6 +19,7 @@
     "com.unity.toolchain.linux-x86_64-linux": "1.1.0",
     "com.unity.toolchain.win-x86_64-linux": "1.1.0",
     "com.unity.visualeffectgraph": "17.5.0",
+    "com.unity.xr.compositionlayers": "2.6.1",
     "com.unity.xr.hands": "1.8.1",
     "com.unity.xr.management": "4.5.4",
     "com.unity.xr.openxr": "1.17.1",
