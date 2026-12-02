@@ -335,6 +335,7 @@ namespace Basis.Scripts.UI
                 if (EventSystem.currentSelectedGameObject.TryGetComponent(out CurrentSelectedTMP_InputField))
                 {
                     CurrentSelectedInputField = null;
+                    ChooseSoftKeyboard(CurrentSelectedTMP_InputField);
                     if (BasisMenuVirtualKeyboardPanel.HasInstance)
                     {
                         BasisMenuVirtualKeyboardPanel.Instance.RetargetInput(null, CurrentSelectedTMP_InputField);
@@ -519,7 +520,40 @@ namespace Basis.Scripts.UI
         public bool KeyboardRequired()
         {
             if (ForceKeyboard) return true;
+            if (UsesHeadsetKeyboard()) return false;
             return BasisDeviceManagement.IsCurrentModeVR() || BasisDeviceManagement.IsMobileHardware();
+        }
+
+        /// <summary>
+        /// Whether text is typed on the headset's own keyboard (the Quest's): in VR on Android, with the setting on.
+        /// The input field opens it itself, through Unity's on-screen keyboard. Not on a phone, where that keyboard
+        /// goes to the Quest's overlay and nothing opens.
+        /// </summary>
+        public static bool UsesHeadsetKeyboard()
+        {
+            return Application.platform == RuntimePlatform.Android
+                && BasisDeviceManagement.IsCurrentModeVR()
+                && BasisSettingsDefaults.HeadsetKeyboard.RawValue;
+        }
+
+        /// <summary>Whether the headset's keyboard is open on the selected field.</summary>
+        public static bool HeadsetKeyboardTyping()
+        {
+            if (UsesHeadsetKeyboard() == false || EventSystem.current == null || EventSystem.current.currentSelectedGameObject == null)
+            {
+                return false;
+            }
+            return EventSystem.current.currentSelectedGameObject.TryGetComponent(out TMP_InputField field) && field.isFocused;
+        }
+
+        // A field opens the headset's keyboard unless told not to: only one keyboard shows.
+        private static void ChooseSoftKeyboard(TMP_InputField field)
+        {
+            bool hide = Application.platform == RuntimePlatform.Android && UsesHeadsetKeyboard() == false;
+            if (field.shouldHideSoftKeyboard != hide)
+            {
+                field.shouldHideSoftKeyboard = hide;
+            }
         }
 
         /// <summary>

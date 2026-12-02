@@ -180,8 +180,11 @@ namespace Basis.Scripts.UI
                             eventData.HapticHoverTarget = null;
 
                             // Clear EventSystem selection so UI elements (e.g. toggles/buttons)
-                            // don't stay stuck in the “Selected” highlight visual state.
-                            if (EventSystem.current != null && EventSystem.current.currentSelectedGameObject != null)
+                            // don't stay stuck in the “Selected” highlight visual state. Not while the
+                            // headset's keyboard types into the field: opening it takes the controllers
+                            // away, the ray loses its hit, and deselecting would close the keyboard.
+                            if (EventSystem.current != null && EventSystem.current.currentSelectedGameObject != null
+                                && BasisInputModuleHandler.HeadsetKeyboardTyping() == false)
                             {
                                 EventSystem.current.SetSelectedGameObject(null, eventData);
                             }
@@ -190,7 +193,7 @@ namespace Basis.Scripts.UI
                 }
             }
 
-            if (!HasTarget && EffectiveMouseAction)
+            if (!HasTarget && EffectiveMouseAction && BasisInputModuleHandler.HeadsetKeyboardTyping() == false)
             {
                 EventSystem.current.SetSelectedGameObject(null, null);
             }

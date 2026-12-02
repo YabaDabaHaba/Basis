@@ -5071,6 +5071,14 @@
       "value": "Buzz the controller when you hover or press menu controls."
     },
     {
+      "key": "settings.general.headsetKeyboard",
+      "value": "Headset Keyboard"
+    },
+    {
+      "key": "settings.general.headsetKeyboard.tooltip",
+      "value": "Type on the headset's own keyboard, with its cursor, instead of Basis's. Off uses Basis's keyboard."
+    },
+    {
       "key": "settings.general.hideRemoteCameras",
       "value": "Hide Remote Cameras"
     },

@@ -841,6 +841,8 @@ namespace Basis.BasisUI
         // Master switch for jiggle grab-and-pull: off = never initiate, never be grabbed, never apply observed grabs.
         public static BasisSettingsBinding<bool> JiggleGrabInteractions = new("jigglegrabinteractions", new BasisPlatformDefault<bool>(true));
         public static BasisSettingsBinding<bool> UIHaptics = new("uihaptics", new BasisPlatformDefault<bool>(false));
+        // In VR on Android, type on the headset's own keyboard (the Quest's) instead of Basis's.
+        public static BasisSettingsBinding<bool> HeadsetKeyboard = new("headsetkeyboard", new BasisPlatformDefault<bool>(false) { android = true });
         public static BasisSettingsBinding<float> UIClickPressThreshold = new("uiclickpressthreshold", new BasisPlatformDefault<float>(0.5f));
         public static BasisSettingsBinding<float> UIClickReleaseThreshold = new("uiclickreleasethreshold", new BasisPlatformDefault<float>(0.4f));
 
@@ -2253,6 +2255,7 @@ namespace Basis.BasisUI
                 }
             };
             UIHaptics.LoadBindingValue();
+            HeadsetKeyboard.LoadBindingValue();
             UIClickPressThreshold.LoadBindingValue();
             UIClickReleaseThreshold.LoadBindingValue();
             DisableVRFingerTouch.LoadBindingValue();
