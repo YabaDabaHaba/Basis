@@ -53,6 +53,29 @@ namespace Basis
                 MessageHandler.ObserveOnly = true;
                 BNL.Log("[FaceObserver] Observe-only: reporting additional data from other clients.");
             }
+            // Pose-rate probe: per sender, how many poses a second the server delivers, repeats,
+            // arrival spacing and the stamped interval (BASIS_POSE_BASE_MS: the server's base, 50).
+            if (Environment.GetEnvironmentVariable("BASIS_POSE_PROBE") == "1")
+            {
+                PoseRateProbe.Enabled = true;
+                MessageHandler.ObserveOnly = true; // decode bundles too
+                if (int.TryParse(Environment.GetEnvironmentVariable("BASIS_POSE_BASE_MS"), out int baseMs) && baseMs > 0)
+                {
+                    PoseRateProbe.BaseIntervalMs = baseMs;
+                }
+                _ = Task.Run(async () =>
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    while (_running)
+                    {
+                        await Task.Delay(2000);
+                        double seconds = watch.Elapsed.TotalSeconds;
+                        watch.Restart();
+                        BNL.Log(PoseRateProbe.Report(seconds));
+                    }
+                });
+                BNL.Log("[PoseProbe] on: a line per sender every 2 s.");
+            }
 
             var clientManager = new ClientManager();
             clientManager.Prepare();

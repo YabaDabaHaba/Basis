@@ -67,6 +67,18 @@ namespace Basis.Network
         {
             if (peer.Id != 0) return;
 
+            if (PoseRateProbe.Enabled)
+            {
+                if (channel == BasisNetworkCommons.DeltaAvatarChannel)
+                {
+                    PoseRateProbe.NoteDelta(reader.RawData, reader.Position, reader.AvailableBytes, viaBundle: false);
+                }
+                else if (IsAvatarKeyframeChannel(channel))
+                {
+                    PoseRateProbe.NoteKeyframe(channel, reader.RawData, reader.Position, reader.AvailableBytes, viaBundle: false);
+                }
+            }
+
             switch (channel)
             {
                 case BasisNetworkCommons.AuthIdentityChannel:
@@ -135,6 +147,32 @@ namespace Basis.Network
             }
 
             reader.Recycle();
+        }
+
+        private static bool IsAvatarKeyframeChannel(byte channel)
+        {
+            switch (channel)
+            {
+                case BasisNetworkCommons.PlayerAvatarVeryLowChannel:
+                case BasisNetworkCommons.PlayerAvatarLowChannel:
+                case BasisNetworkCommons.PlayerAvatarMediumChannel:
+                case BasisNetworkCommons.PlayerAvatarHighChannel:
+                case BasisNetworkCommons.PlayerAvatarVeryLowLargeChannel:
+                case BasisNetworkCommons.PlayerAvatarLowLargeChannel:
+                case BasisNetworkCommons.PlayerAvatarMediumLargeChannel:
+                case BasisNetworkCommons.PlayerAvatarHighLargeChannel:
+                case BasisNetworkCommons.PlayerAvatarVeryLowAdditionalChannel:
+                case BasisNetworkCommons.PlayerAvatarLowAdditionalChannel:
+                case BasisNetworkCommons.PlayerAvatarMediumAdditionalChannel:
+                case BasisNetworkCommons.PlayerAvatarHighAdditionalChannel:
+                case BasisNetworkCommons.PlayerAvatarVeryLowAdditionalLargeChannel:
+                case BasisNetworkCommons.PlayerAvatarLowAdditionalLargeChannel:
+                case BasisNetworkCommons.PlayerAvatarMediumAdditionalLargeChannel:
+                case BasisNetworkCommons.PlayerAvatarHighAdditionalLargeChannel:
+                    return true;
+                default:
+                    return false;
+            }
         }
 
         // AvatarChannel (15) receipts, keyed by the first payload byte — for HVR that byte is the
@@ -226,6 +264,15 @@ namespace Basis.Network
                     ushort msgLen = (ushort)(scratch[offset + 1] | (scratch[offset + 2] << 8));
                     offset += 3;
                     if (msgLen == 0 || offset + msgLen > decoded) break;
+
+                    if (innerChannel == BasisNetworkCommons.DeltaAvatarChannel)
+                    {
+                        PoseRateProbe.NoteDelta(scratch, offset, msgLen, viaBundle: true);
+                    }
+                    else if (IsAvatarKeyframeChannel(innerChannel))
+                    {
+                        PoseRateProbe.NoteKeyframe(innerChannel, scratch, offset, msgLen, viaBundle: true);
+                    }
 
                     if (innerChannel == BasisNetworkCommons.DeltaAvatarChannel)
                     {
