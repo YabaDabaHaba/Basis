@@ -205,7 +205,39 @@ namespace Basis.EventDriver
         public void Update()
         {
             try { UpdateBody(); }
-            catch (Exception ex) { BasisDebug.LogErrorOnce($"BasisEventDriver.Update failed: {ex}", BasisDebug.LogTag.Event); }
+            catch (Exception ex) { ReportFrameFailure(ref s_updateFailures, "Update", ex); }
+        }
+
+        // A throw part-way through a frame skips the rest of that frame's work (remote avatar
+        // playback, the local avatar's send, pointers); if it repeats every frame, logging it once
+        // hides that. Each step logs its first failure in full, then a count every few seconds.
+        private struct FrameFailures
+        {
+            public int Count;
+            public int Total;
+            public double LastReport;
+        }
+        private static FrameFailures s_updateFailures, s_lateUpdateFailures, s_beforeRenderFailures;
+        private const double FrameFailureReportSeconds = 5.0;
+
+        private static void ReportFrameFailure(ref FrameFailures failures, string step, Exception ex)
+        {
+            failures.Count++;
+            failures.Total++;
+            double now = Time.realtimeSinceStartupAsDouble;
+            if (failures.Total == 1)
+            {
+                failures.LastReport = now;
+                BasisDebug.LogError($"BasisEventDriver.{step} failed: {ex}", BasisDebug.LogTag.Event);
+                return;
+            }
+            if (now - failures.LastReport >= FrameFailureReportSeconds)
+            {
+                BasisDebug.LogError($"BasisEventDriver.{step} failed {failures.Count} times in the last {now - failures.LastReport:F1} s " +
+                                    $"({failures.Total} in all); the latest: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}", BasisDebug.LogTag.Event);
+                failures.Count = 0;
+                failures.LastReport = now;
+            }
         }
 
         private void UpdateBody()
@@ -425,7 +457,7 @@ namespace Basis.EventDriver
         public void LateUpdate()
         {
             try { LateUpdateBody(); }
-            catch (Exception ex) { BasisDebug.LogErrorOnce($"BasisEventDriver.LateUpdate failed: {ex}", BasisDebug.LogTag.Event); }
+            catch (Exception ex) { ReportFrameFailure(ref s_lateUpdateFailures, "LateUpdate", ex); }
         }
 
         private void LateUpdateBody()
@@ -1046,7 +1078,7 @@ namespace Basis.EventDriver
         private void OnBeforeRender()
         {
             try { OnBeforeRenderBody(); }
-            catch (Exception ex) { BasisDebug.LogErrorOnce($"BasisEventDriver.OnBeforeRender failed: {ex}", BasisDebug.LogTag.Event); }
+            catch (Exception ex) { ReportFrameFailure(ref s_beforeRenderFailures, "OnBeforeRender", ex); }
         }
 
         private void OnBeforeRenderBody()
